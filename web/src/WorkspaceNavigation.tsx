@@ -94,7 +94,7 @@ export default function WorkspaceNavigation({ active, curationCount, workerStatu
   return (
     <header className="workspace-topbar">
       <div className="brand-lockup">
-        <div className="brand-mark" aria-hidden="true"><span /><span /><span /></div>
+        <span className="brand-mark" aria-hidden="true"><span className="brand-projection" /></span>
         <span className="brand-name">VisualLatent</span>
       </div>
       <nav className="workspace-navigation" aria-label="LV tools">

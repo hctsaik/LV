@@ -7,9 +7,6 @@ button:disabled, select:disabled { cursor: not-allowed; opacity: .56; }
 .app-shell { min-height: 100vh; }
 .topbar { height: 72px; padding: 0 32px; display: flex; align-items: center; justify-content: space-between; background: #fff; border-bottom: 1px solid #e8ebf1; }
 .brand-lockup { display: flex; align-items: center; gap: 12px; }
-.brand-mark { height: 34px; width: 34px; display: flex; align-items: center; justify-content: center; gap: 3px; border-radius: 10px; background: #263d69; }
-.brand-mark span { width: 4px; border-radius: 4px; background: #fff; display: block; }
-.brand-mark span:nth-child(1) { height: 10px; opacity: .75; }.brand-mark span:nth-child(2) { height: 18px; }.brand-mark span:nth-child(3) { height: 13px; opacity: .85; }
 .brand-name { font: 800 17px Manrope, "Segoe UI", sans-serif; letter-spacing: -.45px; color: #233453; }
 .brand-caption { margin-top: 2px; font-size: 8px; font-weight: 700; letter-spacing: 1.35px; color: #8290a7; }
 .connection { display: flex; align-items: center; gap: 8px; color: #718097; font-size: 12px; }
