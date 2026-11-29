@@ -1,5 +1,8 @@
 # VisualLatent — Local Image Analysis
 
+> [!WARNING]
+> **Deprecated branch.** This branch is kept for historical reference. Use [`codex/react-web-lv-full`](https://github.com/hctsaik/LV/tree/codex/react-web-lv-full) for current LV React work.
+
 VisualLatent analyses image dataset distributions with local feature models. **M24 React Web migration is in progress.** The Streamlit interface is retained only as the behavioral reference until all existing use cases have matching React cases and evidence.
 
 ## React Web migration (M24)
