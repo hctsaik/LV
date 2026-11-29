@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
-import { api, type AnomalyModel, type AnomalyObject, type AnomalyPrelabelPreview, type AnomalyRun, type ModelOption } from "./api";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { api, type AnomalyModel, type AnomalyObject, type AnomalyObjectFilters, type AnomalyPrelabelPreview, type AnomalyRun, type ModelOption } from "./api";
+
+const AnomalyScoreCharts = lazy(() => import("./AnomalyScoreCharts"));
 
 type Props = {
   models: ModelOption[];
@@ -48,6 +50,8 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
   const [filterClass, setFilterClass] = useState("");
   const [filterMin, setFilterMin] = useState("");
   const [filterMax, setFilterMax] = useState("");
+  const [appliedFilters, setAppliedFilters] = useState<AnomalyObjectFilters>({});
+  const objectRequest = useRef(0);
   const [draftConfirmed, setDraftConfirmed] = useState<Record<string, "good" | "bad" | "">>({});
   const [heatmapIndex, setHeatmapIndex] = useState<number | null>(null);
   const [selectedCuration, setSelectedCuration] = useState<Set<number>>(() => new Set());
@@ -201,19 +205,24 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
     }
   }
 
-  async function loadObjects(nextOffset = 0, runId = run?.run_id) {
-    if (!runId) return;
-    const page = await api.anomalyRunObjects(runId, {
-      offset: nextOffset,
-      limit: 40,
+  function draftObjectFilters(): AnomalyObjectFilters {
+    return {
       verdict: filterVerdict || undefined,
       class_label: filterClass || undefined,
       score_min: filterMin === "" ? undefined : Number(filterMin),
       score_max: filterMax === "" ? undefined : Number(filterMax),
-    });
+    };
+  }
+
+  async function loadObjects(nextOffset = 0, runId = run?.run_id, filters = appliedFilters) {
+    if (!runId) return;
+    const request = ++objectRequest.current;
+    const page = await api.anomalyRunObjects(runId, { offset: nextOffset, limit: 40, ...filters });
+    if (objectRequest.current !== request) return;
     setObjects(page.items);
     setObjectOffset(page.offset);
     setObjectTotal(page.total);
+    setAppliedFilters(filters);
   }
 
   async function scoreTargets(event: React.FormEvent<HTMLFormElement>) {
@@ -253,7 +262,7 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
       setPrelabelPreview(null);
       setDraftConfirmed({});
       setHeatmapIndex(null);
-      await loadObjects(0, job.result.run_id);
+      await loadObjects(0, job.result.run_id, draftObjectFilters());
       setNotice("已用目前載入的模型評分目標資料夾。此結果只保存於目前 worker；重算門檻不會重建 Normal Bank。");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "套用瑕疵偵測模型失敗。");
@@ -529,7 +538,7 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
       {run && <section className="anomaly-card" aria-labelledby="anomaly-review-title" data-testid="anomaly-review-workspace">
         <div className="eyebrow">SCORE REVIEW</div>
         <h2 id="anomaly-review-title">分數清單與確認標註</h2>
-        <form className="anomaly-run-filters" onSubmit={(event) => { event.preventDefault(); void loadObjects(0).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : "讀取評分清單失敗。")); }}>
+        <form className="anomaly-run-filters" onSubmit={(event) => { event.preventDefault(); void loadObjects(0, run.run_id, draftObjectFilters()).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : "讀取評分清單失敗。")); }}>
           <label>結果
             <select aria-label="瑕疵結果篩選" value={filterVerdict} onChange={(event) => setFilterVerdict(event.target.value as "" | "good" | "bad")}>
               <option value="">全部</option><option value="bad">異常候選</option><option value="good">正常候選</option>
@@ -549,6 +558,10 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
           </label>
           <button type="submit" className="secondary-action">套用篩選</button>
         </form>
+        <Suspense fallback={<p role="status">正在載入分數圖表…</p>}>
+          <AnomalyScoreCharts key={run.run_id} run={run} filters={appliedFilters} onQueueCandidates={(indices) =>
+            setSelectedCuration((current) => new Set([...current, ...indices]))} />
+        </Suspense>
         <div className="anomaly-review-actions">
           <span>依異常分數由高至低排列 · 篩選結果 {objectTotal} 筆。確認標籤用來重估門檻，單筆結果仍依分數與門檻分類。</span>
           <div className="anomaly-review-buttons">
@@ -592,7 +605,10 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
                 {run.score_mode === "patch" && <button type="button" className="secondary-action" aria-expanded={heatmapIndex === item.index} onClick={() => setHeatmapIndex((current) => current === item.index ? null : item.index)}>
                   {heatmapIndex === item.index ? "隱藏 Patch 熱圖" : "顯示 Patch 熱圖"}
                 </button>}
-                {heatmapIndex === item.index && <img className="anomaly-object-heatmap" src={api.anomalyObjectImageUrl(run.run_id, item.index, "heatmap")} alt={`${item.filename} Patch 異常熱圖`} />}
+                {heatmapIndex === item.index && <figure className="anomaly-heatmap-figure">
+                  <img className="anomaly-object-heatmap" src={api.anomalyObjectImageUrl(run.run_id, item.index, "heatmap")} alt={`${item.filename} Patch 異常熱圖`} />
+                  <figcaption>紅＝相對 Normal Bank 不相似，不是 DINO attention。</figcaption>
+                </figure>}
               </div>
             </article>;
           })}

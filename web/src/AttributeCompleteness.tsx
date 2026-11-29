@@ -12,7 +12,7 @@ import {
 
 const axisOptions: Array<{ value: CompletenessAxis; label: string }> = [
   { value: "label", label: "類別" },
-  { value: "split", label: "資料集 split" },
+  { value: "split", label: "資料集(split)" },
   { value: "brightness", label: "亮度" },
   { value: "contrast", label: "對比" },
   { value: "sharpness", label: "銳利度" },
@@ -294,41 +294,53 @@ export default function AttributeCompleteness({ run }: { run: CoverageRun }) {
           </div>
           {!grid.calibrated && <p className="attribute-uncalibrated" data-testid="completeness-uncalibrated">Target counts use the uniform assumption. Rare combinations may appear missing until you calibrate their frequency prior.</p>}
 
-          <div className="attribute-grid-scroll" role="group" aria-label={`${axisLabel(axisX)} by ${axisLabel(axisY)} heatmap`}>
-            <div className="attribute-grid" style={{ gridTemplateColumns: `minmax(110px, 150px) repeat(${grid.labels_x.length}, minmax(88px, 1fr))` }}>
-              <div className="attribute-grid-corner">{axisLabel(axisY)} ↓ / {axisLabel(axisX)} →</div>
-              {grid.labels_x.map((label, index) => <div className="attribute-grid-header" key={`x-${index}`}>{label}</div>)}
-              {grid.labels_y.flatMap((labelY, y) => [
-                <div className="attribute-grid-row-label" key={`y-${y}`}>{labelY}</div>,
-                ...grid.labels_x.map((_, x) => {
-                  const cell = grid.cells.find((item) => item.x === x && item.y === y);
-                  if (!cell) return <div key={`missing-${x}-${y}`} />;
-                  const key = cellKey(cell.x, cell.y);
-                  return (
-                    <button
-                      type="button"
-                      key={key}
-                      data-testid="coverage-completeness-cell"
-                      data-index={key}
-                      data-count={cell.n}
-                      data-state={cell.state}
-                      aria-label={`${cell.state}: ${cell.x_label} × ${cell.y_label}, ${cell.n} / ${cell.t || "not applicable"}`}
-                      aria-pressed={activeKey === key}
-                      onClick={() => { setActiveKey(key); ++candidateSequence.current; setCandidateBusy(false); setCandidateResult(null); }}
-                      style={{ backgroundColor: stateColors[cell.state] }}
-                    >
-                      <strong>{cell.state}</strong>
-                      <span>n={cell.n} / t={cell.t.toFixed(1)}</span>
-                      <small>d={cell.d.toFixed(2)}</small>
-                    </button>
-                  );
-                }),
-              ])}
+          <figure className="attribute-heatmap" aria-labelledby="attribute-heatmap-title">
+            <figcaption>
+              <h4 id="attribute-heatmap-title" lang="zh-Hant">{axisLabel(axisX)} × {axisLabel(axisY)}</h4>
+              <div className="attribute-legend" role="group" lang="zh-Hant" aria-label="完整度圖例">
+                {Object.entries(stateColors).map(([state, color]) => <span key={state}><i aria-hidden="true" style={{ backgroundColor: color }} />{state}</span>)}
+              </div>
+            </figcaption>
+            <div className="attribute-heatmap-body">
+              <div className="attribute-heatmap-y-axis" lang="zh-Hant">{axisLabel(axisY)}</div>
+              <div className="attribute-grid-scroll" role="group" tabIndex={0} aria-labelledby="attribute-heatmap-title">
+                <div className="attribute-grid" style={{ gridTemplateColumns: `minmax(66px, 110px) repeat(${grid.labels_x.length}, minmax(100px, 1fr))` }}>
+                  {grid.labels_y.map((label, y) => ({ label, y })).reverse().flatMap(({ label, y }) => [
+                    <div className="attribute-grid-row-label" key={`y-${y}`}>{label}</div>,
+                    ...grid.labels_x.map((_, x) => {
+                      const cell = grid.cells.find((item) => item.x === x && item.y === y);
+                      if (!cell) return <div key={`missing-${x}-${y}`} />;
+                      const key = cellKey(cell.x, cell.y);
+                      const targetText = cell.state === "不適用" ? "不適用於計分" : `n=${cell.n} / t=${cell.t.toFixed(1)}`;
+                      const diversityText = `多樣性 d=${cell.d.toFixed(2)}`;
+                      return (
+                        <button
+                          type="button"
+                          key={key}
+                          lang="zh-Hant"
+                          data-testid="coverage-completeness-cell"
+                          data-index={key}
+                          data-count={cell.n}
+                          data-state={cell.state}
+                          aria-label={`${cell.x_label} × ${cell.y_label}，${cell.state}，${targetText}，${diversityText}`}
+                          aria-pressed={activeKey === key}
+                          onClick={() => { setActiveKey(key); ++candidateSequence.current; setCandidateBusy(false); setCandidateResult(null); }}
+                          style={{ backgroundColor: stateColors[cell.state] }}
+                        >
+                          <strong>{cell.state}</strong>
+                          <span>{targetText}</span>
+                          <small>{diversityText}</small>
+                        </button>
+                      );
+                    }),
+                  ])}
+                  <span aria-hidden="true" />
+                  {grid.labels_x.map((label, index) => <div className="attribute-grid-header" key={`x-${index}`}>{label}</div>)}
+                  <div className="attribute-heatmap-x-axis" lang="zh-Hant">{axisLabel(axisX)}</div>
+                </div>
+              </div>
             </div>
-          </div>
-          <div className="attribute-legend" aria-label="Completeness state legend">
-            {Object.entries(stateColors).map(([state, color]) => <span key={state}><i style={{ backgroundColor: color }} />{state}</span>)}
-          </div>
+          </figure>
 
           <div className="attribute-columns">
             <section className="attribute-card" aria-label="Missing cell worklist">

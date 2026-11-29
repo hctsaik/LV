@@ -155,6 +155,7 @@ def test_anomaly_score_rank_confirm_reapply_and_heatmap(monkeypatch, tmp_path: P
         ]
         return {
             "records": records,
+            "obj_emb": np.asarray([[0.25, 1.0], [2.0, -0.5]], dtype=np.float32),
             "scores": np.asarray([0.9, 0.1], dtype=np.float64),
             "labels": np.asarray(["bad", "good"], dtype=object),
             "ranking": [0, 1],
@@ -218,6 +219,20 @@ def test_anomaly_score_rank_confirm_reapply_and_heatmap(monkeypatch, tmp_path: P
         assert page.json()["total"] == 1
         assert page.json()["items"][0]["filename"] == "target.png"
         assert str(image_path) not in page.text
+        projection = client.get(f"/api/v1/anomaly/runs/{run_id}/projection?expected_revision=1&verdict=bad")
+        assert projection.status_code == 200, projection.text
+        plot = projection.json()
+        assert plot["method"] == "fixed_reference"
+        assert plot["reference"] == [[0, 0], [1, 0], [0, 1]]
+        assert plot["matching"] == 1
+        assert [(point["index"], point["x"], point["y"], point["matches_filter"]) for point in plot["points"]] == [
+            (0, 0.25, 1.0, True), (1, 2.0, -0.5, False),
+        ]
+        assert str(image_path) not in projection.text and "obj_emb" not in projection.text
+        assert client.get(f"/api/v1/anomaly/runs/{run_id}/projection?expected_revision=0").status_code == 409
+        estimate = client.get(f"/api/v1/anomaly/runs/{run_id}/cost-curve?expected_revision=1").json()
+        assert (estimate["n_good"], estimate["n_bad"], estimate["curve"]) == (0, 0, None)
+        assert client.get(f"/api/v1/anomaly/runs/{run_id}/cost-curve?expected_revision=1&cost_ratio=0").status_code == 422
         unavailable = client.post(f"/api/v1/anomaly/runs/{run_id}/prelabel/preview", json={
             "expected_revision": 1,
             "min_conf": 0.5,
@@ -478,6 +493,19 @@ def test_yolo_target_without_labels_returns_friendly_error(monkeypatch, tmp_path
             "找不到 YOLO 標註：目標資料夾需含 images/ 與 labels/（YOLO .txt）。"
             "若沒有標註框，請改選「整張影像」模式。"
         )
+
+
+def test_anomaly_cost_chart_uses_only_confirmed_examples_and_preserves_run():
+    from cost_curve import cost_curve
+    from react_anomaly import anomaly_cost_curve_view
+
+    scores = np.asarray([0.1, 0.2, 0.3, 0.4, 0.5, 0.5, 0.6, 0.7, 0.8, 0.9, -4.0, 7.0])
+    reviewed = {str(index): "good" if index < 5 else "bad" for index in range(10)}
+    state = {"run_id": "score-run", "revision": 3, "scores": scores, "threshold": 0.55, "confirmed": reviewed.copy()}
+    estimate = anomaly_cost_curve_view(state, 23)
+    assert (estimate["n_good"], estimate["n_bad"]) == (5, 5)
+    assert estimate["curve"] == cost_curve(scores[:10], [0] * 5 + [1] * 5, cost_miss=23, cost_fa=1, current_threshold=0.55)
+    assert state["threshold"] == 0.55 and state["revision"] == 3 and state["confirmed"] == reviewed
 
 
 def test_score_targets_uses_locked_object_model_contract(monkeypatch, tmp_path: Path):

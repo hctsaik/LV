@@ -201,6 +201,7 @@ def test_lv_web_08_diff_01_visible_signal_null_heatmap_regions_and_export(tmp_pa
             page = browser.new_page(viewport={"width": 1500, "height": 1050})
             page.set_default_timeout(15_000)
             page.goto(base_url, wait_until="networkidle")
+            page.get_by_role("button", name=re.compile(r"^More tools")).click()
             page.get_by_test_id("open-groupdiff").click()
             page.get_by_label("特徵模型").select_option("dinov2_vits14")
             _run_visible(page, good, bad, "兩群存在穩定的局部差異")
@@ -225,11 +226,11 @@ def test_lv_web_08_diff_01_visible_signal_null_heatmap_regions_and_export(tmp_pa
             assert page.locator(".groupdiff-heat-images").evaluate(
                 "element => getComputedStyle(element).getPropertyValue('--groupdiff-width').trim()"
             ) == "660px"
-            page.get_by_text("📎 整體旁證（PCA，非監督）").click()
+            page.get_by_text("整體旁證（PCA，非監督）", exact=True).click()
             expect(page.get_by_test_id("groupdiff-pca")).to_be_visible()
 
             page.get_by_label("報告輸出資料夾").fill(str(report_dir))
-            page.get_by_role("button", name="📦 匯出報告").click()
+            page.get_by_role("button", name="匯出報告", exact=True).click()
             expect(page.get_by_text("heatmap_good.png", exact=False)).to_be_visible(timeout=30_000)
             assert (report_dir / "regions.csv").is_file()
             assert (report_dir / "region_01.png").stat().st_size > 0
@@ -310,6 +311,7 @@ def test_lv_web_08_diff_01_real_dino_visible_streamlit_parity(tmp_path: Path, mo
 
             page.on("response", capture_run)
             page.goto(base_url, wait_until="networkidle")
+            page.get_by_role("button", name=re.compile(r"^More tools")).click()
             page.get_by_test_id("open-groupdiff").click()
             page.get_by_label("特徵模型").select_option(DINO_MODEL_ID)
             _run_visible(page, good, bad, "兩群存在穩定的局部差異")

@@ -11,7 +11,7 @@ import numpy as np
 from sklearn.decomposition import PCA
 
 from _utils import extract_embeddings, load_model
-from interaction import compute_label_disagreement, compute_outlier_scores
+from interaction import compute_label_disagreement_with_pairs, compute_outlier_scores
 from manifest import (
     manifest_path_for,
     rel_key,
@@ -512,14 +512,14 @@ def run_image_visualization(
     if len(records) >= 3:
         k = min(5, len(records) - 1)
         for selected_model, raw in embeddings_by_model.items():
+            disagreement, cross_class_pairs = compute_label_disagreement_with_pairs(raw, labels, k=k)
             ranking_scores[selected_model] = {
                 "k": k,
                 "outlier": compute_outlier_scores(
                     raw, raw, k=k, candidates_in_reference=True,
                 ).astype(float).tolist(),
-                "disagreement": compute_label_disagreement(
-                    raw, labels, k=k,
-                ).astype(float).tolist(),
+                "disagreement": disagreement.astype(float).tolist(),
+                "cross_class_pairs": cross_class_pairs,
             }
 
     views: list[dict] = []

@@ -7,6 +7,7 @@ import pytest
 
 from interaction import (
     compute_label_disagreement,
+    compute_label_disagreement_with_pairs,
     find_duplicate_pairs_embedding,
     find_duplicate_pairs_phash,
     hamming_distance_hex,
@@ -64,6 +65,14 @@ def test_disagreement_self_excluded_with_duplicate_rows():
     scores = compute_label_disagreement(emb, ["A", "B", "C"], k=1)
     assert scores[0] == pytest.approx(1.0)
     assert scores[1] == pytest.approx(1.0)
+
+
+def test_disagreement_view_keeps_one_closest_cross_class_pair_for_duplicate_rows():
+    emb = np.array([[1.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
+    labels = ["A", "B", "C"]
+    scores, pairs = compute_label_disagreement_with_pairs(emb, labels, k=1, max_pairs=1)
+    np.testing.assert_array_equal(scores, compute_label_disagreement(emb, labels, k=1))
+    assert pairs == [(0, 1)]
 
 
 # ── hamming + phash pair scan (F4) ──────────────────────────────────────

@@ -17,12 +17,9 @@ import AttributeCompleteness from "./AttributeCompleteness";
 import { api } from "./api";
 import ScatterPlot2D from "./ScatterPlot2D";
 import ScatterPlot3D from "./ScatterPlot3D";
-
-const coverageLabelColors = [
-  "#e74c3c", "#f39c12", "#2ecc71", "#9b59b6", "#3498db", "#1abc9c",
-  "#95a5a6", "#e84393", "#fdcb6e", "#34495e", "#0984e3", "#6c5ce7",
-  "#badc58", "#576574",
-];
+import { coverageCandidateLabel, coverageClassColors, coveragePlotPresentation, unknownCoverageClassColor } from "./coverageChartPresentation";
+import { visualizeSceneTitles } from "./visualizeChartPresentation";
+import "./coverageWorkspace.css";
 
 const projectionOptions: Array<{ value: ProjectionMethod; label: string }> = [
   { value: "pca", label: "PCA" },
@@ -38,12 +35,15 @@ function pause(ms: number) {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
-function labelColors(points: CoverageRun["points"]) {
-  const labels = [...new Set(points.map((point) => point.label))].sort();
-  return new Map(labels.map((label, index) => [
-    label,
-    coverageLabelColors[index % coverageLabelColors.length],
-  ]));
+function CoverageClassBadge({ label, colors }: { label: string; colors: ReadonlyMap<string, string> }) {
+  const background = colors.get(label) ?? unknownCoverageClassColor;
+  const [r, g, b] = [1, 3, 5].map((start) => {
+    const rgb = Number.parseInt(background.slice(start, start + 2), 16) / 255;
+    return rgb <= 0.04045 ? rgb / 12.92 : ((rgb + 0.055) / 1.055) ** 2.4;
+  });
+  const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return <span className="coverage-image-label" title={label || undefined}
+    style={{ background, color: luminance < 0.179 ? "#fff" : "#000" }}>{label || "(unlabeled)"}</span>;
 }
 
 export default function CoverageWorkspace({
@@ -93,6 +93,10 @@ export default function CoverageWorkspace({
   const [sparsityBusy, setSparsityBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const folderInput = useRef<HTMLInputElement>(null);
+  const candidateFolderInput = useRef<HTMLInputElement>(null);
+  const modelInput = useRef<HTMLSelectElement>(null);
+  const runButton = useRef<HTMLButtonElement>(null);
   const projectionRequest = useRef(0);
   const sparsityRequest = useRef(0);
   const objectViewRequest = useRef(0);
@@ -102,7 +106,7 @@ export default function CoverageWorkspace({
     if (models.some((model) => model.model_id === modelId && model.available)) return;
     const preferred = models.find((model) => model.model_id === "dinov2_vits14" && model.available)
       || models.find((model) => model.available);
-    if (preferred) setModelId(preferred.model_id);
+    if (modelId !== (preferred?.model_id ?? "")) setModelId(preferred?.model_id ?? "");
   }, [models, modelId]);
 
   const visiblePoints = run?.unit === "object" ? (objectView?.points || []) : (run?.points || []);
@@ -110,7 +114,7 @@ export default function CoverageWorkspace({
   const plottedPoints = candidateView?.main_points || visiblePoints;
   const plottedScores = candidateView?.main_sparsity || visibleScores;
   const labels = useMemo(() => [...new Set(plottedPoints.map((point) => point.label))].sort(), [plottedPoints]);
-  const classColors = useMemo(() => run ? labelColors(run.points) : new Map<string, string>(), [run]);
+  const classColors = useMemo(() => coverageClassColors(run?.points ?? []), [run]);
   const effectiveColorMode = labels.length > 1 ? colorMode : "sparsity";
   const selectedRecords = useMemo(() => {
     if (!run) return [];
@@ -124,6 +128,9 @@ export default function CoverageWorkspace({
   [candidatePoints, selectedCandidateIndices]);
   const objectPolicyTuning = objectPolicySubmitting || (objectPolicyJob !== null
     && ["queued", "running", "cancelling"].includes(objectPolicyJob.state));
+  const canChooseFolder = typeof window.cimHost?.chooseFile === "function";
+  const hasFolder = folders.length > 0 || folderDraft.trim().length > 0;
+  const canRun = !busy && !candidateBusy && !objectPolicyTuning && connected && !loadingModels && !!modelId && hasFolder;
 
   function objectViewInput(overrides: Partial<CoverageObjectViewInput> = {}): CoverageObjectViewInput {
     return {
@@ -218,7 +225,7 @@ export default function CoverageWorkspace({
   async function chooseFolder() {
     setError("");
     if (!window.cimHost?.chooseFile) {
-      setNotice("Native folder picker is not connected. Paste a local folder path below.");
+      folderInput.current?.focus();
       return;
     }
     try {
@@ -249,7 +256,7 @@ export default function CoverageWorkspace({
   async function chooseCandidateFolder() {
     setError("");
     if (!window.cimHost?.chooseFile) {
-      setNotice("Native folder picker is not connected. Paste a local candidate folder path below.");
+      candidateFolderInput.current?.focus();
       return;
     }
     try {
@@ -357,12 +364,16 @@ export default function CoverageWorkspace({
       setError("Connect to the local worker before starting coverage analysis.");
       return;
     }
-    if (!folders.length) {
+    const pendingFolder = folderDraft.trim();
+    const analysisFolders = pendingFolder && !folders.includes(pendingFolder) ? [...folders, pendingFolder] : folders;
+    if (!analysisFolders.length) {
       setError("Choose at least one image folder.");
+      folderInput.current?.focus();
       return;
     }
     if (!modelId) {
       setError("Choose an installed feature model.");
+      modelInput.current?.focus();
       return;
     }
 
@@ -378,10 +389,14 @@ export default function CoverageWorkspace({
     setJob(null);
     setSelectedIndices([]);
     try {
-      const created = await api.createCoverageJob(folders, modelId, unit, method, dimension, k, {
-        folderGrantIds: api.folderGrantIds(folders),
+      const created = await api.createCoverageJob(analysisFolders, modelId, unit, method, dimension, k, {
+        folderGrantIds: api.folderGrantIds(analysisFolders),
         ...(unit === "object" ? { objectPolicy } : {}),
       });
+      if (pendingFolder) {
+        setFolders(analysisFolders);
+        setFolderDraft("");
+      }
       let status: JobStatus | null = null;
       const deadline = Date.now() + 10 * 60_000;
       while (Date.now() < deadline) {
@@ -618,35 +633,37 @@ export default function CoverageWorkspace({
   }
 
   const colorValues = effectiveColorMode === "sparsity" ? plottedScores : undefined;
-  const pointSizes = effectiveColorMode === "class" && plottedScores.length ? (() => {
-    const min = Math.min(...plottedScores);
-    const max = Math.max(...plottedScores);
-    const span = max - min;
-    const base = dimension === 2 ? 6 : 4;
-    const sizeRange = dimension === 2 ? 8 : 4;
-    return plottedScores.map((score) => base + (span > 1e-12 ? sizeRange * (score - min) / span : 0));
-  })() : undefined;
+  const coveragePresentation = useMemo(() => coveragePlotPresentation({
+    points: plottedPoints,
+    scores: plottedScores,
+    candidates: candidatePoints,
+    colors: classColors,
+    colorMode: effectiveColorMode,
+    dimension,
+    objectMode: run?.unit === "object",
+    objectView,
+  }), [plottedPoints, plottedScores, candidatePoints, classColors, effectiveColorMode, dimension, run?.unit, objectView]);
 
   return (
     <div className="workspace coverage-workspace">
-      <aside className="control-panel">
-        <div className="eyebrow">COMPLETENESS</div>
-        <h1>Embedding coverage</h1>
-        <p className="intro">Map one dataset, find sparse neighborhoods, and inspect the images behind each selected point.</p>
+      <aside className="control-panel" aria-labelledby="coverage-setup-title">
+        <h2 className="coverage-setup-title" id="coverage-setup-title">Coverage setup</h2>
+        <p className="coverage-setup-intro">Find uncommon examples and missing combinations in one image dataset.</p>
 
         <form onSubmit={(event) => void startAnalysis(event)}>
           <section className="control-section">
-            <div className="section-heading"><span className="step-number">01</span><h2>Image folders</h2></div>
-            <button className="host-picker" type="button" onClick={() => void chooseFolder()} disabled={busy || objectPolicyTuning}>
+            <div className="section-heading"><h3>Image folders</h3></div>
+            {canChooseFolder && <button className="host-picker" type="button" onClick={() => void chooseFolder()} disabled={busy || objectPolicyTuning}>
               <span className="folder-icon" aria-hidden="true">▱</span>
               Choose folder from device
-              <span className="picker-hint">Native</span>
-            </button>
+            </button>}
             <label className="field-label" htmlFor="coverage-folder-path">Coverage image folder</label>
             <div className="folder-input-row">
               <input
                 id="coverage-folder-path"
+                ref={folderInput}
                 data-testid="coverage-folder-path"
+                aria-describedby="coverage-folder-help"
                 value={folderDraft}
                 onChange={(event) => setFolderDraft(event.target.value)}
                 onKeyDown={(event) => event.key === "Enter" && (event.preventDefault(), addFolder())}
@@ -667,14 +684,15 @@ export default function CoverageWorkspace({
                 ))}
               </ul>
             )}
-            <div className="field-note">Use a folder containing class folders and images, or paste a flat image folder.</div>
+            <div className="field-note" id="coverage-folder-help">Use a flat image folder or a folder grouped by class. Press Enter to add another folder.</div>
           </section>
 
           <section className="control-section">
-            <div className="section-heading"><span className="step-number">02</span><h2>Analysis setup</h2></div>
+            <div className="section-heading"><h3>Analysis settings</h3></div>
             <label className="field-label" htmlFor="coverage-model">Feature model</label>
             <select
               id="coverage-model"
+              ref={modelInput}
               data-testid="coverage-model"
               value={modelId}
               onChange={(event) => setModelId(event.target.value)}
@@ -824,16 +842,21 @@ export default function CoverageWorkspace({
                 <label><input type="radio" name="coverage-color-mode" value="sparsity" checked={colorMode === "sparsity"} onChange={() => setColorMode("sparsity")} /> Sparsity</label>
               </fieldset>
             )}
-            <button className="run-button" type="submit" disabled={busy || candidateBusy || objectPolicyTuning || !connected || loadingModels || !modelId || !folders.length}>
+            <button className="run-button" type="submit" ref={runButton} disabled={!canRun} aria-describedby="coverage-run-help">
               {busy ? "Analyzing…" : "Run coverage analysis"}
             </button>
             {busy && <button className="cancel-button" type="button" onClick={() => void cancelAnalysis()}>Cancel analysis</button>}
-            {!connected && <div className="field-note">Connect to the local worker to analyze images.</div>}
+            <div className="field-note" id="coverage-run-help">{loadingModels
+              ? "Checking for local models…"
+              : !connected ? "Start the local worker, then retry the connection from the top bar."
+                : !modelId ? "Install or choose a supported local feature model."
+                  : !hasFolder ? "Add an image folder to run coverage."
+                    : "Analysis and image previews stay on this device."}</div>
           </section>
         </form>
 
         <section className="control-section" aria-label="Coverage view">
-          <div className="section-heading"><span className="step-number">04</span><h2>Coverage view</h2></div>
+          <div className="section-heading"><h3>Coverage view</h3></div>
           <div className="coverage-view-switch" role="group" aria-label="Coverage view">
             <button type="button" data-testid="coverage-view-embedding" aria-pressed={viewMode === "embedding"}
               onClick={() => setViewMode("embedding")} disabled={!run}>Embedding map</button>
@@ -844,16 +867,16 @@ export default function CoverageWorkspace({
         </section>
 
         {viewMode === "embedding" && <section className="control-section coverage-candidate-controls" aria-label="Candidate and reference folders">
-          <div className="section-heading"><span className="step-number">03</span><h2>Candidate / reference</h2></div>
-          <button className="host-picker" type="button" onClick={() => void chooseCandidateFolder()} disabled={candidateBusy || objectPolicyTuning}>
+          <div className="section-heading"><h3>Candidate or reference folders</h3></div>
+          {canChooseFolder && <button className="host-picker" type="button" onClick={() => void chooseCandidateFolder()} disabled={candidateBusy || objectPolicyTuning}>
             <span className="folder-icon" aria-hidden="true">▱</span>
             Choose candidate folder
-            <span className="picker-hint">Native</span>
-          </button>
+          </button>}
           <label className="field-label" htmlFor="coverage-candidate-folder-path">Candidate or reference folder</label>
           <div className="folder-input-row">
             <input
               id="coverage-candidate-folder-path"
+              ref={candidateFolderInput}
               data-testid="coverage-candidate-folder-path"
               value={candidateFolderDraft}
               onChange={(event) => setCandidateFolderDraft(event.target.value)}
@@ -879,7 +902,8 @@ export default function CoverageWorkspace({
               ))}
             </ul>
           )}
-          <div className="field-note">Candidate vectors use the same local model and object crop policy as the main run.</div>
+          <div className="field-note">{run ? "These folders use the same local model and crop policy as the main dataset."
+            : "After analyzing the main dataset, add candidates to fill gaps or a reference to measure recall."}</div>
           <label className="field-label field-label-spaced" htmlFor="coverage-candidate-role">Candidate folder role</label>
           <select
             id="coverage-candidate-role"
@@ -916,16 +940,13 @@ export default function CoverageWorkspace({
         </section>}
       </aside>
 
-      <main className="results-area coverage-results">
+      <main className="results-area coverage-results" aria-labelledby="coverage-title">
         <div className="coverage-heading">
           <div>
-            <div className="eyebrow">{run?.unit === "object" ? "OBJECT-LEVEL WORKSPACE" : "IMAGE-LEVEL WORKSPACE"}</div>
-            <h2>{viewMode === "attribute" ? "Attribute completeness" : "Embedding coverage map"}</h2>
-            <p>{viewMode === "attribute"
-              ? "Review sample count and embedding diversity in each interpretable attribute cell."
-              : run?.unit === "object"
-              ? "Object sparsity uses cosine distance in the original feature space; projection only positions points on this map."
-              : "Sparsity uses cosine distance in the original feature space; projection only positions points on this map."}</p>
+            <h1 id="coverage-title">{viewMode === "attribute" ? "Attribute completeness" : run ? "Embedding coverage map" : "Dataset coverage"}</h1>
+            <p>{viewMode === "attribute" ? "Compare sample counts, targets and diversity across attributes."
+              : run ? "Sparsity is measured in the original feature space. The projection shows where to inspect."
+                : "Find parts of an image dataset that need more examples."}</p>
           </div>
         </div>
         {error && <div className="error-banner" role="alert">{error}</div>}
@@ -1097,8 +1118,8 @@ export default function CoverageWorkspace({
                   <div>
                     <h3>{candidateRole === "pool" ? "Candidate mining pool" : "External reference coverage"}</h3>
                     <p>{candidateRole === "pool"
-                      ? "Orange diamonds are candidates ranked by distance from the main dataset; choose records to add to curation."
-                      : "Dark diamonds are external reference records projected with the main set; uncovered records indicate reference gaps."}</p>
+                      ? "Black diamonds are candidates ranked by distance from the main dataset. Select candidates to add to curation."
+                      : "Black diamonds are external reference records projected with the main set. Uncovered records indicate gaps in the main set."}</p>
                   </div>
                   {candidateView && (
                     <div className="coverage-candidate-counts" data-testid="coverage-candidate-counts">
@@ -1169,7 +1190,7 @@ export default function CoverageWorkspace({
                             <article className="coverage-image-card" key={record.index} data-testid="coverage-candidate-work-item" data-index={record.index}>
                               <img src={api.coverageCandidateThumbnailUrl(run.run_id, record.index)} alt={record.filename} loading="lazy" />
                               <strong>{record.filename}</strong>
-                              <span className="coverage-image-label" style={{ background: classColors.get(record.label) || coverageLabelColors[0] }}>{record.label || "(unlabeled)"}</span>
+                              <CoverageClassBadge colors={classColors} label={record.label} />
                               <small>{record.split} · {candidateRole === "pool" ? "Gap score" : "Distance to main"} {record.score.toFixed(3)}</small>
                               {record.provisional_label && <small>Nearest main class: {record.provisional_label}</small>}
                             </article>
@@ -1185,7 +1206,7 @@ export default function CoverageWorkspace({
                             <article className="coverage-image-card" key={record.index} data-testid="coverage-selected-candidate" data-index={record.index}>
                               <img src={api.coverageCandidateThumbnailUrl(run.run_id, record.index)} alt={record.filename} loading="lazy" />
                               <strong>{record.filename}</strong>
-                              <span className="coverage-image-label" style={{ background: classColors.get(record.label) || coverageLabelColors[0] }}>{record.label || "(unlabeled)"}</span>
+                              <CoverageClassBadge colors={classColors} label={record.label} />
                               <small>{record.split}{record.obj_index == null ? "" : ` · Object ${record.obj_index + 1}`}</small>
                               {record.provisional_label && <small>Nearest main class: {record.provisional_label}</small>}
                             </article>
@@ -1200,7 +1221,7 @@ export default function CoverageWorkspace({
             <div className="coverage-metrics" aria-label="Coverage summary">
               <article><strong data-testid="coverage-image-count">{plottedPoints.length}</strong><span>{run.unit === "object" ? "Objects" : "Images"}</span></article>
               <article><strong data-testid="coverage-sparse-count">{candidateView?.main_sparse_count ?? (run.unit === "object" ? objectView?.sparse_count || 0 : run.sparse_count)}</strong><span>Top {run.unit === "object" ? 20 : 100 - run.sparse_percentile}% sparsity candidates</span></article>
-              <article><strong>{run.model_id}</strong><span>Feature model</span></article>
+              <article><strong title={run.model_id}>{run.model_id}</strong><span>Feature model</span></article>
               <article><strong data-testid="coverage-k-summary">{run.unit === "object" ? objectView?.k || 1 : run.k}</strong><span>Nearest neighbors (k)</span></article>
             </div>
             <p className="coverage-caveat">Sparse means relatively few nearby examples in this dataset. It is a review clue, not a measured real-world coverage guarantee.</p>
@@ -1212,7 +1233,22 @@ export default function CoverageWorkspace({
                 Clear selection ({selectedIndices.length})
               </button>
             </div>
-            <div className="coverage-plot" data-testid="coverage-plot">
+            <figure className="coverage-plot" data-testid="coverage-plot" aria-labelledby="coverage-plot-title">
+              <figcaption className="coverage-chart-caption">
+                <h3 id="coverage-plot-title" lang="zh-Hant">{coveragePresentation.title}</h3>
+                <div className="coverage-legend" role="group" aria-label="Coverage map legend">
+                  {candidatePoints.length > 0 && <span lang="zh-Hant"><i className="coverage-legend-swatch" aria-hidden="true" />資料集</span>}
+                  {effectiveColorMode === "class" ? labels.map((label) => (
+                    <span key={label} data-testid="coverage-class-legend-item" data-label={label}>
+                      <i className="coverage-legend-swatch" aria-hidden="true" style={{ background: classColors.get(label) || unknownCoverageClassColor }} />{label || "(unlabeled)"}
+                    </span>
+                  )) : <span lang="zh-Hant"><i className="coverage-legend-gradient" aria-hidden="true" />稀疏度由低到高</span>}
+                  {candidatePoints.length > 0 && <span lang="zh-Hant"><i className="coverage-legend-candidate" aria-hidden="true" />
+                    {coverageCandidateLabel(candidateRole)}
+                  </span>}
+                  {coveragePresentation.blockLabels.length > 0 && <span lang="zh-Hant">圖中數字＝主資料區塊號</span>}
+                </div>
+              </figcaption>
               {dimension === 2 ? (
                 <ScatterPlot2D
                   points={plottedPoints}
@@ -1226,10 +1262,7 @@ export default function CoverageWorkspace({
                   viewKey={`${run.run_id}:${run.unit}:${objectView?.method || run.method}:2:${effectiveColorMode}:${classFilter}`}
                   testIdPrefix="coverage"
                   colorValues={colorValues}
-                  labelPalette={coverageLabelColors}
-                  pointSizes={pointSizes}
-                  scoreValues={plottedScores}
-                  scoreLabel="Sparsity"
+                  coveragePresentation={coveragePresentation}
                 />
               ) : (
                 <ScatterPlot3D
@@ -1241,21 +1274,12 @@ export default function CoverageWorkspace({
                   onToggleCandidateSelection={toggleCandidateSelection}
                   viewKey={`${run.run_id}:${run.unit}:${objectView?.method || run.method}:3:${effectiveColorMode}:${classFilter}`}
                   colorValues={colorValues}
-                  labelPalette={coverageLabelColors}
-                  pointSizes={pointSizes}
-                  scoreValues={plottedScores}
-                  scoreLabel="Sparsity"
+                  axisTitles={visualizeSceneTitles}
+                  coveragePresentation={coveragePresentation}
                   testIdPrefix="coverage"
                 />
               )}
-            </div>
-            <div className="coverage-legend" aria-label="Coverage map legend">
-              {effectiveColorMode === "class" ? labels.map((label) => (
-                <span key={label} data-testid="coverage-class-legend-item" data-label={label}>
-                  <i className="coverage-legend-swatch" style={{ background: classColors.get(label) || coverageLabelColors[0] }} />{label || "(unlabeled)"}
-                </span>
-              )) : <span><i className="coverage-legend-gradient" />Sparse neighborhoods appear brighter; hover a point to read its score.</span>}
-            </div>
+            </figure>
             <section className="coverage-selection" aria-label={run.unit === "object" ? "Selected objects" : "Selected images"}>
               <div className="coverage-selection-heading">
               <div><h3>{run.unit === "object" ? "Selected objects" : "Selected images"}</h3><span data-testid="coverage-selected-count">{selectedRecords.length} selected</span></div>
@@ -1266,7 +1290,7 @@ export default function CoverageWorkspace({
                     <article className="coverage-image-card" key={record.index} data-testid="coverage-selected-image" data-index={record.index}>
                       <img src={api.coverageThumbnailUrl(run.run_id, record.index)} alt={record.filename} loading="lazy" />
                       <strong>{record.filename}</strong>
-                      <span className="coverage-image-label" style={{ background: classColors.get(record.label) || coverageLabelColors[0] }}>{record.label || "(unlabeled)"}</span>
+                      <CoverageClassBadge colors={classColors} label={record.label} />
                       <small>{record.split}</small>
                       {record.obj_index != null && <small>Object {record.obj_index + 1} · short side {record.short_px ?? "?"} px</small>}
                     </article>
@@ -1275,15 +1299,28 @@ export default function CoverageWorkspace({
               ) : <p className="coverage-empty-selection">No {run.unit === "object" ? "objects" : "images"} selected yet. Click a point or drag a box on the map.</p>}
             </section>
           </>
+        ) : busy || job?.state === "cancelled" || job?.state === "failed" ? (
+          <section className="coverage-pending">
+            <h2>{busy ? "Preparing your coverage map" : job?.state === "cancelled" ? "Analysis was cancelled" : "Analysis could not finish"}</h2>
+            <p>{busy ? "Results will appear here when the worker finishes." : "Your folder and settings are still available in Coverage setup."}</p>
+          </section>
         ) : (
-          <div className="empty-canvas coverage-empty-canvas">
-            <div className="empty-illustration" aria-hidden="true"><span className="orbit orbit-one" /><span className="orbit orbit-two" /><i className="dot dot-one" /><i className="dot dot-two" /><i className="dot dot-three" /><i className="dot dot-four" /><b>CV</b></div>
-            <h3>Start a separate coverage analysis</h3>
-            <p>Choose an image dataset and local feature model. The analysis will run without requiring a prior Visualize run.</p>
-            <div className="empty-facts"><span><b>01</b> Choose images</span><span><b>02</b> Extract features locally</span><span><b>03</b> Inspect sparse regions</span></div>
-          </div>
+          <section className="coverage-start" aria-labelledby="coverage-start-title">
+            <div>
+              <h2 id="coverage-start-title">See where your dataset is thin</h2>
+              <p>Start with one dataset. Use the map to inspect uncommon images or objects, then bring in candidate photos to fill the gaps.</p>
+              <button className="workspace-primary" type="button" disabled={objectPolicyTuning} onClick={() => {
+                if (canRun) runButton.current?.focus();
+                else if (!hasFolder) void chooseFolder();
+                else modelInput.current?.focus();
+              }}>{hasFolder ? "Review setup" : "Add image folder"}</button>
+            </div>
+            <dl>
+              <div><dt>Embedding map</dt><dd>Choose points to inspect images or YOLO object crops with few close neighbors.</dd></div>
+              <div><dt>Attribute grid</dt><dd>For whole images, find missing combinations of class, split, brightness or other properties.</dd></div>
+            </dl>
+          </section>
         )}
-        <footer className="canvas-footer"><span>VisualLatent · React Web</span><span>{viewMode === "attribute" ? "Attribute completeness" : run?.unit === "object" ? "Object-level coverage" : "Image-level coverage"}</span></footer>
       </main>
     </div>
   );

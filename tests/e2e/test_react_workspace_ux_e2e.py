@@ -1,0 +1,194 @@
+"""Browser checks of task navigation, sample analysis and worker recovery."""
+
+import re
+from pathlib import Path
+
+import pytest
+from PIL import Image
+from playwright.sync_api import expect, sync_playwright
+
+from react_web_shell import create_app
+from .test_react_web_shell_e2e import _start_api, _worker_fixture_model
+
+
+pytestmark = pytest.mark.e2e
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture
+def base_url(tmp_path, monkeypatch):
+    if not (ROOT / "web" / "dist" / "index.html").is_file():
+        pytest.skip("build the LV React frontend first")
+    monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cache"))
+    server, thread, url = _start_api(create_app(
+        model_catalog=lambda: ["fixture-model"], model_loader=_worker_fixture_model,
+    ))
+    try:
+        yield url
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+
+
+@pytest.mark.parametrize("width", [1440, 768, 390])
+def test_workspace_tasks_are_visible_and_keyboard_operable(base_url, width):
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": width, "height": 900})
+        page.goto(base_url)
+        navigation = page.get_by_role("navigation", name="LV tools")
+        page.keyboard.press("Tab")
+        skip = page.get_by_role("link", name="Skip to workspace")
+        expect(skip).to_be_focused()
+        skip.press("Enter")
+        expect(page.locator("#lv-workspace-content")).to_be_focused()
+        expect(navigation.get_by_role("button", name="Visualize", exact=True)).to_have_attribute("aria-current", "page")
+        for task in ("Compare", "Coverage", "More tools", "Curation"):
+            expect(navigation.get_by_role("button", name=task, exact=task != "Curation")).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+        assert page.evaluate("""() => {
+          const status = document.querySelector('.workspace-worker').getBoundingClientRect();
+          return [...document.querySelectorAll('.workspace-navigation > button, .workspace-more > button')].every(button => {
+            const box = button.getBoundingClientRect();
+            return status.right <= box.left || status.left >= box.right || status.bottom <= box.top || status.top >= box.bottom;
+          });
+        }""")
+        if width == 390:
+            expect(page.get_by_role("heading", name="Visualize embeddings")).to_be_in_viewport()
+            expect(page.get_by_role("textbox", name="Image folder", exact=True)).not_to_be_visible()
+            page.get_by_role("button", name="Add image folder", exact=True).click()
+            expect(page.get_by_role("textbox", name="Image folder", exact=True)).to_be_focused()
+            page.get_by_role("button", name="Hide run setup").click()
+
+        more = navigation.get_by_role("button", name=re.compile(r"^More tools"))
+        more.focus()
+        more.press("Enter")
+        expect(more).to_have_attribute("aria-expanded", "true")
+        expect(navigation.get_by_text("Locate changes within aligned images.")).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+        page.keyboard.press("Escape")
+        expect(more).to_be_focused()
+        expect(more).to_have_attribute("aria-expanded", "false")
+
+        more.press("Space")
+        differences = navigation.get_by_test_id("open-groupdiff")
+        differences.focus()
+        differences.press("Enter")
+        expect(more).to_have_accessible_name("More tools: Image differences")
+        expect(more).to_have_attribute("aria-expanded", "false")
+        expect(page.get_by_test_id("groupdiff-run")).to_be_visible()
+        browser.close()
+
+
+def test_offline_sample_and_worker_retry_preserve_setup(base_url):
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        page.route("**/api/v1/health", lambda route: route.fulfill(status=503, json={"message": "Fixture offline"}))
+        page.goto(base_url)
+        expect(page.get_by_text("Local worker offline", exact=True)).to_be_visible()
+        expect(page.get_by_role("button", name="Run analysis")).to_be_disabled()
+
+        page.get_by_role("button", name="Add image folder", exact=True).click()
+        folder = page.get_by_role("textbox", name="Image folder", exact=True)
+        expect(folder).to_be_focused()
+        folder.fill("/fixture/local-images")
+        folder.press("Enter")
+        expect(page.get_by_role("list", name="Selected folders")).to_contain_text("local-images")
+        expect(page.get_by_role("button", name="Choose folder from device")).to_have_count(0)
+
+        requests = []
+        page.on("request", lambda request: requests.append(request.url) if "/api/" in request.url else None)
+        sample = page.get_by_role("button", name="Explore sample", exact=True)
+        sample.click()
+        expect(page.get_by_role("heading", name="Sample embeddings")).to_be_focused()
+        page.get_by_role("button", name="Scratch", exact=True).click()
+        example = page.get_by_test_id("visualize-example")
+        expect(example.get_by_role("button", name=re.compile("Scratch sample"))).to_have_count(12)
+        marker = example.get_by_role("button", name="Scratch sample 13, test")
+        marker.focus()
+        marker.press("Enter")
+        expect(marker).to_have_attribute("aria-pressed", "true")
+        expect(example.get_by_role("region", name="Sample point details")).to_contain_text("Sample 13")
+        page.get_by_role("button", name="Close sample").click()
+        expect(sample).to_be_focused()
+        assert requests == []
+
+        page.unroute("**/api/v1/health")
+        page.get_by_role("button", name="Retry", exact=True).click()
+        expect(page.get_by_text("Local worker connected", exact=True)).to_be_visible()
+        expect(page.get_by_role("button", name="Run analysis")).to_be_enabled()
+        expect(page.get_by_role("list", name="Selected folders")).to_contain_text("local-images")
+        browser.close()
+
+
+def test_previous_result_survives_failed_run_and_source_image_can_be_inspected(base_url, tmp_path):
+    image_dir = tmp_path / "train" / "surface"
+    image_dir.mkdir(parents=True)
+    for index, color in enumerate(((45, 80, 145), (164, 70, 80), (212, 153, 24))):
+        Image.new("RGB", (80, 65), color).save(image_dir / f"part-{index}.png")
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        page.goto(base_url)
+        page.get_by_test_id("projection-sumap").uncheck()
+        page.get_by_test_id("projection-pca").check()
+        page.get_by_role("textbox", name="Image folder", exact=True).fill(str(image_dir.parent))
+        run_button = page.get_by_role("button", name="Run analysis")
+        run_button.click()
+        expect(page.get_by_test_id("job-status")).to_contain_text("Completed")
+        points = page.get_by_test_id("embedding-point")
+        expect(points).to_have_count(3)
+        points.first.focus()
+        points.first.press("Enter")
+        current_filename = page.get_by_test_id("selected-image-name").inner_text()
+        preview = page.get_by_role("button", name="Open full-size image")
+        preview.click()
+        source = page.get_by_role("dialog", name=current_filename)
+        expect(source.get_by_text("80 × 65 px")).to_be_visible()
+        zoom = source.get_by_role("button", name="100%")
+        zoom.click()
+        expect(zoom).to_have_attribute("aria-pressed", "true")
+        page.keyboard.press("Escape")
+        expect(source).not_to_be_visible()
+        expect(preview).to_be_focused()
+
+        page.get_by_test_id("projection-tsne").check()
+        expect(page.get_by_text("Setup changed · rerun to update", exact=True)).to_be_visible()
+        expect(points).to_have_count(3)
+        page.route("**/api/v1/visualize/jobs", lambda route: route.fulfill(status=422, json={"message": "Fixture run failed"}))
+        run_button.click()
+        expect(page.get_by_text("Fixture run failed", exact=True)).to_be_visible()
+        expect(page.get_by_text("Previous result", exact=True)).to_be_visible()
+        expect(points).to_have_count(3)
+        expect(page.get_by_test_id("selected-image-name")).to_have_text(current_filename)
+        expect(page.get_by_test_id("selection-count")).to_have_text("1 selected")
+
+        page.get_by_test_id("dimension-3d").click()
+        chart = page.get_by_test_id("embedding-plot-3d")
+        camera = chart.get_by_role("group", name="3D camera views")
+        top_view = camera.get_by_role("button", name="View C1 and C2")
+        expect(top_view).to_be_enabled()
+        top_view.focus()
+        page.keyboard.press("Enter")
+        expect(camera.get_by_role("status")).to_have_text("XY shown")
+        plot_query = "[data-testid='embedding-plot-3d'] .js-plotly-plot"
+        page.wait_for_function("selector => document.querySelector(selector)?.layout.scene.camera.eye.z === 2.6", arg=plot_query)
+
+        keyboard_points = chart.get_by_role("group", name="Keyboard point selection")
+        current_point = keyboard_points.locator("button[tabindex='0']")
+        current_point.focus()
+        page.keyboard.press("ArrowRight")
+        expect(current_point).to_be_focused()
+        expect(current_point).to_have_accessible_name(re.compile(r"point 2 of 3$"))
+        page.keyboard.press("Space")
+        expect(current_point).to_have_attribute("aria-pressed", "true")
+        assert page.locator(plot_query).evaluate("plot => plot.layout.scene.camera.eye.z") == 2.6
+
+        perspective = camera.get_by_role("button", name="Reset to perspective view")
+        perspective.focus()
+        page.keyboard.press("Enter")
+        expect(camera.get_by_role("status")).to_have_text("Perspective shown")
+        page.wait_for_function("selector => document.querySelector(selector)?.layout.scene.camera.eye.z === 1.42", arg=plot_query)
+        browser.close()

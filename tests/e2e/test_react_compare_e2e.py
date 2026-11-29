@@ -90,14 +90,81 @@ def test_lv_web_02_img_01_react_compare_flow_with_local_worker(tmp_path: Path, m
             expect(page.get_by_role("heading", name="Overall image drift")).to_be_visible()
             expect(page.get_by_role("button", name="(全部影像)", exact=True)).to_be_visible()
             page.get_by_label("Comparison projection", exact=True).select_option("pca")
-            expect(page.get_by_test_id("comparison-point")).to_have_count(8, timeout=60_000)
-            first_point = page.get_by_test_id("comparison-point").nth(0)
+            plot_2d = page.get_by_test_id("comparison-plot-2d")
+            comparison_points = plot_2d.get_by_test_id("comparison-point")
+            expect(comparison_points).to_have_count(8, timeout=60_000)
+            expect(plot_2d.locator('[role="button"][tabindex="0"]')).to_have_count(1)
+            first_point = comparison_points.first
             first_point.focus()
+            page.keyboard.press("ArrowRight")
+            expect(comparison_points.nth(1)).to_be_focused()
+            page.keyboard.press("End")
+            expect(comparison_points.last).to_be_focused()
+            page.keyboard.press("Space")
+            expect(comparison_points.last).to_have_attribute("aria-pressed", "true")
+            page.keyboard.press("Home")
+            expect(first_point).to_be_focused()
+            expect(comparison_points.last).to_have_attribute("aria-pressed", "true")
+            expect(plot_2d.locator('[role="button"][tabindex="0"]')).to_have_count(1)
             first_point.press("Enter")
             expect(page.get_by_test_id("comparison-focused-record")).to_contain_text("Group A")
             expect(page.get_by_test_id("comparison-focused-record")).to_be_visible()
             expect(page.get_by_test_id("comparison-point")).to_have_count(8, timeout=60_000)
             expect(page.locator(".compare-gallery-grid img").first).to_be_visible()
+
+            page.set_viewport_size({"width": 768, "height": 1000})
+            page.wait_for_function("""() => {
+                const svg = document.querySelector('[data-testid="comparison-plot-2d"] svg');
+                const tick = svg?.querySelector('.comparison-chart-tick');
+                const scale = svg?.getScreenCTM()?.a;
+                return tick && scale && parseFloat(getComputedStyle(tick).fontSize) * scale >= 11.9;
+            }""")
+            page.set_viewport_size({"width": 1280, "height": 720})
+
+            page.get_by_role("button", name="3D", exact=True).click()
+            plot_3d = page.get_by_test_id("comparison-plot-3d")
+            expect(plot_3d.get_by_test_id("comparison-point")).to_have_count(8, timeout=60_000)
+            block_count = page.get_by_role("slider", name="Number of blocks")
+            expect(block_count).to_have_attribute("max", "8")
+            with page.expect_response(
+                lambda response: response.url.endswith("/blocks")
+                and response.request.method == "POST"
+                and response.request.post_data_json.get("k") == 4,
+            ) as layout_response:
+                block_count.press("Home")
+            layout = layout_response.value.json()
+            assert sum(center["count"] for center in layout["centers"]) == 8
+            block = max(layout["centers"], key=lambda center: center["count"])
+            page.wait_for_function(
+                """expected => {
+                    const plot = document.querySelector('[data-testid="comparison-plot-3d"] .js-plotly-plot');
+                    const annotations = plot?.layout?.scene?.annotations?.map(annotation => annotation.text);
+                    return JSON.stringify(annotations) === JSON.stringify(expected);
+                }""",
+                arg=[str(center["block_id"]) for center in layout["centers"]],
+            )
+            with page.expect_response(
+                lambda response: response.url.endswith("/blocks")
+                and response.request.method == "POST"
+                and response.request.post_data_json.get("block_id") == block["block_id"],
+            ) as block_response:
+                page.get_by_label("Block to inspect").select_option(str(block["block_id"]))
+            members = block_response.value.json()["drilldown_points"]
+            expected = [(member["group"], str(member["index"])) for member in members]
+            drilldown = page.get_by_test_id("comparison-block-plot-2d")
+            block_points = drilldown.get_by_test_id("comparison-block-point")
+            expect(block_points).to_have_count(block["count"])
+            assert [(point.get_attribute("data-group"), point.get_attribute("data-index")) for point in block_points.all()] == expected
+            expect(drilldown.locator('[role="button"][tabindex="0"]')).to_have_count(1)
+            block_points.first.focus()
+            page.keyboard.press("End")
+            expect(block_points.last).to_be_focused()
+            page.keyboard.press("Home")
+            expect(block_points.first).to_be_focused()
+            block_points.first.press("Enter")
+            expect(block_points.first).to_have_attribute("aria-pressed", "true")
+            expect(page.get_by_test_id("comparison-focused-record")).to_contain_text(members[0]["filename"])
+
             page.get_by_label("Comparison unit").select_option("object")
             expect(page.get_by_role("heading", name="Your comparison workspace is ready")).to_be_visible()
             expect(page.get_by_role("heading", name="Overall image drift")).to_have_count(0)
@@ -626,7 +693,7 @@ def test_lv_web_02_obj_01_react_object_compare_flow_with_local_worker(tmp_path: 
             page.get_by_role("button", name="Run comparison").click()
             expect(page.get_by_test_id("compare-job-status")).to_contain_text("Completed", timeout=60_000)
             expect(page.get_by_role("heading", name="Drift by shared class")).to_be_visible()
-            warning = page.locator(".alert-warning")
+            warning = page.locator("main.compare-results .alert-warning").filter(has_text="Classes only in")
             expect(warning).to_contain_text("a_only (1)")
             expect(warning).to_contain_text("b_only (1)")
             expect(page.get_by_role("button", name="widget", exact=True)).to_be_visible()
@@ -800,8 +867,12 @@ def test_lv_web_02_state_01_filters_reset_selection_and_compare_images_handoff_v
             expect(page.get_by_test_id("comparison-focused-record")).to_have_count(0)
             expect(page.locator(".clear-selection")).to_have_count(0)
 
-            high_confidence = page.get_by_role("button", name="Select group-1.png from group B", exact=True).nth(1)
-            high_confidence.focus()
+            points_3d = page.get_by_test_id("comparison-plot-3d").get_by_test_id("comparison-point")
+            high_confidence = points_3d.last
+            assert (high_confidence.get_attribute("aria-label") or "").startswith("Select group-1.png, det-b")
+            points_3d.first.focus()
+            page.keyboard.press("End")
+            expect(high_confidence).to_be_focused()
             page.keyboard.press("Enter")
             expect(page.get_by_test_id("comparison-focused-record")).to_contain_text("group-1.png")
             expect(high_confidence).to_have_attribute("aria-pressed", "true")
@@ -813,16 +884,29 @@ def test_lv_web_02_state_01_filters_reset_selection_and_compare_images_handoff_v
             expect(points).to_have_count(3, timeout=60_000)
             expect(page.get_by_test_id("comparison-focused-record")).to_have_count(0)
             expect(page.locator(".clear-selection")).to_have_count(0)
-            expect(page.locator('.screen-reader-points button[aria-pressed="true"]')).to_have_count(0)
+            expect(page.get_by_test_id("comparison-plot-3d").locator('[data-testid="comparison-point"][aria-pressed="true"]')).to_have_count(0)
+
+            expect(page.get_by_role("slider", name="Number of blocks")).to_have_count(0)
+            block_to_inspect = page.get_by_label("Block to inspect")
+            expect(block_to_inspect.locator("option")).to_have_count(2)
+            block_to_inspect.select_option("0")
+            expect(page.get_by_test_id("comparison-block-point")).to_have_count(3)
 
             page.get_by_role("button", name="2D", exact=True).click()
-            expect(page.locator(".compare-scatter")).to_be_visible(timeout=60_000)
+            chart = page.locator(".compare-scatter")
+            expect(chart).to_be_visible(timeout=60_000)
             expect(points).to_have_count(3, timeout=60_000)
-            chart = page.locator(".compare-scatter").bounding_box()
-            assert chart is not None
-            page.mouse.move(chart["x"] + 2, chart["y"] + 2)
+            x0, y0, x1, y1 = chart.evaluate("""svg => {
+                svg.scrollIntoView({ block: 'center' });
+                const { x, y, width, height } = svg.viewBox.baseVal;
+                const screen = svg.getScreenCTM();
+                const start = new DOMPoint(x + 2, y + 2).matrixTransform(screen);
+                const end = new DOMPoint(x + width - 2, y + height - 2).matrixTransform(screen);
+                return [start.x, start.y, end.x, end.y];
+            }""")
+            page.mouse.move(x0, y0)
             page.mouse.down()
-            page.mouse.move(chart["x"] + chart["width"] - 2, chart["y"] + chart["height"] - 2, steps=10)
+            page.mouse.move(x1, y1, steps=10)
             page.mouse.up()
             expect(page.get_by_role("heading", name="Selected records (3)")).to_be_visible()
             page.get_by_test_id("add-comparison-selection-to-curation").click()

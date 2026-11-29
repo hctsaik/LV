@@ -119,6 +119,23 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _drag_plot_surface(page, plot, *, lasso=False):
+    surface = plot.locator(".nsewdrag").first
+    surface.scroll_into_view_if_needed()
+    bounds = surface.bounding_box()
+    assert bounds is not None
+    left = bounds["x"] + 3
+    right = bounds["x"] + bounds["width"] - 3
+    top = bounds["y"] + 3
+    bottom = bounds["y"] + bounds["height"] - 3
+    path = [(right, top), (right, bottom), (left, bottom), (left, top)] if lasso else [(right, bottom)]
+    page.mouse.move(left, top)
+    page.mouse.down()
+    for x, y in path:
+        page.mouse.move(x, y, steps=8)
+    page.mouse.up()
+
+
 def _wait_http(url: str, server_thread: threading.Thread, timeout: float = 60) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -777,12 +794,50 @@ def test_lv_web_01_cs_01_visible_class_similarity_evidence(
             page.get_by_role("button", name="Run analysis").click()
             expect(page.get_by_test_id("job-status")).to_contain_text("Completed", timeout=30_000)
 
+            plot = page.get_by_test_id("embedding-plot")
+            banana_point = plot.locator("[data-symbol=square] > rect")
+            assert banana_point.evaluate("point => getComputedStyle(point).fill") == "rgb(243, 156, 18)"
+            page.get_by_label("Filter by class").select_option("banana")
+            expect(plot.get_by_test_id("embedding-point")).to_have_count(2)
+            assert banana_point.evaluate("point => getComputedStyle(point).fill") == "rgb(243, 156, 18)"
+            expect(page.get_by_role("group", name="Splits by shape").get_by_text("test", exact=True)).to_be_visible()
+            page.get_by_label("Filter by class").select_option("all")
+
+            color_by = page.get_by_label("Color embedding by")
+            with page.expect_response(lambda response: "/label-disagreement?" in response.url) as response:
+                color_by.select_option("disagreement")
+            pairs = response.value.json()["pairs"]
+            assert pairs
+            legend = page.get_by_test_id("visualize-disagreement-legend")
+            expect(legend.get_by_text("相鄰異類", exact=True)).to_be_visible()
+            for tick in ("0", "0.5", "1"):
+                expect(legend.get_by_text(tick, exact=True)).to_be_visible()
+            pair_marks = page.get_by_test_id("visualize-disagreement-pair")
+            expect(pair_marks).to_have_count(len(pairs))
+            assert [[int(mark.get_attribute(axis)) for axis in ("data-left-index", "data-right-index")] for mark in pair_marks.all()] == pairs
+            page.get_by_label("Filter by class").select_option("banana")
+            expect(pair_marks).to_have_count(0)
+            page.get_by_label("Filter by class").select_option("all")
+            page.get_by_test_id("dimension-3d").click()
+            scene = page.locator("[data-testid=embedding-plot-3d] .js-plotly-plot")
+            expect(scene).to_be_visible()
+            page.wait_for_function("document.querySelector('[data-testid=embedding-plot-3d] .js-plotly-plot')?.data?.[0]?.marker?.cmax === 1")
+            assert scene.evaluate("p => [p.data[0].marker.cmin, p.data[0].marker.cmax]") == [0, 1]
+            assert scene.evaluate("p => p.data.find(trace => trace.name === '相鄰異類').x.length") == len(pairs) * 3
+            page.get_by_test_id("dimension-2d").click()
+            color_by.select_option("class")
+            expect(legend).to_have_count(0)
+            expect(pair_marks).to_have_count(0)
+
             page.get_by_test_id("open-class-similarity").click()
             expect(page.get_by_test_id("class-similarity-workspace")).to_be_visible()
             page.get_by_role("button", name="Calculate class similarity").click()
             expect(page.get_by_test_id("class-similarity-summary")).to_contain_text("eligible", timeout=15_000)
             expect(page.get_by_test_id("class-similarity-row")).to_have_count(4)
             expect(page.get_by_role("img", name="margin distribution scatter plot")).to_be_visible()
+            expect(page.get_by_role("img", name="margin distribution scatter plot").get_by_test_id("class-similarity-box-summary")).to_have_count(2)
+            expect(page.get_by_text("t=0.000000", exact=True)).to_be_visible()
+            expect(page.get_by_text("箱型圖使用全量 · 散點顯示 4/4", exact=True)).to_be_visible()
             expect(page.get_by_role("img", name="Workload curve")).to_be_visible()
             page.get_by_label("Visible classes").select_option(label=["apple"])
             expect(page.get_by_test_id("class-similarity-candidate-count")).to_contain_text("4 candidates")
@@ -812,7 +867,7 @@ def test_lv_web_01_cs_01_visible_class_similarity_evidence(
 
             page.get_by_role("button", name="Clear selection (4)").click()
             scatter = page.locator("svg[aria-label='margin distribution scatter plot']")
-            scatter.scroll_into_view_if_needed()
+            scatter.evaluate("plot => plot.scrollIntoView({ block: 'center' })")
             scatter_box = scatter.bounding_box()
             assert scatter_box is not None
             page.mouse.move(scatter_box["x"] + scatter_box["width"] * 72 / 800,
@@ -1317,13 +1372,27 @@ def test_lv_web_01_ic_04_kmeans_drilldown_and_multiselection(
             expect(page.get_by_test_id("job-status")).to_contain_text("Completed", timeout=180_000)
             expect(page.get_by_test_id("embedding-point")).to_have_count(12)
 
-            for point_index in (0, 1):
-                point = page.get_by_test_id("embedding-point").nth(point_index)
-                point.focus()
-                point.press("Enter")
+            plot = page.get_by_test_id("embedding-plot")
+            expect(plot.get_by_text("Component 1", exact=True)).to_be_visible()
+            expect(plot.get_by_text("Component 2", exact=True)).to_be_visible()
+            expect(plot.locator(".visualize-tick").first).to_be_visible()
+
+            first_point, second_point = [page.get_by_test_id("embedding-point").nth(i) for i in (0, 1)]
+            expect(plot.locator('[data-testid=embedding-point][tabindex="0"]')).to_have_count(1)
+            first_point.focus()
+            first_point.press("ArrowRight")
+            expect(second_point).to_be_focused()
+            second_point.press("Enter")
+            second_point.press("Home")
+            expect(first_point).to_be_focused()
+            first_point.press("Space")
             expect(page.get_by_test_id("selection-count")).to_have_text("2 selected")
             page.get_by_test_id("dimension-3d").click()
             expect(page.get_by_test_id("embedding-plot-3d")).to_be_visible(timeout=60_000)
+            page.wait_for_function("document.querySelector('[data-testid=embedding-plot-3d] .js-plotly-plot')?.layout?.scene?.xaxis?.title?.text === 'C1'")
+            assert page.locator("[data-testid=embedding-plot-3d] .js-plotly-plot").evaluate(
+                "plot => [plot.layout.scene.yaxis.title.text, plot.layout.scene.zaxis.title.text]"
+            ) == ["C2", "C3"]
             page.get_by_test_id("kmeans-count").press("Home")
             expect(page.get_by_test_id("kmeans-status")).to_contain_text("4 個區塊", timeout=30_000)
             page.get_by_test_id("cluster-block-select").select_option(index=0)
@@ -1331,33 +1400,14 @@ def test_lv_web_01_ic_04_kmeans_drilldown_and_multiselection(
 
             page.get_by_test_id("block-selection-mode-box").click()
             box_plot = page.locator("[data-testid='block-plot'] .js-plotly-plot")
-            box_bounds = box_plot.bounding_box()
-            assert box_bounds is not None
-            page.mouse.move(box_bounds["x"] + 75, box_bounds["y"] + 55)
-            page.mouse.down()
-            page.mouse.move(box_bounds["x"] + box_bounds["width"] - 20,
-                            box_bounds["y"] + box_bounds["height"] - 25, steps=12)
-            page.mouse.up()
+            _drag_plot_surface(page, box_plot)
             expect(page.get_by_test_id("selection-count")).not_to_have_text("2 selected")
 
             page.get_by_role("button", name="Clear selection").click()
             expect(page.get_by_test_id("selection-count")).to_have_text("0 selected")
             page.get_by_test_id("block-selection-mode-lasso").click()
             lasso_plot = page.locator("[data-testid='block-plot'] .js-plotly-plot")
-            lasso_bounds = lasso_plot.bounding_box()
-            assert lasso_bounds is not None
-            path = [
-                (lasso_bounds["x"] + 75, lasso_bounds["y"] + 55),
-                (lasso_bounds["x"] + lasso_bounds["width"] - 20, lasso_bounds["y"] + 55),
-                (lasso_bounds["x"] + lasso_bounds["width"] - 20, lasso_bounds["y"] + lasso_bounds["height"] - 25),
-                (lasso_bounds["x"] + 75, lasso_bounds["y"] + lasso_bounds["height"] - 25),
-                (lasso_bounds["x"] + 75, lasso_bounds["y"] + 55),
-            ]
-            page.mouse.move(*path[0])
-            page.mouse.down()
-            for x, y in path[1:]:
-                page.mouse.move(x, y, steps=5)
-            page.mouse.up()
+            _drag_plot_surface(page, lasso_plot, lasso=True)
             expect(page.get_by_test_id("selection-count")).not_to_have_text("0 selected")
             selected_before_switch = page.get_by_test_id("selection-count").inner_text()
             page.get_by_test_id("dimension-2d").click()
@@ -1465,13 +1515,15 @@ def test_lv_web_01_ic_04_real_model_matches_streamlit_kmeans_and_drilldown(
             )
             expect(page.get_by_test_id("cluster-block-select")).to_be_enabled()
 
-            base_request, base_response = next(
+            # Both overview and drilldown responses include the full partition.
+            # The already-selected initial block may survive the K slider change.
+            base_responses = [
                 (request, response)
                 for request, response in reversed(block_responses)
-                if request.get("k") == 4
-                and request.get("method") == "pca"
-                and request.get("block_id") is None
-            )
+                if request.get("k") == 4 and request.get("method") == "pca"
+            ]
+            assert base_responses, f"Captured KMeans requests: {[item[0] for item in block_responses]}"
+            base_request, base_response = base_responses[0]
             assert base_request["model_id"] == "dinov2_vits14"
             assert base_response["k"] == 4
             indices = [int(point["index"]) for point in view_points]
@@ -2265,14 +2317,8 @@ def test_lv_web_03_img_01_visible_coverage_projection_box_selection_and_clear(
 
             page.get_by_test_id("coverage-selection-mode-box").click()
             plot = page.locator("[data-testid='coverage-plot'] .js-plotly-plot")
-            bounds = plot.bounding_box()
-            assert bounds is not None
-            page.mouse.move(bounds["x"] + 58, bounds["y"] + 20)
-            page.mouse.down()
-            page.mouse.move(bounds["x"] + bounds["width"] - 18,
-                            bounds["y"] + bounds["height"] - 45, steps=8)
-            page.mouse.up()
-            expect(page.get_by_test_id("coverage-selected-count")).to_contain_text("selected")
+            _drag_plot_surface(page, plot)
+            expect(page.get_by_test_id("coverage-selected-count")).not_to_have_text("0 selected")
             expect(page.get_by_test_id("coverage-selected-image")).not_to_have_count(0)
             selected = page.get_by_test_id("coverage-selected-image").first
             thumbnail_src = selected.locator("img").get_attribute("src")
@@ -2292,6 +2338,20 @@ def test_lv_web_03_img_01_visible_coverage_projection_box_selection_and_clear(
                 page.get_by_test_id("coverage-dimension-3d").click()
             expect(page.locator("[data-testid='coverage-plot'] [data-testid='coverage-plot-3d']")).to_be_visible()
             expect(page.get_by_test_id("coverage-point")).to_have_count(4)
+            point_controls = page.get_by_role("group", name="Keyboard point selection")
+            expect(point_controls.locator("button[tabindex='0']")).to_have_count(1)
+            first_point, second_point = [point_controls.get_by_test_id("coverage-point").nth(index) for index in (0, 1)]
+            first_point.focus()
+            first_point.press("ArrowRight")
+            expect(second_point).to_be_focused()
+            assert second_point.bounding_box()["width"] > 100
+            previous_second_state = second_point.get_attribute("aria-pressed")
+            second_point.press("Space")
+            expect(second_point).to_have_attribute("aria-pressed", "false" if previous_second_state == "true" else "true")
+            second_point.press("Enter")
+            expect(second_point).to_have_attribute("aria-pressed", previous_second_state)
+            second_point.press("Home")
+            expect(first_point).to_be_focused()
 
             with page.expect_response(lambda response: "/coverage/runs/" in response.url
                                       and response.url.endswith("/projections")
@@ -2542,14 +2602,8 @@ def test_lv_web_03_img_01_real_model_visible_streamlit_sparsity_parity(
 
             page.get_by_test_id("coverage-selection-mode-box").click()
             plot = page.locator("[data-testid='coverage-plot'] .js-plotly-plot")
-            bounds = plot.bounding_box()
-            assert bounds is not None
-            page.mouse.move(bounds["x"] + 58, bounds["y"] + 20)
-            page.mouse.down()
-            page.mouse.move(bounds["x"] + bounds["width"] - 18,
-                            bounds["y"] + bounds["height"] - 45, steps=8)
-            page.mouse.up()
-            expect(page.get_by_test_id("coverage-selected-count")).to_contain_text("selected")
+            _drag_plot_surface(page, plot)
+            expect(page.get_by_test_id("coverage-selected-count")).not_to_have_text("0 selected")
             selected = page.get_by_test_id("coverage-selected-image").first
             expect(selected).to_be_visible()
             thumbnail_src = selected.locator("img").get_attribute("src")
@@ -3469,9 +3523,16 @@ def test_lv_web_01_cart_01_visible_curation_exports_and_new_pid_readback(
         page.get_by_test_id("open-curation").click()
         expect(page.get_by_test_id("curation-empty")).to_be_visible()
         expect(page.get_by_test_id("curation-export-csv")).to_be_disabled()
-        page.get_by_role("button", name="Visualize").click()
-        page.get_by_test_id("embedding-point").nth(0).click()
-        page.get_by_test_id("embedding-point").nth(1).click()
+        page.get_by_role("button", name="Visualize", exact=True).click()
+        points = page.get_by_test_id("embedding-point")
+        points.first.scroll_into_view_if_needed()
+        # Neighbouring points can overlap their enlarged hit areas. A click on the
+        # plotted centre must select the nearest point regardless of SVG draw order.
+        for index in (0, 1):
+            point = points.nth(index)
+            centre = point.evaluate("point => new DOMPoint(0, 0).matrixTransform(point.getScreenCTM()).toJSON()")
+            page.mouse.click(centre["x"], centre["y"])
+            expect(point).to_have_attribute("aria-pressed", "true")
         expect(page.get_by_test_id("selection-count")).to_have_text("2 selected")
 
         page.get_by_test_id("add-selection-to-curation").click()
@@ -3509,7 +3570,12 @@ def test_lv_web_01_cart_01_visible_curation_exports_and_new_pid_readback(
             page.get_by_label("Metric value").fill(str(value))
             page.get_by_role("button", name="Add metric").click()
             expect(page.locator(".alert-info")).to_contain_text("Added review_accuracy to round")
-        expect(page.get_by_test_id("active-learning-curve-chart")).to_be_visible()
+        curve = page.get_by_test_id("active-learning-curve-chart")
+        expect(curve).to_be_visible()
+        expect(curve.locator('[data-axis-tick="x"]').first).to_be_visible()
+        expect(curve.locator('[data-axis-tick="y"]').first).to_be_visible()
+        page.get_by_text("View chart values", exact=True).click()
+        expect(page.locator(".learning-curve-values tbody tr")).to_have_count(2)
         expect(page.get_by_test_id("active-learning-round")).to_have_count(2)
         probe_round_id = rounds[0]["round_id"]
         page.get_by_test_id(f"active-learning-probe-{probe_round_id}").click()
@@ -3597,7 +3663,7 @@ def test_lv_web_01_cart_01_visible_curation_exports_and_new_pid_readback(
         expect(page.get_by_test_id("active-learning-round")).to_have_count(2)
         assert len(page.request.get(restarted_url + "/api/v1/rounds").json()["rounds"]) == 2
         expect(page.get_by_test_id("labeling-readback-audit")).to_contain_text("2 corrected image(s)")
-        page.get_by_role("button", name="Visualize").click()
+        page.get_by_role("button", name="Visualize", exact=True).click()
         page.get_by_test_id("model-choice-fixture-model").check()
         page.get_by_label("Supervised UMAP").uncheck()
         page.get_by_label("PCA").check()
@@ -3856,7 +3922,7 @@ def test_lv_web_10_send_readback_cross_repo_react_browser_journey(
         expect(lv_page.get_by_test_id("labeling-readback-audit")).to_contain_text(
             f"{expected_labeled} corrected image(s) · {expected_labeled} audit event(s)"
         )
-        lv_page.get_by_role("button", name="Visualize").click()
+        lv_page.get_by_role("button", name="Visualize", exact=True).click()
         lv_page.get_by_role("button", name="Run analysis").click()
         expect(lv_page.get_by_test_id("job-status")).to_contain_text("Completed", timeout=60_000)
         point_labels = [
@@ -5563,6 +5629,7 @@ def test_lv_web_05_case_01_visible_case_intake_source_navigation_and_region_revi
             created_cases: list[dict] = []
             added_sources: list[dict] = []
             page.goto(base_url, wait_until="networkidle")
+            page.get_by_role("button", name=re.compile(r"^More tools")).click()
             page.get_by_test_id("open-fp-cases").click()
             expect(page.get_by_role("heading", name="建立誤逮案件")).to_be_visible()
             page.get_by_label("案件名稱（可留空）").fill("Reflective surface report")
@@ -5701,6 +5768,7 @@ def test_lv_web_07_sample_01_visible_builds_yolo_and_whole_image_banks_without_a
             page.on("request", lambda request: anomaly_model_build_requests.append(request.url)
                     if "/api/v1/anomaly/models/jobs" in request.url else None)
             page.goto(base_url, wait_until="networkidle")
+            page.get_by_role("button", name=re.compile(r"^More tools")).click()
             page.get_by_test_id("open-fewshot-samples").click()
             expect(page.get_by_role("heading", name="以樣搜樣：建立樣本集")).to_be_visible()
 
@@ -5760,6 +5828,7 @@ def test_lv_web_05_ext_01_visible_onnx_profile_inference_replay_and_evidence(
             page = browser.new_page(viewport={"width": 1480, "height": 1120}, accept_downloads=True)
             page.set_default_timeout(20_000)
             page.goto(base_url, wait_until="networkidle")
+            page.get_by_role("button", name=re.compile(r"^More tools")).click()
             page.get_by_test_id("open-fp-cases").click()
             page.get_by_label("案件名稱（可留空）").fill("External ONNX replay")
             page.get_by_label("新案件來源類型").select_option("original")
@@ -5960,6 +6029,7 @@ def test_lv_web_05_ext_01_visible_paired_evaluation_and_training_handoff(
             )
             page.set_default_timeout(20_000)
             page.goto(base_url, wait_until="networkidle")
+            page.get_by_role("button", name=re.compile(r"^More tools")).click()
             page.get_by_test_id("open-fp-cases").click()
             page.get_by_label("案件名稱（可留空）").fill("Paired evaluation and training")
             page.get_by_label("新案件來源類型").select_option("original")
@@ -6016,6 +6086,7 @@ def test_lv_web_05_ext_01_visible_paired_evaluation_and_training_handoff(
             with urllib.request.urlopen(review_request, timeout=20) as response:
                 case = json.loads(response.read().decode("utf-8"))
             page.reload(wait_until="networkidle")
+            page.get_by_role("button", name=re.compile(r"^More tools")).click()
             page.get_by_test_id("open-fp-cases").click()
             page.get_by_test_id("fp-open-case-" + case["id"]).click()
             expect(page.get_by_test_id("fp-evaluation-training")).to_be_visible()
@@ -6098,6 +6169,7 @@ def test_lv_web_05_retrieve_01_visible_explicit_search_and_candidate_review(
 
             page.on("response", capture_search)
             page.goto(base_url, wait_until="networkidle")
+            page.get_by_role("button", name=re.compile(r"^More tools")).click()
             page.get_by_test_id("open-fp-cases").click()
             page.get_by_label("案件名稱（可留空）").fill("Visible retrieval report")
             page.get_by_label("建立案件圖片").set_input_files(str(query_path))
@@ -6164,6 +6236,7 @@ def test_lv_web_05_report_01_visible_cited_claims_reply_and_downloads(
             page = browser.new_page(viewport={"width": 1480, "height": 1024}, accept_downloads=True)
             page.set_default_timeout(15000)
             page.goto(base_url, wait_until="networkidle")
+            page.get_by_role("button", name=re.compile(r"^More tools")).click()
             page.get_by_test_id("open-fp-cases").click()
             page.get_by_label("案件名稱（可留空）").fill("Cited visible report")
             page.get_by_label("建立案件圖片").set_input_files(str(query_path))
@@ -6257,6 +6330,7 @@ def test_lv_web_05_al_01_visible_review_batch_zip_partial_return_and_manual_revi
             page = browser.new_page(viewport={"width": 1480, "height": 1024}, accept_downloads=True)
             page.set_default_timeout(15000)
             page.goto(base_url, wait_until="networkidle")
+            page.get_by_role("button", name=re.compile(r"^More tools")).click()
             page.get_by_test_id("open-fp-cases").click()
             page.get_by_test_id(f"fp-open-case-{case['id']}").click()
             expect(page.get_by_test_id("fp-case-title-readback")).to_have_text("Visible review batch")
@@ -6335,6 +6409,7 @@ def test_lv_web_06_bank_01_visible_build_save_worker_restart_and_load(
             page.on("response", lambda response: api_bodies.append(response.text())
                     if "/api/v1/anomaly/" in response.url and response.ok else None)
             page.goto(first_url, wait_until="networkidle")
+            page.get_by_role("button", name=re.compile(r"^More tools")).click()
             page.get_by_test_id("open-anomaly-bank").click()
             expect(page.get_by_test_id("anomaly-model")).to_be_visible()
             page.get_by_test_id("anomaly-train-folders").fill(str(train_folder))
@@ -6365,6 +6440,7 @@ def test_lv_web_06_bank_01_visible_build_save_worker_restart_and_load(
             page.on("response", lambda response: api_bodies.append(response.text())
                     if "/api/v1/anomaly/" in response.url and response.ok else None)
             page.goto(second_url, wait_until="networkidle")
+            page.get_by_role("button", name=re.compile(r"^More tools")).click()
             page.get_by_test_id("open-anomaly-bank").click()
             page.get_by_test_id("anomaly-saved-model").select_option(model_id)
             page.get_by_test_id("anomaly-load").click()
@@ -6513,6 +6589,7 @@ def test_lv_web_06_bank_01_real_dinov2_normal_bank_build(
             page.on("response", capture_score_job)
             page.on("response", capture_prelabel_preview)
             page.goto(base_url, wait_until="networkidle")
+            page.get_by_role("button", name=re.compile(r"^More tools")).click()
             page.get_by_test_id("open-anomaly-bank").click()
             page.get_by_test_id("anomaly-train-folders").fill(str(root))
             page.get_by_test_id("anomaly-model").select_option("dinov2_vits14")
@@ -7274,6 +7351,7 @@ def test_lv_web_06_review_01_visible_anomaly_candidate_cart_exports_original_ima
             page = browser.new_page(viewport={"width": 1440, "height": 1000}, accept_downloads=True)
             page.set_default_timeout(20000)
             page.goto(base_url, wait_until="networkidle")
+            page.get_by_role("button", name=re.compile(r"^More tools")).click()
             page.get_by_test_id("open-anomaly-bank").click()
             page.get_by_test_id("anomaly-train-folders").fill(str(training))
             page.get_by_test_id("anomaly-build").click()
@@ -7305,6 +7383,119 @@ def test_lv_web_06_review_01_visible_anomaly_candidate_cart_exports_original_ima
     finally:
         server.should_exit = True
         server_thread.join(timeout=10)
+
+
+def test_visible_anomaly_score_charts_use_worker_vectors_and_reviewed_costs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """The score chart keeps geometry, source inspection and read-only threshold advice aligned."""
+    if not (ROOT / "web" / "dist" / "index.html").is_file():
+        pytest.skip("build the web workspace with npm run build before running this E2E")
+
+    from playwright.sync_api import expect, sync_playwright
+    import anomaly_score
+    import patch_features
+
+    source = tmp_path / "panel.png"
+    Image.new("RGB", (64, 64), (17, 89, 120)).save(source)
+    source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+    monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(patch_features, "extract_patch_grid", lambda _crop, **_: {"feats": np.ones((2, 3)), "grid": (1, 2)})
+    monkeypatch.setattr(anomaly_score, "score_object", lambda *_: (0.9, np.asarray([[0.1, 0.9]])))
+
+    def score_fixture(request, bundle, **_):
+        return {
+            "records": [{"image_path": str(source), "bbox": [0.5, 0.5, 0.7, 0.7], "label": "part",
+                         "split": "test", "obj_index": index} for index in range(12)],
+            "obj_emb": np.asarray([[index / 4, index % 3] for index in range(12)], dtype=np.float32),
+            "scores": np.arange(12) / 12, "labels": ["good"] * 6 + ["bad"] * 6, "ranking": list(reversed(range(12))),
+            "threshold": 0.5, "n_bad": 6, "auroc": None, "score_mode": "patch", "object_source": "yolo",
+            "model_id": bundle["meta"]["model"], "model_meta": bundle["meta"], "model_bank_sha256": "a" * 64,
+            "bank": object(), "confirmed": {}, "contamination": request["contamination"], "created_at": 1_798_000_000.0,
+        }
+
+    application = create_app(model_catalog=lambda: ["fixture-model"], model_loader=lambda _: _worker_fixture_model,
+                             anomaly_model_builder=_fixture_anomaly_model_builder, anomaly_scorer=score_fixture)
+    server, thread, base_url = _start_api(application)
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 1440, "height": 1000})
+            page.goto(base_url, wait_until="networkidle")
+            page.get_by_role("button", name=re.compile(r"^More tools")).click()
+            page.get_by_test_id("open-anomaly-bank").click()
+            page.get_by_test_id("anomaly-train-folders").fill(str(tmp_path))
+            page.get_by_test_id("anomaly-build").click()
+            expect(page.get_by_test_id("anomaly-model-status")).to_contain_text("模型已建立", timeout=30_000)
+            page.get_by_test_id("anomaly-target-folders").fill(str(tmp_path))
+            with page.expect_response(lambda response: "/projection?" in response.url and response.ok) as projection_call:
+                page.get_by_test_id("anomaly-score").click()
+            projection = projection_call.value.json()
+            assert projection["points"][0]["x"] == 2.75 and projection["points"][0]["y"] == 2
+            assert projection["method"] == "fixed_reference" and str(source) not in str(projection)
+            plotted = page.get_by_test_id("anomaly-score-plot").locator(".js-plotly-plot")
+            expect(plotted).to_be_visible()
+            page.wait_for_function("document.querySelector('[data-testid=anomaly-score-plot] .js-plotly-plot')?._fullData?.at(-1)?.marker?.colorscale?.[0]?.[1] === '#30123b'")
+            assert plotted.evaluate("plot => plot.data.at(-1).marker.colorbar.title.text") == "異常"
+            scores = plotted.evaluate("plot => plot.data.at(-1).marker.color")
+            assert scores == [point["score"] for point in projection["points"]]
+            plotted.evaluate("plot => plot.emit('plotly_click', {points: [{customdata: 11}]})")
+            preview = page.get_by_test_id("anomaly-projected-preview")
+            expect(preview).to_contain_text("物件 12")
+            expect(preview.locator("img")).to_have_js_property("complete", True)
+            assert preview.locator("img").evaluate("image => image.naturalWidth") > 0
+            selection = page.get_by_role("group", name="散點選取")
+            plotted.evaluate("plot => plot.emit('plotly_selected', {points: [{customdata: 11}, {customdata: 2}]})")
+            expect(selection).to_contain_text("2 點已選取 · 1 個異常候選")
+            plotted.evaluate("plot => plot.emit('plotly_selected', {points: []})")
+            expect(selection).to_have_count(0)
+            plotted.evaluate("plot => plot.emit('plotly_selected', {points: [{customdata: 11}]})")
+            expect(selection).to_contain_text("1 點已選取 · 1 個異常候選")
+            plotted.evaluate("plot => plot.emit('plotly_deselect', null)")
+            expect(selection).to_have_count(0)
+            expect(preview).to_contain_text("物件 12")
+            object_11 = page.get_by_test_id("anomaly-object-11")
+            object_11.get_by_role("button", name="顯示 Patch 熱圖").click()
+            expect(object_11.locator("figcaption")).to_have_text("紅＝相對 Normal Bank 不相似，不是 DINO attention。")
+
+            min_score = page.get_by_label("瑕疵最低分數")
+            min_score.fill("0.8")
+            with page.expect_response(lambda response: "/projection?" in response.url and "score_min=0.8" in response.url and response.ok) as filtered:
+                page.get_by_role("button", name="套用篩選", exact=True).click()
+            assert filtered.value.json()["matching"] == 2
+            min_score.fill("")
+            page.get_by_role("button", name="套用篩選", exact=True).click()
+            expect(page.get_by_test_id("anomaly-object-0")).to_be_visible()
+
+            estimate = page.get_by_test_id("anomaly-cost-curve")
+            estimate.locator("summary").click()
+            expect(page.get_by_test_id("anomaly-cost-insufficient")).to_contain_text("瑕疵 0／5、正常 0／5")
+            expect(estimate.get_by_label("漏檢：誤報相對成本比")).to_be_disabled()
+            for index in range(10):
+                page.get_by_test_id(f"anomaly-object-{index}").get_by_label("panel.png 人工確認").select_option("good" if index < 5 else "bad")
+            page.get_by_test_id("anomaly-reapply").click()
+            expect(page.get_by_test_id("anomaly-cost-recommendation")).to_be_visible(timeout=30_000)
+            cost_plot = estimate.locator(".js-plotly-plot")
+            assert cost_plot.evaluate("plot => [plot.layout.xaxis.title.text, plot.layout.yaxis.title.text, plot.layout.annotations[0].text]") == [
+                "鬆緊（判異常門檻）", "預期相對代價", "目前門檻",
+            ]
+            run_id = projection["run_id"]
+            before = page.request.get(f"{base_url}/api/v1/anomaly/runs/{run_id}").json()
+            estimate.get_by_label("漏檢：誤報相對成本比").fill("23")
+            with page.expect_response(lambda response: "/cost-curve?" in response.url and "cost_ratio=23" in response.url and response.ok) as changed:
+                estimate.get_by_role("button", name="更新試算").click()
+            assert changed.value.json()["curve"]["n"] == 10
+            assert page.request.get(f"{base_url}/api/v1/anomaly/runs/{run_id}").json() == before
+            assert hashlib.sha256(source.read_bytes()).hexdigest() == source_hash
+            page.get_by_test_id("open-curation").click()
+            expect(page.get_by_test_id("anomaly-review-workspace")).to_be_hidden()
+            page.get_by_role("button", name=re.compile(r"^More tools")).click()
+            page.get_by_test_id("open-anomaly-bank").click()
+            expect(page.get_by_test_id("anomaly-review-workspace")).to_be_visible()
+            expect(page.get_by_test_id("anomaly-projected-preview")).to_contain_text("物件 12")
+            expect(page.get_by_test_id("anomaly-cost-recommendation")).to_be_visible()
+            browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
 
 
 def test_lv_web_10_prelabel_01_visible_preview_safe_export_and_no_head_message(
@@ -7409,6 +7600,7 @@ def test_lv_web_10_prelabel_01_visible_preview_safe_export_and_no_head_message(
 
             page.on("response", capture_api_json)
             page.goto(base_url, wait_until="networkidle")
+            page.get_by_role("button", name=re.compile(r"^More tools")).click()
             page.get_by_test_id("open-anomaly-bank").click()
             page.get_by_test_id("anomaly-train-folders").fill(str(training))
             page.get_by_test_id("anomaly-model").select_option("fixture-model")
@@ -7518,6 +7710,7 @@ def test_lv_web_07_scan_01_visible_reviews_and_appends_fewshot_candidates(
                     if request.method == "POST"
                     and request.url.rstrip("/").endswith("/api/v1/fewshot/scans/jobs") else None)
             page.goto(base_url, wait_until="networkidle")
+            page.get_by_role("button", name=re.compile(r"^More tools")).click()
             page.get_by_test_id("open-fewshot-samples").click()
             expect(page.get_by_role("heading", name="以樣搜樣：建立樣本集")).to_be_visible()
 
@@ -7669,6 +7862,7 @@ def test_lv_web_07_scan_01_real_dinov2_visible_reviews_and_appends_candidates(
             page.on("request", lambda request: anomaly_model_requests.append(request.url)
                     if "/api/v1/anomaly/models/jobs" in request.url else None)
             page.goto(base_url, wait_until="networkidle")
+            page.get_by_role("button", name=re.compile(r"^More tools")).click()
             page.get_by_test_id("open-fewshot-samples").click()
             expect(page.get_by_role("heading", name="以樣搜樣：建立樣本集")).to_be_visible()
 
@@ -7804,6 +7998,7 @@ def test_lv_web_07_export_01_visible_monitor_queue_without_anomaly_model(
             page.on("request", lambda request: anomaly_model_build_requests.append(request.url)
                     if "/api/v1/anomaly/models/jobs" in request.url else None)
             page.goto(base_url, wait_until="networkidle")
+            page.get_by_role("button", name=re.compile(r"^More tools")).click()
             page.get_by_test_id("open-fewshot-samples").click()
             page.get_by_test_id("fewshot-sample-folders").fill(str(sample_root))
             page.get_by_test_id("fewshot-object-source").select_option("yolo")
@@ -7898,6 +8093,7 @@ def test_lv_web_07_export_01_visible_yolo_csv_export_tracks_unchecked_candidates
             page = browser.new_page(viewport={"width": 1440, "height": 1050})
             page.set_default_timeout(20_000)
             page.goto(base_url, wait_until="networkidle")
+            page.get_by_role("button", name=re.compile(r"^More tools")).click()
             page.get_by_test_id("open-fewshot-samples").click()
             page.get_by_test_id("fewshot-sample-folders").fill(str(sample_root))
             page.get_by_test_id("fewshot-object-source").select_option("yolo")
@@ -7982,6 +8178,7 @@ def test_lv_web_10_eval_01_visible_react_detection_evaluation_and_escape_export(
             page = browser.new_page()
             page.set_default_timeout(15_000)
             page.goto(base_url, wait_until="networkidle")
+            page.get_by_role("button", name=re.compile(r"^More tools")).click()
             page.get_by_test_id("open-evaluation").click()
             expect(page.get_by_test_id("evaluation-workspace")).to_be_visible()
             page.get_by_test_id("run-evaluation-demo").click()

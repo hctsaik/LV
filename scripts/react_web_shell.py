@@ -83,7 +83,13 @@ from completeness import (
     image_stats,
     mine_candidates,
 )
-from react_compare import ComparisonInputError, project_comparison, run_comparison
+from react_compare import (
+    ComparisonInputError,
+    fit_comparison_blocks,
+    project_comparison,
+    project_comparison_block,
+    run_comparison,
+)
 from react_coverage import (
     coverage_projection,
     coverage_sparsity,
@@ -738,6 +744,12 @@ class ProjectComparisonRequest(BaseModel):
     min_short_px: int = Field(default=0, ge=0, le=4096)
 
 
+class ProjectComparisonBlocksRequest(ProjectComparisonRequest):
+    dimension: Literal[3] = 3
+    k: int = Field(default=12, ge=4, le=30)
+    block_id: int | None = Field(default=None, ge=0, le=29)
+
+
 class KMeansBlocksRequest(BaseModel):
     model_id: str = Field(min_length=1, max_length=128)
     method: Literal["pca", "tsne", "umap", "lda", "sumap"]
@@ -1120,6 +1132,7 @@ def create_app(
     app.state.comparison_jobs = {}
     app.state.comparison_runs = {}
     app.state.comparison_projections = {}
+    app.state.comparison_block_layouts = {}
     app.state.coverage_jobs = {}
     app.state.coverage_runs = {}
     app.state.coverage_embeddings = {}
@@ -3393,7 +3406,8 @@ def create_app(
             run["target_folders"] = list(job.request.target_folders)
             run["labels"] = np.asarray(run["labels"], dtype=object)
             run["revision"] = 1
-            from react_anomaly import anomaly_run_view
+            from react_anomaly import anomaly_run_view, anomaly_score_projection
+            run["score_projection"] = anomaly_score_projection(run.get("obj_emb"), bundle.get("projection"))
             view = anomaly_run_view(run)
             with app.state.lock:
                 if app.state.current_anomaly_model_id != job.model_id:
@@ -3474,6 +3488,12 @@ def create_app(
                 raise HTTPException(status_code=404, detail="找不到目前 worker 的瑕疵偵測結果")
             return anomaly_run_view(run)
 
+    def check_anomaly_score_bounds(score_min: float | None, score_max: float | None) -> None:
+        if any(value is not None and not np.isfinite(value) for value in (score_min, score_max)):
+            raise HTTPException(status_code=422, detail="分數範圍必須是有限數值")
+        if score_min is not None and score_max is not None and score_min > score_max:
+            raise HTTPException(status_code=422, detail="最低分數不可高於最高分數")
+
     @app.get("/api/v1/anomaly/runs/{run_id}/objects")
     def get_anomaly_run_objects(
         run_id: str,
@@ -3485,10 +3505,7 @@ def create_app(
         score_max: float | None = None,
     ) -> dict:
         from react_anomaly import anomaly_run_objects
-        if score_min is not None and score_max is not None and score_min > score_max:
-            raise HTTPException(status_code=422, detail="最低分數不可高於最高分數")
-        if any(value is not None and not np.isfinite(value) for value in (score_min, score_max)):
-            raise HTTPException(status_code=422, detail="分數範圍必須是有限數值")
+        check_anomaly_score_bounds(score_min, score_max)
         with app.state.lock:
             run = app.state.anomaly_runs.get(run_id)
             if run is None:
@@ -3497,6 +3514,41 @@ def create_app(
                 run, offset=offset, limit=limit, verdict=verdict,
                 class_label=class_label, score_min=score_min, score_max=score_max,
             )
+
+    def anomaly_chart_run(run_id: str, expected_revision: int) -> dict:
+        run = app.state.anomaly_runs.get(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="找不到目前 worker 的瑕疵偵測結果")
+        if int(run["revision"]) != expected_revision:
+            raise HTTPException(status_code=409, detail="偵測結果已更新，請重新整理圖表")
+        return run
+
+    @app.get("/api/v1/anomaly/runs/{run_id}/projection")
+    def get_anomaly_run_projection(
+        run_id: str, expected_revision: int, verdict: Literal["good", "bad"] | None = None,
+        class_label: str | None = None, score_min: float | None = None, score_max: float | None = None,
+    ) -> dict:
+        from react_anomaly import anomaly_projection_view
+
+        check_anomaly_score_bounds(score_min, score_max)
+        with app.state.lock:
+            run = anomaly_chart_run(run_id, expected_revision)
+            return anomaly_projection_view(
+                run, verdict=verdict, class_label=class_label, score_min=score_min, score_max=score_max,
+            )
+
+    @app.get("/api/v1/anomaly/runs/{run_id}/cost-curve")
+    def get_anomaly_run_cost_curve(run_id: str, expected_revision: int, cost_ratio: int = 50) -> dict:
+        from react_anomaly import anomaly_cost_curve_view
+
+        if not 1 <= cost_ratio <= 1000:
+            raise HTTPException(status_code=422, detail="漏檢與誤報的相對成本比必須介於 1 到 1000")
+        with app.state.lock:
+            run = anomaly_chart_run(run_id, expected_revision)
+            # Scores are fixed for a run; confirmation and threshold values can change on reapply.
+            snapshot = {key: run[key] for key in ("run_id", "revision", "scores", "threshold")}
+            snapshot["confirmed"] = dict(run.get("confirmed") or {})
+        return anomaly_cost_curve_view(snapshot, cost_ratio)
 
     def anomaly_prelabel_state(run_id: str, expected_revision: int) -> dict:
         with app.state.lock:
@@ -5346,14 +5398,17 @@ def create_app(
             "total": len(items),
         }
 
+    def comparison_projection_key(run_id: str, request: ProjectComparisonRequest) -> tuple:
+        return (run_id, request.label, request.method, request.dimension,
+                request.min_confidence, request.max_confidence, request.min_short_px)
+
     @app.post("/api/v1/comparisons/{run_id}/projections")
     def get_comparison_projection(run_id: str, request: ProjectComparisonRequest) -> dict:
         with app.state.lock:
             comparison = app.state.comparison_runs.get(run_id)
             if comparison is None:
                 raise HTTPException(status_code=404, detail="Comparison not found")
-        key = (run_id, request.label, request.method, request.dimension,
-               request.min_confidence, request.max_confidence, request.min_short_px)
+        key = comparison_projection_key(run_id, request)
         with app.state.lock:
             if key in app.state.comparison_projections:
                 return app.state.comparison_projections[key]
@@ -5376,6 +5431,29 @@ def create_app(
         with app.state.lock:
             app.state.comparison_projections[key] = projected
         return projected
+
+    @app.post("/api/v1/comparisons/{run_id}/blocks")
+    def get_comparison_blocks(run_id: str, request: ProjectComparisonBlocksRequest) -> dict:
+        projected = get_comparison_projection(run_id, request)
+        points = projected["points"]
+        key = (*comparison_projection_key(run_id, request), request.k)
+        with app.state.lock:
+            comparison = app.state.comparison_runs[run_id]
+            layout = app.state.comparison_block_layouts.get(key)
+        if layout is None:
+            layout = fit_comparison_blocks(points, request.k)
+            with app.state.lock:
+                app.state.comparison_block_layouts[key] = layout
+                if len(app.state.comparison_block_layouts) > 16:
+                    app.state.comparison_block_layouts.pop(next(iter(app.state.comparison_block_layouts)))
+        centers, assignments = layout
+        drilldown_points: list[dict] = []
+        if request.block_id is not None:
+            members = [point for point, block_id in zip(points, assignments) if block_id == request.block_id]
+            if not members:
+                raise HTTPException(status_code=422, detail="This block is empty or outside the current comparison.")
+            drilldown_points = project_comparison_block(comparison, members)
+        return {"centers": centers, "drilldown_points": drilldown_points}
 
     @app.get("/api/v1/comparisons/{run_id}/images/{side}/{index}")
     def get_comparison_image(run_id: str, side: str, index: int) -> Response:
@@ -7752,13 +7830,7 @@ def create_app(
         return Response(content=content, media_type="application/zip",
                         headers={"Content-Disposition": 'attachment; filename="curation_cart_images.zip"'})
 
-    def ranked_rows(
-        run_id: str,
-        model_id: str,
-        metric: Literal["outlier", "disagreement"],
-        label_filter: str | None = None,
-        split_filter: str | None = None,
-    ) -> tuple[dict, int, list[dict]]:
+    def live_ranking_data(run_id: str, model_id: str) -> tuple[dict, dict]:
         with app.state.lock:
             run = app.state.runs.get(run_id)
             by_model = app.state.ranking_scores.get(run_id)
@@ -7772,6 +7844,16 @@ def create_app(
                 status_code=409,
                 detail="Ranking signals require at least three records in this run",
             )
+        return run, scores_by_metric
+
+    def ranked_rows(
+        run_id: str,
+        model_id: str,
+        metric: Literal["outlier", "disagreement"],
+        label_filter: str | None = None,
+        split_filter: str | None = None,
+    ) -> tuple[dict, int, list[dict]]:
+        run, scores_by_metric = live_ranking_data(run_id, model_id)
         scores = np.asarray(scores_by_metric.get(metric), dtype=np.float64)
         records = run.get("records", [])
         if scores.ndim != 1 or len(scores) != len(records) or not np.isfinite(scores).all():
@@ -7786,6 +7868,19 @@ def create_app(
             for rank, index in enumerate(order, start=1)
         ]
         return run, int(scores_by_metric["k"]), rows
+
+    @app.get("/api/v1/runs/{run_id}/label-disagreement")
+    def get_label_disagreement_view(run_id: str, model_id: str) -> dict:
+        run, ranked = live_ranking_data(run_id, model_id)
+        scores = np.asarray(ranked.get("disagreement"), dtype=np.float64)
+        if scores.ndim != 1 or len(scores) != len(run.get("records", [])) or not np.isfinite(scores).all():
+            raise HTTPException(status_code=409, detail="Disagreement signals do not match this run")
+        return {
+            "model_id": model_id,
+            "k": int(ranked["k"]),
+            "scores": scores.tolist(),
+            "pairs": ranked.get("cross_class_pairs", []),
+        }
 
     @app.get("/api/v1/runs/{run_id}/rankings")
     def get_rankings(

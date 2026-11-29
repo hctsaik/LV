@@ -1,0 +1,127 @@
+.chart-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Plotly applies modebar icon fills as inline styles. */
+.js-plotly-plot .modebar-btn .icon path { fill: #52657d !important; }
+.js-plotly-plot .modebar-btn:is(.active, :hover, :focus-visible) .icon path { fill: #173f70 !important; }
+.js-plotly-plot .modebar-btn:is(.active, :hover, :focus-visible) { border-radius: 4px; background-color: #e8eff9; }
+.js-plotly-plot .plotly .modebar .modebar-btn:focus-visible { outline: 2px solid #2459a6; outline-offset: 0; }
+
+.plot-card .plot-toolbar,
+.plot-card .plot-subtoolbar {
+  flex-wrap: wrap;
+}
+
+.plot-card .plot-title strong { font-size: 0.95rem; color: #263750; }
+.plot-card .plot-title small,
+.plot-card .filters label,
+.plot-card .plot-subtoolbar > label { color: #4d6078; font-size: 0.8rem; }
+.plot-card .filters { flex-wrap: wrap; }
+.plot-card .filters select,
+.plot-card .plot-subtoolbar select { min-height: 32px; height: auto; max-width: 11rem; font-size: 0.8rem; }
+
+.visualize-plot-frame .visualize-scatter {
+  height: auto;
+  min-height: 0;
+}
+
+.visualize-plot-frame .selection-mode { position: static; justify-content: flex-end; margin-bottom: 0.45rem; }
+.visualize-plot-frame .selection-mode button { min-height: 32px; font-size: 0.8rem; color: #445670; }
+.block-drilldown-chart .selection-mode { position: static; justify-content: flex-end; margin: 0.35rem 0; }
+.block-drilldown-chart .selection-mode button { min-height: 30px; font-size: 0.8rem; color: #445670; }
+.visualize-plot-background { fill: #f8fafc; }
+.visualize-grid-line { stroke: #d9e3ed; }
+.visualize-zero-line { stroke: #a6b5c8; }
+.visualize-disagreement-edge { stroke: #d62728; stroke-opacity: 0.35; pointer-events: none; }
+.visualize-tick { fill: #52657d; font-size: 11px; font-variant-numeric: tabular-nums; }
+.visualize-axis-title { fill: #263750; font-size: 13px; font-weight: 650; }
+.visualize-scatter .point :is(circle, path, rect):not(.point-hit-area, .point-selection-ring) { stroke-width: 1; }
+.visualize-scatter .point:hover circle:not(.point-selection-ring, .point-hit-area) { r: 5.5; }
+.visualize-scatter .point .point-hit-area { stroke: none; }
+.visualize-scatter .point:focus-visible :is(circle, path, rect):not(.point-hit-area, .point-selection-ring) { stroke-width: 2.5; }
+.visualize-scatter .point-selection-ring { stroke: #222; stroke-width: 2; pointer-events: none; }
+
+.plot-card .visualize-legend {
+  gap: 0.45rem 1.15rem;
+  padding: 0.45rem 0;
+  color: #445670;
+  font-size: 0.8rem;
+}
+
+.visualize-legend-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.7rem;
+  min-width: 0;
+}
+
+.visualize-legend-group span { max-width: 100%; overflow-wrap: anywhere; }
+.visualize-legend-group strong { color: #263750; }
+.visualize-legend-group i { display: inline-block; flex: 0 0 9px; width: 9px; height: 9px; }
+.visualize-legend-group .visualize-legend-symbol { background: #52657d; }
+.visualize-legend-group .visualize-legend-symbol.square { border-radius: 0; }
+.visualize-legend-group .visualize-legend-symbol.diamond { border-radius: 0; transform: rotate(45deg) scale(0.82); }
+.plot-card .visualize-disagreement-legend { align-items: flex-start; }
+.visualize-disagreement-scale { display: grid; gap: 0.15rem 0.55rem; grid-template-columns: auto minmax(5rem, 10rem); align-items: center; }
+.visualize-disagreement-scale .visualize-disagreement-ticks { grid-column: 2; justify-content: space-between; font-variant-numeric: tabular-nums; }
+.visualize-disagreement-ramp { height: 0.65rem; border: 1px solid #788ba2; border-radius: 3px; }
+.visualize-disagreement-legend .visualize-disagreement-line-key { display: inline-block; width: 1.1rem; height: 2px; border-radius: 0; background: #d62728; }
+.visualize-disagreement-legend small { flex-basis: 100%; color: #445670; font-size: 0.8rem; }
+
+.label-quality-matrix-guide,
+.class-similarity-chart-key,
+.class-similarity-chart-instructions { color: #445670; font-size: 0.875rem; line-height: 1.45; }
+
+.label-quality-scale {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.75rem;
+  color: #263750;
+  font-size: 0.8rem;
+}
+
+.label-quality-scale > strong { white-space: nowrap; }
+.label-quality-scale-key { width: min(100%, 20rem); min-width: 0; }
+.label-quality-scale-ramp { height: 0.75rem; border: 1px solid #9fb1c9; border-radius: 3px; }
+.label-quality-scale-ticks { display: flex; justify-content: space-between; margin-top: 0.2rem; color: #445670; }
+.label-quality-table-scroll:focus-visible { outline: 2px solid #2459a6; outline-offset: 3px; }
+.label-quality-table-scroll table { table-layout: fixed; }
+.label-quality-row-axis { width: 9rem; }
+.label-quality-table-scroll td { min-width: 4rem; font-variant-numeric: tabular-nums; }
+.label-quality-table-scroll th { white-space: normal; }
+.label-quality-table-scroll thead th { min-width: 4rem; overflow-wrap: anywhere; }
+.label-quality-table-scroll thead th:first-child,
+.label-quality-table-scroll tbody th { position: sticky; left: 0; background: #f5f7fa; }
+.label-quality-table-scroll tbody th { max-width: 9rem; overflow-wrap: anywhere; white-space: normal; }
+.label-quality-table-scroll td[data-diagonal="true"] { outline-color: currentColor; }
+
+.class-similarity-chart-key { display: flex; flex-wrap: wrap; gap: 0.4rem 1.1rem; }
+.class-similarity-chart-key > span { display: inline-flex; align-items: center; gap: 0.45rem; }
+.class-similarity-chart-key i,
+.similarity-operating-swatch { display: inline-block; width: 0.65rem; height: 0.65rem; border-radius: 50%; }
+.similarity-record-swatch { background: #2980b9; }
+.similarity-candidate-swatch { background: #d35400; }
+.similarity-operating-swatch { margin-right: 0.45rem; background: #c0392b; }
+.class-similarity-scatter { scroll-margin-top: 7rem; }
+.class-similarity-scatter .class-similarity-scatter-axis { font-size: 13px; fill: #445670; }
+.class-similarity-scatter .class-similarity-scatter-point { fill: #2980b9; }
+.class-similarity-scatter .class-similarity-scatter-point.candidate { fill: #d35400; }
+.class-similarity-threshold-tag { paint-order: stroke; stroke: #fff; stroke-width: 5px; fill: #a52d22; font-size: 13px; font-weight: 700; }
+.class-similarity-threshold-outside { margin-bottom: 0; color: #a52d22; font-size: 0.85rem; }
+.class-similarity-operating-point { fill: #c0392b; stroke: #fff; stroke-width: 1.4; }
+.class-similarity-pr-panel h3 { margin-bottom: 0; font-size: 0.95rem; }
+
+@media (max-width: 540px) {
+  .plot-card .filters select { max-width: 7.25rem; }
+  .label-quality-scale-ticks span:nth-child(even) { display: none; }
+}

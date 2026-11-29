@@ -247,7 +247,7 @@ export default function EvaluationWorkspace() {
         {result.warnings.includes("CONSENSUS_NOT_PROVIDED") && <div className="evaluation-notice" role="status">未提供共識子集；目前 recall 僅供參考，建議先準備 consensus_set.csv。</div>}
 
         <div className="evaluation-metrics" aria-label="Overall metrics">
-          <article><span>整體 recall</span><strong data-testid="evaluation-overall-recall">{(result.overall.recall * 100).toFixed(1)}%</strong><small>分母為共識 GT</small></article>
+          <article><span>整體 recall</span><strong data-testid="evaluation-overall-recall">{(result.overall.recall * 100).toFixed(1)}%</strong><small>{result.used_consensus ? "分母為共識 GT（不含灰帶）" : "分母為全部 GT"}</small></article>
           <article><span>整體 precision</span><strong data-testid="evaluation-overall-precision">{(result.overall.precision * 100).toFixed(1)}%</strong></article>
           <article><span>漏抓 FN</span><strong data-testid="evaluation-escape-count">{result.overall.fn}</strong></article>
           <article><span>誤報 FP</span><strong data-testid="evaluation-false-positive-count">{result.overall.fp}</strong></article>

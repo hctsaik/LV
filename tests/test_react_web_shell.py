@@ -1852,7 +1852,9 @@ def test_case_lv_web_04_expl_01_explicit_attention_and_signed_gradcam_evidence(
     assert gradcam_payload["target_class"] == "apple"
     assert gradcam_payload["reference_class"] == "apple"
     assert gradcam_payload["score_mode"] == "positive"
-    assert gradcam_payload["display_scores"] == [[0.0, 1.0], [0.25, 0.0]]
+    # Positive evidence is scaled by the 95th percentile of the raw positive
+    # values [0.5, 2.0], then clipped to the display range.
+    np.testing.assert_allclose(gradcam_payload["display_scores"], [[0.0, 1.0], [0.5 / 1.925, 0.0]], rtol=1e-6)
     assert gradcam_payload["faithfulness"]["status"] == "supported"
     assert gradcam_calls[0][1] == "apple"
     assert str(classifier_fixture["root"]) not in attention.text + gradcam.text
@@ -1930,6 +1932,23 @@ def test_case_lv_web_01_rank_01_legacy_scores_stable_order_filters_and_csv(
 
         assert "_ranking_scores" not in run
         assert "raw_embeddings" not in run_response.text
+        disagreement = client.get(
+            f"/api/v1/runs/{run_id}/label-disagreement",
+            params={"model_id": "dinov2_vits14"},
+        )
+        assert disagreement.status_code == 200, disagreement.text
+        view = disagreement.json()
+        assert set(view) == {"model_id", "k", "scores", "pairs"}
+        np.testing.assert_array_equal(view["scores"], expected_scores["disagreement"])
+        normalized = vectors / np.linalg.norm(vectors, axis=1, keepdims=True)
+        similarities = normalized @ normalized.T
+        np.fill_diagonal(similarities, -np.inf)
+        expected_pairs = {
+            tuple(sorted((i, int(j)))) for i, j in enumerate(np.argmax(similarities, axis=1))
+            if labels[i] != labels[j]
+        }
+        assert {tuple(pair) for pair in view["pairs"]} == expected_pairs
+        assert str(classifier_fixture["root"]) not in disagreement.text
         assert client.get(
             f"/api/v1/runs/{run_id}/rankings",
             params={"model_id": "missing-model", "metric": "outlier"},

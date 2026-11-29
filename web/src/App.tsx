@@ -6,6 +6,8 @@ import {
   useRef,
   useState,
   type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import {
@@ -22,6 +24,7 @@ import {
   type DuplicateLabelingHandoffResult,
   type ActiveLearningRound,
   type JobStatus,
+  type LabelDisagreementView,
   type ModelOption,
   type ObjectPolicyAutotuneResult,
   type ObjectPolicyProfileMatch,
@@ -33,20 +36,32 @@ import {
   type VisualizeUnit,
   type VisualizationRun,
 } from "./api";
-import ClassSimilarityWorkspace from "./ClassSimilarityWorkspace";
-import CompareDistributions from "./CompareDistributions";
-import CurationWorkspace from "./CurationWorkspace";
-import EvaluationWorkspace from "./EvaluationWorkspace";
-import FalsePositiveCaseWorkspace from "./FalsePositiveCaseWorkspace";
-import LabelQualityWorkspace from "./LabelQualityWorkspace";
+import SourceImagePreview from "./SourceImagePreview";
+import VisualizeStart from "./VisualizeStart";
+import WorkspaceNavigation, { isRunReview, RunReviewNavigation, type WorkerStatus, type Workspace } from "./WorkspaceNavigation";
+import { disagreementColor, disagreementColorscale, projectionAxis, splitSymbol, visibleDisagreementPairs, visualizeAxisTitles, visualizeClassPalette, visualizeSceneTitles } from "./visualizeChartPresentation";
+import { useChartWidth } from "./useChartWidth";
+import "./chartParity.css";
 const LazyScatterPlot2D = lazy(() => import("./ScatterPlot2D"));
 const LazyScatterPlot3D = lazy(() => import("./ScatterPlot3D"));
+const LazyCompareDistributions = lazy(() => import("./CompareDistributions"));
+const LazyClassSimilarityWorkspace = lazy(() => import("./ClassSimilarityWorkspace"));
+const LazyCurationWorkspace = lazy(() => import("./CurationWorkspace"));
+const LazyEvaluationWorkspace = lazy(() => import("./EvaluationWorkspace"));
+const LazyFalsePositiveCaseWorkspace = lazy(() => import("./FalsePositiveCaseWorkspace"));
+const LazyLabelQualityWorkspace = lazy(() => import("./LabelQualityWorkspace"));
 const LazyGroupDiffWorkspace = lazy(() => import("./GroupDiffWorkspace"));
 const LazyCoverageWorkspace = lazy(() => import("./CoverageWorkspace"));
 const LazyAnomalyBankWorkspace = lazy(() => import("./AnomalyBankWorkspace"));
 const LazyFewshotSampleBankWorkspace = lazy(() => import("./FewshotSampleBankWorkspace"));
+const retainedWorkspaces = new Set<Workspace>(["compare", "coverage", "groupdiff", "anomaly", "fewshot"]);
 
-const labelColors = ["#4976d0", "#e08144", "#38a27c", "#9a6cc3", "#c95567", "#718096"];
+function WorkspaceLoading({ title }: { title: string }) {
+  return <main className="workspace-loading" aria-busy="true">
+    <h1>{title}</h1><p role="status">Loading workspace…</p>
+  </main>;
+}
+
 const projectionOptions: { value: ProjectionMethod; label: string }[] = [
   { value: "pca", label: "PCA" },
   { value: "tsne", label: "t-SNE" },
@@ -61,11 +76,6 @@ function pause(ms: number) {
 
 function objectPolicyLabel(policy: ComparisonObjectPolicy) {
   return "pad" + Math.round(policy.pad * 100) + "_r" + policy.target_res + "_" + policy.head;
-}
-
-function colorMap(points: EmbeddingPoint[]) {
-  const labels = [...new Set(points.map((point) => point.label))].sort();
-  return new Map(labels.map((label, index) => [label, labelColors[index % labelColors.length]]));
 }
 
 function evidenceGridColor(value: number, scoreMode: DiagnosticExplanationResult["score_mode"]) {
@@ -98,8 +108,10 @@ function DiagnosticEvidenceGrid({ result }: { result: DiagnosticExplanationResul
   </div>;
 }
 
-function MainScatterPlot2D({ points, selectedIndices, onToggleSelection, onAddSelection }: {
+function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices, onToggleSelection, onAddSelection }: {
   points: EmbeddingPoint[];
+  classColors: ReadonlyMap<string, string>;
+  disagreement?: LabelDisagreementView;
   selectedIndices: number[];
   onToggleSelection: (index: number) => void;
   onAddSelection: (indices: number[]) => void;
@@ -110,25 +122,71 @@ function MainScatterPlot2D({ points, selectedIndices, onToggleSelection, onAddSe
     current: { x: number; y: number };
     path: Array<{ x: number; y: number }>;
   } | null>(null);
-  const width = 860;
-  const height = 480;
-  const padding = 42;
-  const xs = points.map((point) => point.x);
-  const ys = points.map((point) => point.y);
-  const xMin = Math.min(...xs, 0);
-  const xMax = Math.max(...xs, 0);
-  const yMin = Math.min(...ys, 0);
-  const yMax = Math.max(...ys, 0);
-  const xSpan = xMax - xMin || 1;
-  const ySpan = yMax - yMin || 1;
-  const colors = colorMap(points);
+  const { ref: plotRef, width } = useChartWidth(720);
+  const [keyboardIndex, setKeyboardIndex] = useState<number | null>(null);
+  const tabbableIndex = points.some((point) => point.index === keyboardIndex) ? keyboardIndex : points[0]?.index;
+  const height = Math.max(310, Math.min(420, Math.round(width * 0.69)));
+  const left = 65, right = width - 18, top = 16, bottom = height - 55;
+  const xAxis = useMemo(() => projectionAxis(points.map((point) => point.x), width < 450 ? 4 : 6), [points, width]);
+  const yAxis = useMemo(() => projectionAxis(points.map((point) => point.y)), [points]);
+  const xAt = (value: number) => left + ((value - xAxis.min) / (xAxis.max - xAxis.min)) * (right - left);
+  const yAt = (value: number) => bottom - ((value - yAxis.min) / (yAxis.max - yAxis.min)) * (bottom - top);
+  const selected = useMemo(() => new Set(selectedIndices), [selectedIndices]);
+  const neighborEdges = useMemo(() => disagreement ? visibleDisagreementPairs(points, disagreement.pairs) : [], [points, disagreement]);
 
-  function position(event: ReactPointerEvent<SVGSVGElement>) {
+  function focusPoint(index: number) {
+    plotRef.current?.querySelector<SVGGElement>(`[data-index="${index}"]`)?.focus();
+  }
+
+  function onPointKeyDown(event: ReactKeyboardEvent<SVGGElement>, position: number) {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      onToggleSelection(points[position].index);
+      return;
+    }
+    let next: number;
+    switch (event.key) {
+      case "ArrowRight":
+      case "ArrowDown": next = Math.min(points.length - 1, position + 1); break;
+      case "ArrowLeft":
+      case "ArrowUp": next = Math.max(0, position - 1); break;
+      case "Home": next = 0; break;
+      case "End": next = points.length - 1; break;
+      default: return;
+    }
+    event.preventDefault();
+    focusPoint(points[next].index);
+  }
+
+  function position(event: ReactMouseEvent<SVGSVGElement>) {
     const bounds = event.currentTarget.getBoundingClientRect();
     return {
       x: (event.clientX - bounds.left) * width / bounds.width,
       y: (event.clientY - bounds.top) * height / bounds.height,
     };
+  }
+
+  function selectPoint(event: ReactMouseEvent<SVGSVGElement>) {
+    if (selectionMode || !(event.target instanceof SVGElement)) return;
+    const target = event.target.closest<SVGGElement>("[data-index]");
+    if (!target) return;
+    const targetIndex = Number(target.dataset.index);
+    if (!event.detail) {
+      onToggleSelection(targetIndex);
+      return;
+    }
+    const cursor = position(event);
+    let nearestIndex = targetIndex;
+    let nearestDistance = Infinity;
+    for (const point of points) {
+      const distance = Math.hypot(cursor.x - xAt(point.x), cursor.y - yAt(point.y));
+      if (distance < nearestDistance || (distance === nearestDistance && point.index === targetIndex)) {
+        nearestIndex = point.index;
+        nearestDistance = distance;
+      }
+    }
+    focusPoint(nearestIndex);
+    onToggleSelection(nearestIndex);
   }
 
   function startSelection(event: ReactPointerEvent<SVGSVGElement>) {
@@ -164,8 +222,8 @@ function MainScatterPlot2D({ points, selectedIndices, onToggleSelection, onAddSe
       return inside;
     };
     const picked = points.filter((point) => {
-      const x = padding + ((point.x - xMin) / xSpan) * (width - padding * 2);
-      const y = height - padding - ((point.y - yMin) / ySpan) * (height - padding * 2);
+      const x = xAt(point.x);
+      const y = yAt(point.y);
       if (selectionMode === "lasso") return path.length >= 3 && insidePolygon(x, y);
       return x >= Math.min(drag.start.x, end.x) && x <= Math.max(drag.start.x, end.x) &&
         y >= Math.min(drag.start.y, end.y) && y <= Math.max(drag.start.y, end.y);
@@ -175,61 +233,72 @@ function MainScatterPlot2D({ points, selectedIndices, onToggleSelection, onAddSe
   }
 
   return (
-    <div className="plot-frame" data-testid="embedding-plot">
+    <div className="plot-frame visualize-plot-frame" data-testid="embedding-plot">
       <div className="selection-mode" role="group" aria-label="2D selection mode">
         <button type="button" data-testid="embedding-selection-mode-box" aria-pressed={selectionMode === "box"} onClick={() => setSelectionMode((mode) => mode === "box" ? false : "box")}>Box select</button>
         <button type="button" data-testid="embedding-selection-mode-lasso" aria-pressed={selectionMode === "lasso"} onClick={() => setSelectionMode((mode) => mode === "lasso" ? false : "lasso")}>Lasso</button>
       </div>
+      <p className="chart-sr-only" id="embedding-plot-keyboard-help">Use the arrow keys to move between points. Press Enter or Space to select one.</p>
       <svg
-        className={`scatter ${selectionMode ? "scatter-selecting" : ""}`}
+        ref={plotRef}
+        className={`scatter visualize-scatter ${selectionMode ? "scatter-selecting" : ""}`}
         viewBox={`0 0 ${width} ${height}`}
         preserveAspectRatio="none"
-        role="img"
+        role="group"
         aria-label="Image embedding scatter plot"
+        aria-describedby="embedding-plot-keyboard-help"
+        onClick={selectPoint}
         onPointerDown={startSelection}
         onPointerMove={updateSelection}
         onPointerUp={finishSelection}
         onPointerCancel={() => setDrag(null)}
       >
-        <line x1={padding} y1={height - padding} x2={width - padding} y2={height - padding} className="axis" />
-        <line x1={padding} y1={padding} x2={padding} y2={height - padding} className="axis" />
-        <text x={width / 2} y={height - 8} className="axis-label">Component 1</text>
-        <text x={15} y={height / 2} className="axis-label vertical-label">Component 2</text>
-        {points.map((point) => {
-          const x = padding + ((point.x - xMin) / xSpan) * (width - padding * 2);
-          const y = height - padding - ((point.y - yMin) / ySpan) * (height - padding * 2);
-          const color = colors.get(point.label) || labelColors[0];
-          const active = selectedIndices.includes(point.index);
-          const shape = point.split.toLowerCase() === "test" ? (
-            <rect x={-7} y={-7} width={14} height={14} rx={2} fill={color} />
-          ) : point.split.toLowerCase() === "valid" ? (
-            <path d="M 0 -9 L 9 0 L 0 9 L -9 0 Z" fill={color} />
+        <rect x={left} y={top} width={right - left} height={bottom - top} className="visualize-plot-background" />
+        {xAxis.ticks.map((tick) => <g key={tick} aria-hidden="true">
+          <line x1={xAt(tick)} x2={xAt(tick)} y1={top} y2={bottom} className={tick === 0 ? "visualize-zero-line" : "visualize-grid-line"} />
+          <text x={xAt(tick)} y={bottom + 19} textAnchor="middle" className="visualize-tick">{xAxis.format(tick)}</text>
+        </g>)}
+        {yAxis.ticks.map((tick) => <g key={tick} aria-hidden="true">
+          <line x1={left} x2={right} y1={yAt(tick)} y2={yAt(tick)} className={tick === 0 ? "visualize-zero-line" : "visualize-grid-line"} />
+          <text x={left - 8} y={yAt(tick) + 4} textAnchor="end" className="visualize-tick">{yAxis.format(tick)}</text>
+        </g>)}
+        <text x={(left + right) / 2} y={height - 12} textAnchor="middle" className="visualize-axis-title">{visualizeAxisTitles[0]}</text>
+        <text x={0} y={0} transform={`translate(15 ${(top + bottom) / 2}) rotate(-90)`} textAnchor="middle" className="visualize-axis-title">{visualizeAxisTitles[1]}</text>
+        {neighborEdges.map(([a, b]) => <line key={`${a.index}:${b.index}`} data-testid="visualize-disagreement-pair"
+          data-left-index={a.index} data-right-index={b.index} className="visualize-disagreement-edge" aria-hidden="true"
+          x1={xAt(a.x)} x2={xAt(b.x)} y1={yAt(a.y)} y2={yAt(b.y)} />)}
+        {points.map((point, position) => {
+          const x = xAt(point.x);
+          const y = yAt(point.y);
+          const score = disagreement?.scores[point.index];
+          const color = score === undefined ? classColors.get(point.label) ?? visualizeClassPalette[0] : disagreementColor(score);
+          const active = selected.has(point.index);
+          const symbol = disagreement ? "circle" : splitSymbol(point.split);
+          const shape = symbol === "square" ? (
+            <rect x={-4} y={-4} width={8} height={8} fill={color} />
+          ) : symbol === "diamond" ? (
+            <path d="M 0 -5 L 5 0 L 0 5 L -5 0 Z" fill={color} />
           ) : (
-            <circle r={7} fill={color} />
+            <circle r={4.2} fill={color} />
           );
           return (
             <g
               key={point.index}
               role="button"
-              tabIndex={0}
-              aria-label={`Select ${point.filename}${point.obj_index == null ? "" : `, object ${point.obj_index + 1}`}, ${point.label}, ${point.split}`}
+              tabIndex={tabbableIndex === point.index ? 0 : -1}
+              aria-label={`Select ${point.filename}${point.obj_index == null ? "" : `, object ${point.obj_index + 1}`}, ${point.label}, ${point.split}${score === undefined ? "" : `, label disagreement ${score.toFixed(2)}`}`}
               aria-pressed={active}
               data-testid="embedding-point"
               data-index={point.index}
+              data-symbol={symbol}
               className={`point ${active ? "point-active" : ""}`}
               transform={`translate(${x} ${y})`}
-              onClick={(event) => {
-                if (selectionMode) {
-                  event.preventDefault();
-                  event.stopPropagation();
-                } else onToggleSelection(point.index);
-              }}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" || event.key === " ") onToggleSelection(point.index);
-              }}
+              onFocus={() => setKeyboardIndex(point.index)}
+              onKeyDown={(event) => onPointKeyDown(event, position)}
             >
-              <title>{`${point.filename} · ${point.label} · ${point.split}`}</title>
-              {active && <circle r={12} className="point-selection-ring" />}
+              <title>{score === undefined ? `${point.filename}\nLabel: ${point.label}\nSplit: ${point.split}\n#${point.index}` : `${point.filename}\n分歧：${score.toFixed(2)}\n#${point.index}`}</title>
+              <circle r={9} fill="transparent" className="point-hit-area" />
+              {active && <circle r={8.5} className="point-selection-ring" />}
               {shape}
             </g>
           );
@@ -251,8 +320,10 @@ function MainScatterPlot2D({ points, selectedIndices, onToggleSelection, onAddSe
   );
 }
 
-function ScatterPlot({ points, selectedIndices, onToggleSelection, onAddSelection, dimension, viewKey, clusterCenters, testIdPrefix }: {
+function ScatterPlot({ points, classColors, disagreement, selectedIndices, onToggleSelection, onAddSelection, dimension, viewKey, clusterCenters, testIdPrefix }: {
   points: EmbeddingPoint[];
+  classColors: ReadonlyMap<string, string>;
+  disagreement?: LabelDisagreementView;
   selectedIndices: number[];
   onToggleSelection: (index: number) => void;
   onAddSelection: (indices: number[]) => void;
@@ -270,12 +341,15 @@ function ScatterPlot({ points, selectedIndices, onToggleSelection, onAddSelectio
           onToggleSelection={onToggleSelection}
           viewKey={viewKey}
           clusterCenters={clusterCenters}
+          axisTitles={visualizeSceneTitles}
+          visualizeClassColors={classColors}
+          visualizeDisagreement={disagreement}
         />
       </Suspense>
     );
   }
   if (testIdPrefix !== "block") {
-    return <MainScatterPlot2D points={points} selectedIndices={selectedIndices} onToggleSelection={onToggleSelection} onAddSelection={onAddSelection} />;
+    return <MainScatterPlot2D points={points} classColors={classColors} disagreement={disagreement} selectedIndices={selectedIndices} onToggleSelection={onToggleSelection} onAddSelection={onAddSelection} />;
   }
   return (
     <Suspense fallback={<div className="plot-frame plot-loading" role="status">Loading 2D plot…</div>}>
@@ -286,6 +360,7 @@ function ScatterPlot({ points, selectedIndices, onToggleSelection, onAddSelectio
         onAddSelection={onAddSelection}
         viewKey={viewKey}
         testIdPrefix={testIdPrefix}
+        classColors={classColors}
       />
     </Suspense>
   );
@@ -309,8 +384,9 @@ export default function App() {
   const [objectPolicyProfileMatching, setObjectPolicyProfileMatching] = useState(false);
   const [objectPolicyProfileName, setObjectPolicyProfileName] = useState("");
   const [classNamesDraft, setClassNamesDraft] = useState("");
-  const [activeTool, setActiveTool] = useState<"visualize" | "diagnostics" | "class_similarity" | "label_quality" | "compare" | "groupdiff" | "curation" | "coverage" | "false_positive" | "evaluation" | "anomaly" | "fewshot">("visualize");
-  const [coverageMounted, setCoverageMounted] = useState(false);
+  const [activeTool, setActiveTool] = useState<Workspace>("visualize");
+  const [mountedWorkspaces, setMountedWorkspaces] = useState<Set<Workspace>>(() => new Set());
+  const groupDiffScrollPosition = useRef(0);
   const [models, setModels] = useState<ModelOption[]>([]);
   const [selectedModelIds, setSelectedModelIds] = useState<string[]>([]);
   const [selectedMethods, setSelectedMethods] = useState<ProjectionMethod[]>(["sumap"]);
@@ -321,11 +397,21 @@ export default function App() {
   const [dimension, setDimension] = useState<2 | 3>(2);
   const [folders, setFolders] = useState<string[]>([]);
   const [folderDraft, setFolderDraft] = useState("");
-  const [connected, setConnected] = useState(false);
+  const [workerStatus, setWorkerStatus] = useState<WorkerStatus>("connecting");
+  const [workerAttempt, setWorkerAttempt] = useState(0);
+  const connected = workerStatus === "connected";
+  const [setupOpen, setSetupOpen] = useState(false);
+  const folderPathInput = useRef<HTMLInputElement>(null);
+  const modelSetupTitle = useRef<HTMLHeadingElement>(null);
+  const visualizeHeading = useRef<HTMLHeadingElement>(null);
   const [loadingModels, setLoadingModels] = useState(true);
   const [busy, setBusy] = useState(false);
   const [job, setJob] = useState<JobStatus | null>(null);
   const [run, setRun] = useState<VisualizationRun | null>(null);
+  const [currentRunId, setCurrentRunId] = useState<string | null>(null);
+  const [lastRunSetup, setLastRunSetup] = useState<string | null>(null);
+  const [plotColorBy, setPlotColorBy] = useState<"class" | "disagreement">("class");
+  const [disagreementResponse, setDisagreementResponse] = useState<{ key: string; result: LabelDisagreementView | null } | null>(null);
   const [diagnosticReference, setDiagnosticReference] = useState<DiagnosticReference | null>(null);
   const [diagnosticResolution, setDiagnosticResolution] = useState<224 | 336 | 448>(224);
   const [diagnosticHeadStatus, setDiagnosticHeadStatus] = useState<DiagnosticHeadStatus | null>(null);
@@ -392,25 +478,44 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    Promise.all([api.health(), api.models()])
-      .then(([health, response]) => {
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 6500);
+    async function connect() {
+      try {
+        const health = await api.health(controller.signal);
         if (!active) return;
-        setConnected(health.ok && health.api_version === "1");
-        setModels(response.items);
+        if (!health?.ok) {
+          setWorkerStatus("offline");
+          return;
+        }
+        if (health.api_version !== "1") {
+          setWorkerStatus("incompatible");
+          return;
+        }
+        const response = await api.models(controller.signal);
+        if (!active) return;
+        const available = response.items.filter((item) => item.available);
+        setModels(available);
         setSelectedModelIds((current) => {
-          if (current.length) return current.filter((id) => response.items.some((item) => item.model_id === id));
-          const preferred = response.items.find((item) => item.model_id === "dinov2_vits14") || response.items[0];
+          const stillAvailable = current.filter((id) => available.some((item) => item.model_id === id));
+          if (stillAvailable.length) return stillAvailable;
+          const preferred = available.find((item) => item.model_id === "dinov2_vits14") || available[0];
           return preferred ? [preferred.model_id] : [];
         });
-      })
-      .catch((reason: unknown) => {
-        if (active) setError(reason instanceof Error ? reason.message : "The local worker is unavailable.");
-      })
-      .finally(() => active && setLoadingModels(false));
-    return () => { active = false; };
-  }, []);
+        setWorkerStatus("connected");
+      } catch {
+        if (active) setWorkerStatus("offline");
+      } finally {
+        window.clearTimeout(timeout);
+        if (active) setLoadingModels(false);
+      }
+    }
+    void connect();
+    return () => { active = false; window.clearTimeout(timeout); controller.abort(); };
+  }, [workerAttempt]);
 
   useEffect(() => {
+    if (!connected) return;
     let active = true;
     api.curationItems().then((response) => {
       if (active) setCurationCount(response.total);
@@ -418,7 +523,7 @@ export default function App() {
       if (active) setCurationCount(null);
     });
     return () => { active = false; };
-  }, []);
+  }, [connected]);
 
   useEffect(() => {
     if (!connected || analysisMode !== "detector" || analysisUnit !== "object") {
@@ -476,11 +581,29 @@ export default function App() {
     );
   }, [currentView, labelFilter, splitFilter]);
   const labels = useMemo(() => [...new Set(run?.records.map((record) => record.label) || [])].sort(), [run]);
+  const plotClassColors = useMemo(() => new Map(labels.map((label, index) => [label, visualizeClassPalette[index % visualizeClassPalette.length]])), [labels]);
+  const canShowDisagreement = Boolean(currentRunId && activeModelId && (run?.records.length ?? 0) >= 3 && labels.length > 1);
+  const disagreementKey = currentRunId && activeModelId ? `${currentRunId}:${activeModelId}` : null;
+  const useDisagreement = canShowDisagreement && plotColorBy === "disagreement";
+  const currentDisagreement = disagreementResponse?.key === disagreementKey ? disagreementResponse : null;
+  const disagreement = useDisagreement ? currentDisagreement?.result ?? undefined : undefined;
   const splits = useMemo(() => [...new Set(run?.records.map((record) => record.split) || [])].sort(), [run]);
   const selectedRecord = selectedIndex === null ? null : run?.records[selectedIndex] || null;
-  const currentRunId = run && job?.run_id ? job.run_id : null;
   const viewerIndices = rankedViewerContext ?? selectedIndices;
   const selectedViewPosition = selectedIndex === null ? -1 : viewerIndices.indexOf(selectedIndex);
+
+  useEffect(() => {
+    if (!useDisagreement || !disagreementKey || !currentRunId || currentDisagreement) return;
+    const controller = new AbortController();
+    api.labelDisagreement(currentRunId, activeModelId, controller.signal)
+      .then((result) => {
+        if (!controller.signal.aborted) setDisagreementResponse({ key: disagreementKey, result });
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setDisagreementResponse({ key: disagreementKey, result: null });
+      });
+    return () => controller.abort();
+  }, [activeModelId, currentDisagreement, currentRunId, disagreementKey, useDisagreement]);
 
   useEffect(() => {
     if (activeTool !== "diagnostics" || !diagnosticReference) return;
@@ -547,7 +670,7 @@ export default function App() {
     setRankingLoading(false);
     setRankingVisibleCount(24);
     setRankedViewerContext(null);
-  }, [job?.run_id]);
+  }, [currentRunId]);
 
   useEffect(() => {
     let active = true;
@@ -570,7 +693,7 @@ export default function App() {
 
   useEffect(() => {
     const requestId = ++rankingRequest.current;
-    const runId = job?.run_id;
+    const runId = currentRunId;
     setRankedViewerContext(null);
     if (!runId || !run || run.records.length < 3 || !activeModelId) {
       setRankingResults(null);
@@ -598,11 +721,11 @@ export default function App() {
       if (rankingRequest.current === requestId) setRankingLoading(false);
     });
     return () => { rankingRequest.current += 1; };
-  }, [job?.run_id, run?.records.length, activeModelId, rankingMetric, labelFilter, splitFilter]);
+  }, [currentRunId, run?.records.length, activeModelId, rankingMetric, labelFilter, splitFilter]);
 
   useEffect(() => {
     const requestId = ++similarRequest.current;
-    const runId = job?.run_id;
+    const runId = currentRunId;
     if (!similarChain.length || !runId || !canSearchSimilar || similarQueryIndex === null) {
       setSimilarResults(null);
       setSimilarLoading(false);
@@ -626,11 +749,11 @@ export default function App() {
       if (similarRequest.current === requestId) setSimilarLoading(false);
     });
     return () => { similarRequest.current += 1; };
-  }, [job?.run_id, canSearchSimilar, similarChain.length, similarQueryIndex, activeModelId, similarK]);
+  }, [currentRunId, canSearchSimilar, similarChain.length, similarQueryIndex, activeModelId, similarK]);
 
   useEffect(() => {
     const requestId = ++blockRequest.current;
-    const runId = job?.run_id;
+    const runId = currentRunId;
     if (
       dimension !== 3 || !usesKMeansBlocks || !runId || !currentView || !currentRecords.length
     ) {
@@ -667,7 +790,7 @@ export default function App() {
     });
     return () => { blockRequest.current += 1; };
   }, [
-    dimension, usesKMeansBlocks, job?.run_id, currentView, currentRecords.length,
+    dimension, usesKMeansBlocks, currentRunId, currentView, currentRecords.length,
     activeModelId, blockCount, labelFilter, splitFilter, selectedBlock,
   ]);
 
@@ -702,12 +825,12 @@ export default function App() {
     source: string,
     scores: Record<number, number> = {},
   ) {
-    if (!job?.run_id || !indices.length || addingToCuration) return;
+    if (!currentRunId || !indices.length || addingToCuration) return;
     setAddingToCuration(true);
     setError("");
     setNotice("");
     try {
-      const result = await api.addCuration(job.run_id, indices, source, "", scores);
+      const result = await api.addCuration(currentRunId, indices, source, "", scores);
       setCurationCount(result.total);
       setNotice(`Added ${result.added} item(s) to curation; skipped ${result.skipped} duplicate(s).`);
     } catch (reason) {
@@ -736,9 +859,9 @@ export default function App() {
   }
 
   async function exportRanking() {
-    if (!job?.run_id || !rankingResults) return;
+    if (!currentRunId || !rankingResults) return;
     try {
-      const blob = await api.rankingsCsv(job.run_id, {
+      const blob = await api.rankingsCsv(currentRunId, {
         model_id: rankingResults.model_id,
         metric: rankingMetric,
         label_filter: labelFilter === "all" ? undefined : labelFilter,
@@ -780,7 +903,7 @@ export default function App() {
   }
 
   async function exportSimilarSearch() {
-    const runId = job?.run_id;
+    const runId = currentRunId;
     if (!runId || similarQueryIndex === null) return;
     try {
       const blob = await api.similarImagesCsv(runId, {
@@ -814,7 +937,7 @@ export default function App() {
 
   async function searchByText(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const runId = job?.run_id;
+    const runId = currentRunId;
     const query = textQuery.trim();
     if (!runId || !query || !canSearchText) return;
     const requestId = ++textRequest.current;
@@ -843,7 +966,7 @@ export default function App() {
   }
 
   async function exportTextSearch() {
-    const runId = job?.run_id;
+    const runId = currentRunId;
     const query = textResults?.query;
     if (!runId || !query || !textResults || !textSearchInput) return;
     try {
@@ -862,7 +985,7 @@ export default function App() {
   }
 
   async function scanDuplicateCandidates() {
-    const runId = job?.run_id;
+    const runId = currentRunId;
     if (!runId || run?.mode !== "classifier" || run.unit !== "image") return;
     const requestId = ++duplicateRequest.current;
     duplicateHandoffRequest.current += 1;
@@ -890,7 +1013,7 @@ export default function App() {
   }
 
   async function exportDuplicateCandidates() {
-    const runId = job?.run_id;
+    const runId = currentRunId;
     if (!runId || !duplicateResults || !duplicateScanUsed) return;
     try {
       const blob = await api.duplicatePairsCsv(runId, duplicateScanUsed);
@@ -908,7 +1031,7 @@ export default function App() {
   }
 
   async function sendDuplicateCandidatesToLabeling() {
-    const runId = job?.run_id;
+    const runId = currentRunId;
     if (!runId || !duplicateResults?.results.length || !duplicateScanUsed) return;
     const requestId = ++duplicateHandoffRequest.current;
     setDuplicateHandoff(null);
@@ -1111,18 +1234,27 @@ export default function App() {
     setFolders([]);
     setFolderDraft("");
     setClassNamesDraft("");
+    clearDisplayedRun();
+    setError("");
+    setNotice("Previous results and folder choices were cleared because the analysis mode changed.");
+  }
+
+  function clearDisplayedRun() {
     setRun(null);
-    closeSimilarSearch();
+    setCurrentRunId(null);
+    setLastRunSetup(null);
     setJob(null);
-    setSelectedIndex(null);
-    setSelectedIndices([]);
+    resetResultViewport();
+  }
+
+  function resetResultViewport() {
+    closeSimilarSearch();
+    clearSelection();
     setSelectedBlock(null);
     setBlockData(null);
     setLabelFilter("all");
     setSplitFilter("all");
     setDimension(2);
-    setError("");
-    setNotice("Previous results and folder choices were cleared because the analysis mode changed.");
   }
 
   async function runAnalysis() {
@@ -1141,17 +1273,12 @@ export default function App() {
       setError("Choose at least one projection method.");
       return;
     }
+    if (draft) {
+      setFolders(selectedFolders);
+      setFolderDraft("");
+    }
     setError("");
     setNotice("");
-    setRun(null);
-    closeSimilarSearch();
-    setSelectedIndex(null);
-    setSelectedIndices([]);
-    setSelectedBlock(null);
-    setBlockData(null);
-    setLabelFilter("all");
-    setSplitFilter("all");
-    setDimension(2);
     setBusy(true);
     setJob(null);
     try {
@@ -1194,7 +1321,16 @@ export default function App() {
       }
       if (!latest.run_id) throw new Error("The worker completed without returning a run result.");
       const result = await api.run(latest.run_id);
+      resetResultViewport();
       setRun(result);
+      setCurrentRunId(latest.run_id);
+      setLastRunSetup(currentSetup);
+      if (window.matchMedia("(max-width: 640px)").matches) {
+        setSetupOpen(false);
+        requestAnimationFrame(() => visualizeHeading.current?.focus());
+      }
+      setPlotColorBy("class");
+      setDisagreementResponse(null);
       if (umapReferenceEnabled && result.umap_reference?.enabled) setUmapRebuildRequested(false);
       setNotice(result.warnings.join(" "));
     } catch (reason) {
@@ -1205,10 +1341,10 @@ export default function App() {
   }
 
   async function openDiagnosticsReference(recordIndex: number) {
-    if (!job?.run_id || !run || !activeModelId) return;
+    if (!currentRunId || !run || !activeModelId) return;
     setError("");
     try {
-      const reference = await api.createDiagnosticReference(job.run_id, recordIndex, activeModelId);
+      const reference = await api.createDiagnosticReference(currentRunId, recordIndex, activeModelId);
       setDiagnosticReference(reference);
       setDiagnosticResolution(224);
       setDiagnosticHeadStatus(null);
@@ -1320,45 +1456,125 @@ export default function App() {
     }
   }
 
+  function navigateTo(tool: Workspace) {
+    if (activeTool === "groupdiff" && tool !== "groupdiff") groupDiffScrollPosition.current = window.scrollY;
+    if (retainedWorkspaces.has(tool)) {
+      setMountedWorkspaces((current) => current.has(tool) ? current : new Set([...current, tool]));
+    }
+    setActiveTool(tool);
+  }
+
+  useEffect(() => {
+    if (activeTool !== "groupdiff") return;
+    const frame = window.requestAnimationFrame(() => window.scrollTo(0, groupDiffScrollPosition.current));
+    return () => window.cancelAnimationFrame(frame);
+  }, [activeTool]);
+
+  function retryWorker() {
+    setWorkerStatus("connecting");
+    setLoadingModels(true);
+    setWorkerAttempt((attempt) => attempt + 1);
+  }
+
+  function openSetupFromCanvas() {
+    setSetupOpen(true);
+    if (!effectiveFolders().length && window.cimHost?.chooseFile) {
+      void chooseFolder();
+      return;
+    }
+    requestAnimationFrame(() => (effectiveFolders().length ? modelSetupTitle.current : folderPathInput.current)?.focus());
+  }
+
+  const hasFolders = effectiveFolders().length > 0;
+  const currentSetup = JSON.stringify({
+    folders: effectiveFolders(), models: selectedModelIds, methods: selectedMethods,
+    mode: analysisMode, unit: analysisUnit,
+    classNames: analysisMode === "detector" ? classNamesDraft.split(",").map((name) => name.trim()).filter(Boolean) : [],
+    policy: analysisUnit === "object" ? objectPolicy : null,
+    umapReference: umapReferenceEnabled,
+  });
+  const canPickFolder = Boolean(window.cimHost?.chooseFile);
+  const canReviewRun = Boolean(run && currentRunId);
+  const hasDiagnostics = Boolean(diagnosticReference);
+  const selectedImageUrl = selectedRecord && run && currentRunId
+    ? `/api/v1/runs/${encodeURIComponent(currentRunId)}/images/${selectedRecord.index}${run.mode === "detector" && run.unit === "image" && showAnnotationOverlay ? "/overlay" : ""}`
+    : "";
+  const filteredSelectionCount = useMemo(() => {
+    if (!selectedIndices.length) return 0;
+    const visible = new Set(currentRecords.map(({ index }) => index));
+    return selectedIndices.filter((index) => !visible.has(index)).length;
+  }, [selectedIndices, currentRecords]);
+  const displayingPreviousRun = Boolean(run && job?.run_id !== currentRunId);
+  const setupChanged = Boolean(run && lastRunSetup && currentSetup !== lastRunSetup);
+  const runRequirement = workerStatus === "connecting" ? "Waiting for the local worker."
+    : workerStatus === "offline" ? "Start the LV local worker, then select Retry in the header."
+    : workerStatus === "incompatible" ? "Start the worker that came with this version of LV, then retry."
+    : !models.length ? "A local feature model is required."
+    : !hasFolders ? "Add at least one image folder."
+    : !selectedModelIds.length ? "Select a feature model."
+    : !selectedMethods.length ? "Select a projection method."
+    : "";
+
   return (
     <div className="app-shell">
-      <header className="topbar">
-        <div className="brand-lockup">
-          <div className="brand-mark" aria-hidden="true"><span /><span /><span /></div>
-          <div>
-            <div className="brand-name">VisualLatent</div>
-            <div className="brand-caption">LOCAL DATA WORKSPACE</div>
-          </div>
+      <a className="workspace-skip" href="#lv-workspace-content">Skip to workspace</a>
+      <WorkspaceNavigation active={activeTool} curationCount={curationCount} workerStatus={workerStatus}
+        onNavigate={navigateTo} onRetry={retryWorker} />
+      <div id="lv-workspace-content" className="workspace-content" tabIndex={-1}>
+      {isRunReview(activeTool) && (
+        <div className="workspace-review-strip">
+          <RunReviewNavigation active={activeTool} canReview={canReviewRun} hasDiagnostics={hasDiagnostics} onNavigate={navigateTo} />
         </div>
-        <nav className="tool-nav" aria-label="LV tools">
-          <button type="button" className={activeTool === "visualize" ? "active" : ""} aria-current={activeTool === "visualize" ? "page" : undefined} onClick={() => setActiveTool("visualize")}>Visualize</button>
-          {run && currentRunId && <button type="button" data-testid="open-class-similarity" className={activeTool === "class_similarity" ? "active" : ""} aria-current={activeTool === "class_similarity" ? "page" : undefined} onClick={() => setActiveTool("class_similarity")}>類別相似度</button>}
-          {run && currentRunId && <button type="button" data-testid="open-label-quality" className={activeTool === "label_quality" ? "active" : ""} aria-current={activeTool === "label_quality" ? "page" : undefined} onClick={() => setActiveTool("label_quality")}>混淆／標錯</button>}
-          {diagnosticReference && <button type="button" data-testid="open-diagnostics" className={activeTool === "diagnostics" ? "active" : ""} aria-current={activeTool === "diagnostics" ? "page" : undefined} onClick={() => setActiveTool("diagnostics")}>Diagnostics</button>}
-          <button type="button" className={activeTool === "compare" ? "active" : ""} aria-current={activeTool === "compare" ? "page" : undefined} onClick={() => setActiveTool("compare")}>Compare</button>
-          <button type="button" className={activeTool === "coverage" ? "active" : ""} aria-current={activeTool === "coverage" ? "page" : undefined} onClick={() => { setCoverageMounted(true); setActiveTool("coverage"); }}>Coverage</button>
-          <button type="button" data-testid="open-fewshot-samples" className={activeTool === "fewshot" ? "active" : ""} aria-current={activeTool === "fewshot" ? "page" : undefined} onClick={() => setActiveTool("fewshot")}>以樣搜樣</button>
-          <button type="button" data-testid="open-anomaly-bank" className={activeTool === "anomaly" ? "active" : ""} aria-current={activeTool === "anomaly" ? "page" : undefined} onClick={() => setActiveTool("anomaly")}>瑕疵偵測</button>
-          <button type="button" data-testid="open-groupdiff" className={activeTool === "groupdiff" ? "active" : ""} aria-current={activeTool === "groupdiff" ? "page" : undefined} onClick={() => setActiveTool("groupdiff")}>差異探索</button>
-          <button type="button" data-testid="open-evaluation" className={activeTool === "evaluation" ? "active" : ""} aria-current={activeTool === "evaluation" ? "page" : undefined} onClick={() => setActiveTool("evaluation")}>評估</button>
-          <button type="button" data-testid="open-curation" className={activeTool === "curation" ? "active" : ""} aria-current={activeTool === "curation" ? "page" : undefined} onClick={() => setActiveTool("curation")}>Curation{curationCount === null ? "" : ` (${curationCount})`}</button>
-          <button type="button" data-testid="open-fp-cases" className={activeTool === "false_positive" ? "active" : ""} aria-current={activeTool === "false_positive" ? "page" : undefined} onClick={() => setActiveTool("false_positive")}>誤逮案件</button>
-        </nav>
-        <div className={"connection " + (connected ? "connection-ready" : "connection-waiting")}>
-          <span className="connection-dot" />
-          {connected ? "Local worker connected" : "Connecting to local worker"}
-        </div>
-      </header>
+      )}
 
-      {coverageMounted && (
+      {mountedWorkspaces.has("coverage") && (
         <div className="coverage-layer" hidden={activeTool !== "coverage"}>
-          <Suspense fallback={<div className="coverage-loading" role="status">Loading coverage workspace…</div>}>
+          <Suspense fallback={<WorkspaceLoading title="Coverage" />}>
             <LazyCoverageWorkspace
               models={models}
               connected={connected}
               loadingModels={loadingModels}
               onCurationCountChange={setCurationCount}
             />
+          </Suspense>
+        </div>
+      )}
+
+      {mountedWorkspaces.has("compare") && (
+        <div className="comparison-workspace-layer" hidden={activeTool !== "compare"}>
+          <Suspense fallback={<WorkspaceLoading title="Compare" />}>
+            <LazyCompareDistributions
+              models={models}
+              loadingModels={loadingModels}
+              connected={connected}
+              onCurationCountChange={setCurationCount}
+              onOpenCuration={() => navigateTo("curation")}
+              onOpenGroupDiff={() => navigateTo("groupdiff")}
+            />
+          </Suspense>
+        </div>
+      )}
+
+      {mountedWorkspaces.has("groupdiff") && (
+        <div className="comparison-workspace-layer" hidden={activeTool !== "groupdiff"}>
+          <Suspense fallback={<WorkspaceLoading title="Image differences" />}>
+            <LazyGroupDiffWorkspace models={models} loadingModels={loadingModels} connected={connected} />
+          </Suspense>
+        </div>
+      )}
+
+      {mountedWorkspaces.has("fewshot") && (
+        <div hidden={activeTool !== "fewshot"}>
+          <Suspense fallback={<WorkspaceLoading title="Search by example" />}>
+            <LazyFewshotSampleBankWorkspace models={models} connected={connected} />
+          </Suspense>
+        </div>
+      )}
+
+      {mountedWorkspaces.has("anomaly") && (
+        <div hidden={activeTool !== "anomaly"}>
+          <Suspense fallback={<WorkspaceLoading title="Anomaly detection" />}>
+            <LazyAnomalyBankWorkspace models={models} connected={connected} onCurationCountChange={setCurationCount} />
           </Suspense>
         </div>
       )}
@@ -1602,63 +1818,59 @@ export default function App() {
           </section>
         </main>
       ) : activeTool === "false_positive" ? (
-        <FalsePositiveCaseWorkspace />
+        <Suspense fallback={<WorkspaceLoading title="False positive cases" />}><LazyFalsePositiveCaseWorkspace /></Suspense>
       ) : activeTool === "label_quality" && run && currentRunId ? (
-        <LabelQualityWorkspace
-          key={`${currentRunId}-${activeModelId}`}
-          runId={currentRunId}
-          modelId={activeModelId}
-          unit={run.unit}
-          records={run.records}
-          onReturn={() => setActiveTool("visualize")}
-          onOpenRecord={(index) => {
-            setActiveTool("visualize");
-            setSelectedIndex(index);
-            setSelectedIndices((current) => current.includes(index) ? current : [...current, index]);
-          }}
-          onAddSelection={addSelection}
-        />
+        <Suspense fallback={<WorkspaceLoading title="Label quality" />}>
+          <LazyLabelQualityWorkspace
+            key={`${currentRunId}-${activeModelId}`}
+            runId={currentRunId}
+            modelId={activeModelId}
+            unit={run.unit}
+            records={run.records}
+            onReturn={() => setActiveTool("visualize")}
+            onOpenRecord={(index) => {
+              setActiveTool("visualize");
+              setSelectedIndex(index);
+              setSelectedIndices((current) => current.includes(index) ? current : [...current, index]);
+            }}
+            onAddSelection={addSelection}
+          />
+        </Suspense>
       ) : activeTool === "class_similarity" && run && currentRunId ? (
-        <ClassSimilarityWorkspace
-          key={`${currentRunId}-${activeModelId}`}
-          runId={currentRunId}
-          modelId={activeModelId}
-          unit={run.unit}
-          records={run.records}
-          onReturn={() => setActiveTool("visualize")}
-          onOpenRecord={(index) => {
-            setActiveTool("visualize");
-            setSelectedIndex(index);
-            setSelectedIndices((current) => current.includes(index) ? current : [...current, index]);
-          }}
-          onAddSelection={addSelection}
-        />
+        <Suspense fallback={<WorkspaceLoading title="Class similarity" />}>
+          <LazyClassSimilarityWorkspace
+            key={`${currentRunId}-${activeModelId}`}
+            runId={currentRunId}
+            modelId={activeModelId}
+            unit={run.unit}
+            records={run.records}
+            onReturn={() => setActiveTool("visualize")}
+            onOpenRecord={(index) => {
+              setActiveTool("visualize");
+              setSelectedIndex(index);
+              setSelectedIndices((current) => current.includes(index) ? current : [...current, index]);
+            }}
+            onAddSelection={addSelection}
+          />
+        </Suspense>
       ) : activeTool === "evaluation" ? (
-        <EvaluationWorkspace />
-      ) : activeTool === "fewshot" ? (
-        <Suspense fallback={<div className="coverage-loading" role="status">Loading few-shot workspace…</div>}>
-          <LazyFewshotSampleBankWorkspace models={models} connected={connected} />
-        </Suspense>
-      ) : activeTool === "anomaly" ? (
-        <Suspense fallback={<div className="coverage-loading" role="status">Loading anomaly workspace…</div>}>
-          <LazyAnomalyBankWorkspace models={models} connected={connected} onCurationCountChange={setCurationCount} />
-        </Suspense>
+        <Suspense fallback={<WorkspaceLoading title="Evaluate predictions" />}><LazyEvaluationWorkspace /></Suspense>
       ) : activeTool === "curation" ? (
-        <CurationWorkspace onCountChange={setCurationCount} currentRunId={currentRunId} onRunUpdated={setRun} />
-      ) : activeTool === "compare" ? (
-        <CompareDistributions models={models} loadingModels={loadingModels} connected={connected} onCurationCountChange={setCurationCount} />
-      ) : activeTool === "groupdiff" ? (
-        <Suspense fallback={<div className="coverage-loading" role="status">載入 Good／Bad 差異工作區…</div>}>
-          <LazyGroupDiffWorkspace models={models} loadingModels={loadingModels} connected={connected} />
+        <Suspense fallback={<WorkspaceLoading title="Curation" />}>
+          <LazyCurationWorkspace onCountChange={setCurationCount} currentRunId={currentRunId} onRunUpdated={setRun}
+            onOpenVisualize={() => navigateTo("visualize")} />
         </Suspense>
-      ) : activeTool === "coverage" ? null : <div className="workspace">
-        <aside className="control-panel">
-          <div className="eyebrow">VISUALIZE EMBEDDINGS</div>
-          <h1>Explore your image space</h1>
-          <p className="intro">Compare how your local image collections group together using the models already installed on this device.</p>
+      ) : retainedWorkspaces.has(activeTool) ? null : <div className={`workspace visualize-workspace${setupOpen ? " visualize-setup-open" : ""}`}>
+        <div className="visualize-mobile-setup">
+          <button type="button" className="workspace-secondary" aria-controls="visualize-setup" aria-expanded={setupOpen}
+            onClick={() => setSetupOpen(!setupOpen)}>{setupOpen ? "Hide run setup" : "Show run setup"}</button>
+        </div>
+        <aside className="control-panel" id="visualize-setup" aria-labelledby="run-setup-title">
+          <h2 className="visualize-setup-title" id="run-setup-title">Run setup</h2>
+          <p className="intro">Choose what to analyze and how to map it.</p>
 
           <section className="control-section">
-            <div className="section-heading"><span className="step-number">00</span><h2>Analysis mode</h2></div>
+            <div className="section-heading"><span className="step-number" aria-hidden="true">1</span><h3>Analysis mode</h3></div>
             <label className="field-label" htmlFor="analysis-mode">Visualize dataset type</label>
             <select
               id="analysis-mode"
@@ -1686,11 +1898,7 @@ export default function App() {
                       setUmapReferenceEnabled(false);
                       setUmapRebuildRequested(false);
                     }
-                    setRun(null);
-                    setJob(null);
-                    setSelectedIndex(null);
-                    setLabelFilter("all");
-                    setSplitFilter("all");
+                    clearDisplayedRun();
                   }}
                   disabled={busy || objectPolicyTuning}
                 >
@@ -1877,20 +2085,21 @@ export default function App() {
           </section>
 
           <section className="control-section">
-            <div className="section-heading"><span className="step-number">01</span><h2>Image folders</h2></div>
-            <button className="host-picker" type="button" onClick={chooseFolder} disabled={busy || objectPolicyTuning}>
+            <div className="section-heading"><span className="step-number" aria-hidden="true">2</span><h3>Image folders</h3></div>
+            {canPickFolder && <button className="host-picker" type="button" onClick={chooseFolder} disabled={busy || objectPolicyTuning}>
               <span className="folder-icon" aria-hidden="true">▱</span>
               Choose folder from device
-              <span className="picker-hint">Native</span>
-            </button>
+            </button>}
             <label className="field-label" htmlFor="folder-path">Image folder</label>
             <div className="folder-input-row">
               <input
                 id="folder-path"
+                ref={folderPathInput}
                 value={folderDraft}
                 onChange={(event) => setFolderDraft(event.target.value)}
                 onKeyDown={(event) => event.key === "Enter" && addFolder()}
                 placeholder="Paste a local folder path"
+                aria-describedby="source-folder-note"
                 autoComplete="off"
                 disabled={busy || objectPolicyTuning}
               />
@@ -1907,11 +2116,11 @@ export default function App() {
                 ))}
               </ul>
             )}
-            <div className="field-note">Folders stay on this device. LV writes analysis cache to its app cache, not into your dataset.</div>
+            <div className="field-note" id="source-folder-note">Add multiple folders to map them together. Source images stay on this device.</div>
           </section>
 
           <section className="control-section model-section">
-            <div className="section-heading"><span className="step-number">02</span><h2>Analysis setup</h2></div>
+            <div className="section-heading"><span className="step-number" aria-hidden="true">3</span><h3 ref={modelSetupTitle} tabIndex={-1}>Model and projection</h3></div>
             <div className="field-label">Feature models</div>
             <div className="choice-list" aria-label="Feature models">
               {models.map((model) => (
@@ -1927,7 +2136,12 @@ export default function App() {
                   <span>{model.name}</span>
                 </label>
               ))}
-              {!loadingModels && models.length === 0 && <div className="model-empty">Install a supported LV model to enable analysis.</div>}
+              {connected && !loadingModels && models.length === 0 && <div className="model-empty">
+                <strong>Install a supported LV model to enable analysis.</strong>
+                <details><summary>Model setup</summary><p>From the LV folder, run <code>python scripts/setup_models.py</code>. Then select Retry below to refresh the model list.</p>
+                  <button type="button" className="workspace-secondary" onClick={retryWorker}>Retry model scan</button>
+                </details>
+              </div>}
             </div>
             <div className="field-note">Each selected model gets its own embedding cache and result view.</div>
 
@@ -1979,26 +2193,33 @@ export default function App() {
             )}
           </section>
 
-          {error && <div className="alert alert-error" role="alert">{error}</div>}
-          {notice && <div className="alert alert-info" role="status">{notice}</div>}
-
-          <button className="run-button" type="button" onClick={runAnalysis} disabled={busy || objectPolicyTuning || !connected || loadingModels || !selectedModelIds.length || !selectedMethods.length}>
-            <span aria-hidden="true">{busy ? "◌" : "▶"}</span>
-            {busy ? "Analysis running" : "Run analysis"}
-          </button>
-          {busy && <button className="cancel-button" type="button" onClick={cancelAnalysis}>Cancel analysis</button>}
-          <div className="privacy-note"><span aria-hidden="true">⌁</span> Local processing · no dataset upload</div>
+          <div className="visualize-run-actions">
+            {error && <div className="alert alert-error" role="alert">{error}</div>}
+            {notice && <div className="alert alert-info" role="status">{notice}</div>}
+            {!busy && runRequirement && <p className="visualize-run-requirement" id="run-requirement">{runRequirement}</p>}
+            <button className="run-button" type="button" onClick={runAnalysis}
+              aria-describedby={!busy && runRequirement ? "run-requirement" : undefined}
+              disabled={busy || objectPolicyTuning || loadingModels || Boolean(runRequirement)}>
+              <span aria-hidden="true">{busy ? "◌" : "▶"}</span>
+              {busy ? "Analysis running" : "Run analysis"}
+            </button>
+            {busy && <button className="cancel-button" type="button" onClick={cancelAnalysis}
+              disabled={!job?.can_cancel || job.state === "cancelling"}>Cancel analysis</button>}
+          </div>
         </aside>
 
-        <main className="results-area">
+        <main className="results-area" aria-labelledby="visualize-heading">
           <div className="results-header">
             <div>
-              <div className="eyebrow">ANALYSIS CANVAS</div>
-              <h2>{run ? "Embedding distribution" : "Your workspace is ready"}</h2>
-              <p>{run && currentView ? run.records.length.toLocaleString() + (run.unit === "object" ? " objects" : " images") + " · " + activeModelId + " · " + currentView.method.toUpperCase() : "Choose a folder and run an analysis to see your collection."}</p>
+              <h1 id="visualize-heading" ref={visualizeHeading} tabIndex={-1}>{run ? "Embedding distribution" : "Visualize embeddings"}</h1>
+              <p>{run && currentView ? run.records.length.toLocaleString() + (run.unit === "object" ? " objects" : " images") + " · " + activeModelId + " · " + (projectionOptions.find(({ value }) => value === currentView.method)?.label || currentView.method.toUpperCase()) : "Explore the structure of a local image collection."}</p>
             </div>
-            {run && <div className="run-badge"><span className="badge-dot" /> Result ready</div>}
+            {run && <div className={`run-badge${displayingPreviousRun || setupChanged ? " run-badge-previous" : ""}`} aria-live="polite">
+              <span className="badge-dot" /> {displayingPreviousRun ? "Previous result" : setupChanged ? "Setup changed · rerun to update" : "Result ready"}
+            </div>}
           </div>
+
+          <RunReviewNavigation active={activeTool} canReview={canReviewRun} hasDiagnostics={hasDiagnostics} onNavigate={navigateTo} />
 
           {run?.umap_reference?.enabled && currentView?.method === "umap" && (
             <div className="umap-reference-result" data-testid="umap-reference-result" role="status">
@@ -2013,11 +2234,11 @@ export default function App() {
           {busy && (
             <div className="progress-card" data-testid="job-status" role="status">
               <div className="progress-row"><span>{job?.message || "Preparing analysis"}</span><strong>{Math.round(job?.percent || 0)}%</strong></div>
-              <div className="progress-track"><div className="progress-fill" style={{ width: Math.max(3, job?.percent || 0) + "%" }} /></div>
+              <div className="progress-track" role="progressbar" aria-label="Analysis progress" aria-valuenow={Math.round(job?.percent || 0)}><div className="progress-fill" style={{ width: Math.max(3, job?.percent || 0) + "%" }} /></div>
               <div className="progress-foot">{job?.done || 0} / {job?.total || "—"} model-{analysisUnit === "object" ? "object" : "image"} embeddings</div>
             </div>
           )}
-          {!busy && job?.state === "completed" && <div className="completion-label" data-testid="job-status"><span className="completion-check">✓</span> Completed</div>}
+          {!busy && !displayingPreviousRun && job?.state === "completed" && job.run_id === currentRunId && <div className="completion-label" data-testid="job-status"><span className="completion-check">✓</span> Completed</div>}
           {!busy && job?.state === "cancelled" && <div className="completion-label" data-testid="job-status">Cancelled</div>}
 
           {run && currentView ? (
@@ -2025,7 +2246,7 @@ export default function App() {
             <div className="result-grid">
               <section className="plot-card">
                 <div className="plot-toolbar">
-                  <div className="plot-title"><span className="chart-glyph" aria-hidden="true">⊙</span><div><strong>{run.unit === "object" ? "Object embeddings" : "Image embeddings"}</strong><small>Click a point to inspect its source{run.unit === "object" ? " object" : ""}</small></div></div>
+                  <div className="plot-title"><span className="chart-glyph" aria-hidden="true">⊙</span><div><h2>{run.unit === "object" ? "Object embeddings" : "Image embeddings"}</h2><small>Select a point to inspect its source{run.unit === "object" ? " object" : ""}</small></div></div>
                   <div className="filters">
                     <label><span>Model</span><select aria-label="Display model" value={activeModelId} onChange={(event) => selectActiveModel(event.target.value)}>{run.models.map((model) => <option key={model}>{model}</option>)}</select></label>
                     <label><span>Method</span><select aria-label="Display method" value={currentView.method} onChange={(event) => setActiveMethod(event.target.value as ProjectionMethod)}>{activeViews.map((view) => <option key={view.method} value={view.method}>{projectionOptions.find((option) => option.value === view.method)?.label || view.method}</option>)}</select></label>
@@ -2034,14 +2255,32 @@ export default function App() {
                 </div>
                 <div className="plot-subtoolbar">
                   <label><span>Class</span><select aria-label="Filter by class" value={labelFilter} onChange={(event) => setLabelFilter(event.target.value)}><option value="all">All classes</option>{labels.map((label) => <option key={label}>{label}</option>)}</select></label>
+                  {canShowDisagreement && <label><span>Color by</span><select aria-label="Color embedding by" value={plotColorBy} onChange={(event) => setPlotColorBy(event.target.value === "disagreement" ? "disagreement" : "class")}>
+                    <option value="class">Class</option><option value="disagreement">標籤分歧</option>
+                  </select></label>}
                   <div className="dimension-switch" role="group" aria-label="Projection dimension">
                     <button type="button" data-testid="dimension-2d" aria-pressed={dimension === 2} onClick={() => setDimension(2)}>2D</button>
                     <button type="button" data-testid="dimension-3d" aria-pressed={dimension === 3} onClick={() => setDimension(3)}>3D</button>
                   </div>
                 </div>
-                {currentRecords.length ? (
+                <div className="visualize-result-tools" aria-label="Selection actions" role="group">
+                  <span className="visualize-visible-count">{currentRecords.length.toLocaleString()} of {currentView.points.length.toLocaleString()} visible</span>
+                  <span className="visualize-selection-count" data-testid="selection-count" aria-live="polite">{selectedIndices.length} selected</span>
+                  {filteredSelectionCount > 0 && <span>{filteredSelectionCount} outside filters</span>}
+                  {selectedIndices.length > 0 && <button type="button" data-testid="add-selection-to-curation" className="add-curation-selection" disabled={addingToCuration || !currentRunId} onClick={() => void addSelectedToCuration()}>{addingToCuration ? "Adding…" : "Add selected to curation"}</button>}
+                  {selectedIndices.length > 0 && <button type="button" className="clear-selection" onClick={clearSelection}>Clear selection</button>}
+                </div>
+                {currentRecords.length > 0 && useDisagreement && !disagreement && <div className="empty-filter"><div>
+                  {currentDisagreement ? <>
+                    <p role="alert">Label disagreement is unavailable for this result.</p>
+                    <button type="button" className="workspace-secondary" onClick={() => setDisagreementResponse(null)}>Retry label disagreement</button>
+                  </> : <p role="status">Loading label disagreement…</p>}
+                </div></div>}
+                {currentRecords.length > 0 && (!useDisagreement || disagreement) && (
                   <ScatterPlot
                     points={currentRecords}
+                    classColors={plotClassColors}
+                    disagreement={disagreement}
                     selectedIndices={selectedIndices}
                     onToggleSelection={toggleSelection}
                     onAddSelection={addSelection}
@@ -2049,7 +2288,11 @@ export default function App() {
                     viewKey={activeModelId + "-" + currentView.method + "-" + splitFilter + "-" + labelFilter}
                     clusterCenters={dimension === 3 && usesKMeansBlocks ? blockData?.centers : undefined}
                   />
-                ) : <div className="empty-filter">No images match these filters.</div>}
+                )}
+                {!currentRecords.length && <div className="empty-filter"><div>
+                  <p>No images match these filters.</p>
+                  <button type="button" className="workspace-secondary" onClick={() => { setLabelFilter("all"); setSplitFilter("all"); }}>Reset class and split filters</button>
+                </div></div>}
                 {dimension === 3 && usesKMeansBlocks && currentRecords.length > 0 && (
                   <section className="block-drilldown" data-testid="kmeans-blocks">
                     <div className="block-controls">
@@ -2094,6 +2337,7 @@ export default function App() {
                         {blockData?.block_id === selectedBlock && blockData.drilldown_points.length ? (
                           <ScatterPlot
                             points={blockData.drilldown_points}
+                            classColors={plotClassColors}
                             selectedIndices={selectedIndices}
                             onToggleSelection={toggleSelection}
                             onAddSelection={addSelection}
@@ -2108,14 +2352,24 @@ export default function App() {
                     )}
                   </section>
                 )}
-                <div className="plot-legend">
-                  {labels.map((label) => <span key={label}><i style={{ background: colorMap(currentView.points).get(label) || labelColors[0] }} />{label}</span>)}
-                  <span className="legend-separator" />
-                  <small>● train　■ test　◆ valid</small>
-                  <span data-testid="selection-count">{selectedIndices.length} selected</span>
-                  {selectedIndices.length > 0 && <button type="button" data-testid="add-selection-to-curation" className="add-curation-selection" disabled={addingToCuration || !job?.run_id} onClick={() => void addSelectedToCuration()}>{addingToCuration ? "Adding…" : "Add selected to curation"}</button>}
-                  {selectedIndices.length > 0 && <button type="button" className="clear-selection" onClick={clearSelection}>Clear selection</button>}
-                </div>
+                {disagreement && <div className="plot-legend visualize-legend visualize-disagreement-legend" role="group" aria-label="Label disagreement legend" data-testid="visualize-disagreement-legend">
+                  <div className="visualize-disagreement-scale"><strong>分歧</strong>
+                    <div className="visualize-disagreement-ramp" style={{ backgroundImage: `linear-gradient(to right, ${disagreementColorscale.map(([, color]) => color).join(", ")})` }} aria-hidden="true" />
+                    <span className="visualize-disagreement-ticks"><span>0</span><span>0.5</span><span>1</span></span>
+                  </div>
+                  <span><i className="visualize-disagreement-line-key" aria-hidden="true" />相鄰異類</span>
+                  <small>分歧是原始特徵中 {disagreement.k} 個近鄰的異類比例。紅線連接不同類的最近鄰。</small>
+                </div>}
+                {!useDisagreement && <div className="plot-legend visualize-legend" role="group" aria-label="Class and split legend">
+                  <div className="visualize-legend-group" role="group" aria-label="Classes by color">
+                    <strong>Class</strong>
+                    {labels.map((label) => <span key={label}><i style={{ background: plotClassColors.get(label) }} />{label}</span>)}
+                  </div>
+                  <div className="visualize-legend-group" role="group" aria-label="Splits by shape">
+                    <strong>Split</strong>
+                    {splits.map((split) => <span key={split}><i className={`visualize-legend-symbol ${splitSymbol(split)}`} aria-hidden="true" />{split}</span>)}
+                  </div>
+                </div>}
                 {selectedIndices.length > 0 && (
                   <section className="selection-gallery" data-testid="selection-gallery" aria-label="Selected image thumbnails">
                     <div className="selection-gallery-heading">
@@ -2136,7 +2390,7 @@ export default function App() {
                             onClick={() => { setRankedViewerContext(null); setSelectedIndex(index); }}
                           >
                             <img
-                              src={`/api/v1/runs/${encodeURIComponent(job?.run_id || "")}/images/${index}/thumbnail`}
+                              src={`/api/v1/runs/${encodeURIComponent(currentRunId || "")}/images/${index}/thumbnail`}
                               alt=""
                               loading="lazy"
                             />
@@ -2149,17 +2403,18 @@ export default function App() {
                 )}
               </section>
 
-              <aside className="detail-card">
-                <div className="detail-card-heading"><div><div className="eyebrow">{selectedRecord && run.unit === "object" ? "OBJECT DETAIL" : "IMAGE DETAIL"}</div><h3>{selectedRecord ? (run.unit === "object" ? "Selected object" : "Selected image") : "Select a point"}</h3></div><span className="detail-count">{selectedRecord ? "#" + (selectedRecord.index + 1) : "—"}</span></div>
+              <section className="detail-card" aria-labelledby="selected-source-title">
+                <div className="detail-card-heading"><div><h2 id="selected-source-title">{selectedRecord ? (run.unit === "object" ? "Selected object" : "Selected image") : "Select a point"}</h2></div><span className="detail-count">{selectedRecord ? "#" + (selectedRecord.index + 1) : "—"}</span></div>
                 {selectedRecord && run ? (
                   <>
                     <div className="image-preview"><div className="image-stage"><img
                       data-testid="selected-image"
-                      src={"/api/v1/runs/" + encodeURIComponent(job?.run_id || "") + "/images/" + selectedRecord.index +
-                        (run.mode === "detector" && run.unit === "image" && showAnnotationOverlay ? "/overlay" : "")}
+                      src={selectedImageUrl}
                       alt={selectedRecord.filename}
                     />{run.unit === "object" && selectedRecord.bbox && <svg data-testid="selected-object-bbox" aria-label="Selected object bounding box" viewBox="0 0 1 1" preserveAspectRatio="none"><rect x={selectedRecord.bbox[0] - selectedRecord.bbox[2] / 2} y={selectedRecord.bbox[1] - selectedRecord.bbox[3] / 2} width={selectedRecord.bbox[2]} height={selectedRecord.bbox[3]} /></svg>}</div></div>
                     <div className="image-name" data-testid="selected-image-name" title={selectedRecord.filename}>{selectedRecord.filename}</div>
+                    <SourceImagePreview key={selectedImageUrl} src={selectedImageUrl} filename={selectedRecord.filename}
+                      box={run.unit === "object" ? selectedRecord.bbox : undefined} />
                     {selectedViewPosition >= 0 && (
                       <div className="selected-image-navigation" data-testid="selected-image-navigation">
                         <button type="button" aria-label={rankedViewerContext ? "Previous ranked image" : "Previous selected image"} data-testid="selected-image-previous" disabled={selectedViewPosition <= 0} onClick={() => moveSelectedImage(-1)}>◀</button>
@@ -2255,7 +2510,7 @@ export default function App() {
                                 return (
                                   <article className="similar-result" data-testid="similar-result" data-index={index} key={index}>
                                     <img
-                                      src={`/api/v1/runs/${encodeURIComponent(job?.run_id || "")}/images/${index}`}
+                                      src={`/api/v1/runs/${encodeURIComponent(currentRunId || "")}/images/${index}`}
                                       alt={record.filename}
                                       loading="lazy"
                                     />
@@ -2274,7 +2529,7 @@ export default function App() {
                                       type="button"
                                       className="result-curation-button"
                                       data-testid={`curate-similar-${index}`}
-                                      disabled={addingToCuration || !job?.run_id}
+                                      disabled={addingToCuration || !currentRunId}
                                       onClick={() => void addRecordsToCuration([index], "similar", { [index]: distance })}
                                     >
                                       Add to Curation
@@ -2300,7 +2555,7 @@ export default function App() {
                 ) : (
                   <div className="detail-empty"><div className="image-placeholder" aria-hidden="true">▧</div><p>Select a point in the scatter plot to preview the matching image and its metadata.</p></div>
                 )}
-              </aside>
+              </section>
             </div>
             {run.mode === "classifier" && run.unit === "image" && (
               <section className="search-workspace" data-testid="search-review-workspace" aria-label="Text search and duplicate review">
@@ -2355,7 +2610,7 @@ export default function App() {
                               const record = run.records[index];
                               return (
                                 <article className="text-search-result" data-testid="text-search-result" data-index={index} key={index}>
-                                  <img src={`/api/v1/runs/${encodeURIComponent(job?.run_id || "")}/images/${index}/thumbnail`} alt={record.filename} loading="lazy" />
+                                  <img src={`/api/v1/runs/${encodeURIComponent(currentRunId || "")}/images/${index}/thumbnail`} alt={record.filename} loading="lazy" />
                                   <strong title={record.filename}>{record.filename}</strong>
                                   <small>{record.label} · {record.split} · d={distance.toFixed(4)}</small>
                                   <button type="button" aria-label={`Use ${record.filename} as visual search query`} onClick={() => startSimilarSearch(index)}>Find similar images</button>
@@ -2363,7 +2618,7 @@ export default function App() {
                                     type="button"
                                     className="result-curation-button"
                                     data-testid={`curate-text-${index}`}
-                                    disabled={addingToCuration || !job?.run_id}
+                                    disabled={addingToCuration || !currentRunId}
                                     onClick={() => void addRecordsToCuration([index], "search", { [index]: distance })}
                                   >
                                     Add to Curation
@@ -2426,7 +2681,7 @@ export default function App() {
                                     const record = run.records[index];
                                     return (
                                       <button type="button" className="duplicate-image" key={index} onClick={() => { setRankedViewerContext(null); setSelectedIndex(index); }} title={`Open ${record.filename}`}>
-                                        <img src={`/api/v1/runs/${encodeURIComponent(job?.run_id || "")}/images/${index}/thumbnail`} alt="" loading="lazy" />
+                                        <img src={`/api/v1/runs/${encodeURIComponent(currentRunId || "")}/images/${index}/thumbnail`} alt="" loading="lazy" />
                                         <strong>{record.filename}</strong>
                                         <small>{record.label} · {record.split}</small>
                                       </button>
@@ -2437,7 +2692,7 @@ export default function App() {
                                     type="button"
                                     className="result-curation-button"
                                     data-testid={`curate-duplicate-${left_index}-${right_index}`}
-                                    disabled={addingToCuration || !job?.run_id}
+                                    disabled={addingToCuration || !currentRunId}
                                     onClick={() => void addRecordsToCuration(
                                       [left_index, right_index],
                                       "duplicate",
@@ -2552,7 +2807,7 @@ export default function App() {
                                 onClick={() => openRankedImage(index)}
                               >
                                 <img
-                                  src={`/api/v1/runs/${encodeURIComponent(job?.run_id || "")}/images/${index}/thumbnail`}
+                                  src={`/api/v1/runs/${encodeURIComponent(currentRunId || "")}/images/${index}/thumbnail`}
                                   alt=""
                                   loading="lazy"
                                 />
@@ -2564,7 +2819,7 @@ export default function App() {
                                 type="button"
                                 className="result-curation-button"
                                 data-testid={`curate-ranked-${index}`}
-                                disabled={addingToCuration || !job?.run_id}
+                                disabled={addingToCuration || !currentRunId}
                                 onClick={() => void addRecordsToCuration([index], rankingMetric, { [index]: score })}
                               >
                                 Add to Curation
@@ -2592,17 +2847,13 @@ export default function App() {
             )}
             </>
           ) : (
-            <div className="empty-canvas">
-              <div className="empty-illustration" aria-hidden="true"><span className="orbit orbit-one" /><span className="orbit orbit-two" /><i className="dot dot-one" /><i className="dot dot-two" /><i className="dot dot-three" /><i className="dot dot-four" /><b>LV</b></div>
-              <h3>Local intelligence, visualized</h3>
-              <p>Once the model finishes extracting features, images will appear here as an interactive map.</p>
-              <div className="empty-facts"><span><b>01</b> Choose a dataset</span><span><b>02</b> Run your local model</span><span><b>03</b> Explore each image</span></div>
-            </div>
+            <VisualizeStart busy={busy} cancelled={job?.state === "cancelled"} failed={Boolean(error)}
+              folderAdded={hasFolders} canOpenFolder={!objectPolicyTuning} onOpenFolder={openSetupFromCanvas} onNavigate={navigateTo} />
           )}
-          <footer className="canvas-footer"><span>VisualLatent · React Web</span><span>Worker API v1</span></footer>
         </main>
       </div>
       }
+      </div>
     </div>
   );
 }

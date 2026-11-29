@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import subprocess
 from pathlib import Path
 
@@ -8,6 +9,7 @@ import pytest
 from PIL import Image
 
 from react_web_shell import create_app
+from .test_react_label_quality_e2e import _add_visible_streamlit_folder
 from .test_react_web_shell_e2e import (
     _pinned_dinov2_models_dir,
     _start_api,
@@ -92,7 +94,6 @@ def test_lv_web_01_cs_01_visible_react_matches_pinned_streamlit_reference(
 
     from _utils import available_models, load_model
     from .conftest import (
-        _add_folder,
         _ensure_sidebar,
         _stop_process_tree,
         load_app,
@@ -192,7 +193,7 @@ def test_lv_web_01_cs_01_visible_react_matches_pinned_streamlit_reference(
             ).click()
             wait_idle(legacy_page)
             for split in ("train", "test"):
-                _add_folder(legacy_page, "viz_folder_list", str(dataset / split))
+                _add_visible_streamlit_folder(legacy_page, dataset / split)
             methods = legacy_page.locator(".st-key-viz_methods")
             methods.get_by_role("button", name="Clear all").click()
             wait_idle(legacy_page)
@@ -206,15 +207,25 @@ def test_lv_web_01_cs_01_visible_react_matches_pinned_streamlit_reference(
                 ".st-key-viz_scatter_wrap g.points path", timeout=300000,
             )
             wait_idle(legacy_page, timeout=60000)
+            expect(legacy_page.locator(".st-key-viz_scatter_wrap g.points path")).to_have_count(4)
             summary = legacy_page.locator("details summary", has_text="標錯偵測").first
             summary.scroll_into_view_if_needed()
-            if not summary.evaluate("element => element.parentElement.open"):
-                summary.click()
-            legacy_page.locator(".st-key-cs_panel_mode").get_by_text(
-                "類別相似度分布", exact=True,
-            ).last.click()
-            wait_idle(legacy_page)
-            legacy_page.get_by_role("button", name="計算類別相似度").last.click()
+            panel = legacy_page.locator(".st-key-cs_panel_mode")
+            compute = legacy_page.get_by_role("button", name="計算類別相似度", exact=True)
+            for _ in range(3):
+                if not summary.evaluate("element => element.parentElement.open"):
+                    summary.click()
+                if panel.get_by_role("radio", name="類別相似度分布", exact=True).is_checked():
+                    # Streamlit can swallow a widget change during a visualization rerun.
+                    panel.get_by_text("類別混淆", exact=True).click()
+                    wait_idle(legacy_page)
+                panel.get_by_text("類別相似度分布", exact=True).click()
+                try:
+                    expect(compute).to_be_visible(timeout=5000)
+                except AssertionError:
+                    continue
+                break
+            compute.click()
             expect(legacy_page.get_by_text("分析母體：", exact=False).first).to_be_visible(
                 timeout=120000,
             )
@@ -224,6 +235,21 @@ def test_lv_web_01_cs_01_visible_react_matches_pinned_streamlit_reference(
                     has_text="分析總數",
                 ).first.locator('[data-testid="stMetricValue"]').inner_text()
             ) == 4
+
+            legacy_chart = legacy_page.locator('[class*="st-key-cs_fig"] .js-plotly-plot').first
+            expect(legacy_chart).to_be_visible()
+            chart_values = legacy_chart.evaluate("""chart => ({
+                classes: chart.layout.xaxis.ticktext,
+                range: chart.layout.yaxis.range,
+                points: chart.data.find(trace => trace.name === 'records').customdata.length,
+            })""")
+            react_chart = react_page.get_by_role("img", name="margin distribution scatter plot")
+            expect(react_chart.locator("circle[data-record-id]")).to_have_count(chart_values["points"])
+            assert react_chart.evaluate("chart => chart.clientWidth > chart.parentElement.clientWidth * .9")
+            assert react_chart.locator("text > title").all_text_contents() == chart_values["classes"]
+            ticks = [float(label) for label in react_chart.locator("text").all_text_contents()
+                     if re.fullmatch(r"-?\d+\.\d+", label)]
+            assert [min(ticks), max(ticks)] == chart_values["range"]
 
             for item in analysis_items:
                 row_id = item.record_id[:12] + "…"
@@ -254,20 +280,27 @@ def test_lv_web_01_cs_01_visible_react_matches_pinned_streamlit_reference(
             legacy_row = legacy_row_id.locator(
                 "xpath=ancestor::div[@data-testid='stHorizontalBlock'][1]",
             )
-            legacy_row.get_by_role("button", name="證據").click()
-            wait_idle(legacy_page)
             summary = legacy_page.locator("details summary", has_text="標錯偵測").first
-            if not summary.evaluate("element => element.parentElement.open"):
-                summary.click()
+            evidence_button = legacy_row.get_by_role("button", name="證據", exact=True)
+            evidence_heading = legacy_page.get_by_text("同類 Top-K", exact=True)
+            for _ in range(3):
+                if not summary.evaluate("element => element.parentElement.open"):
+                    summary.click()
+                evidence_button.click()
                 wait_idle(legacy_page)
-            expect(legacy_page.get_by_text("分析母體：", exact=False).last).to_be_visible()
-            expect(legacy_page.get_by_text("同類 Top-K", exact=False).last).to_be_visible()
-            legacy_evidence_text = legacy_page.locator("[data-testid='stMain']").inner_text()
+                if not summary.evaluate("element => element.parentElement.open"):
+                    summary.click()
+                try:
+                    expect(evidence_heading).to_be_visible(timeout=5000)
+                except AssertionError:
+                    continue
+                break
+            expect(evidence_heading).to_be_visible()
             expected_neighbor_count = len(chosen.same_neighbors) + len(chosen.rival_neighbors)
-            assert legacy_evidence_text.count(" cos=") == expected_neighbor_count
+            expect(legacy_page.get_by_text(re.compile(r"^[a-f\d]{10} cos="))).to_have_count(expected_neighbor_count)
             assert react_evidence.locator(".class-similarity-neighbor").count() == expected_neighbor_count
             for neighbor in chosen.same_neighbors + chosen.rival_neighbors:
-                assert f"{neighbor.record_id[:10]} cos={neighbor.cosine:.4f}" in legacy_evidence_text
+                expect(legacy_page.get_by_text(f"{neighbor.record_id[:10]} cos={neighbor.cosine:.4f}", exact=False)).to_be_visible()
                 neighbor_record = record_by_id[neighbor.record_id]
                 neighbor_filename = Path(str(neighbor_record["path"])).name
                 assert neighbor_filename in react_evidence.inner_text()

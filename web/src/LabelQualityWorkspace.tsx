@@ -16,6 +16,27 @@ type Props = {
   onAddSelection: (indices: number[]) => void;
 };
 
+// Plotly Blues, the same locked 0–100 scale used by the Streamlit heatmap.
+const neighborShareColors = [
+  [247, 251, 255], [222, 235, 247], [198, 219, 239], [158, 202, 225], [107, 174, 214],
+  [66, 146, 198], [33, 113, 181], [8, 81, 156], [8, 48, 107],
+] as const;
+
+function heatmapCellStyle(fraction: number) {
+  const position = Math.max(0, Math.min(1, fraction)) * (neighborShareColors.length - 1);
+  const low = Math.floor(position);
+  const high = Math.min(low + 1, neighborShareColors.length - 1);
+  const rgb = neighborShareColors[low].map((channel, index) => Math.round(
+    channel + (neighborShareColors[high][index] - channel) * (position - low),
+  ));
+  const linear = rgb.map((channel) => {
+    const normalized = channel / 255;
+    return normalized <= 0.04045 ? normalized / 12.92 : ((normalized + 0.055) / 1.055) ** 2.4;
+  });
+  const luminance = linear[0] * 0.2126 + linear[1] * 0.7152 + linear[2] * 0.0722;
+  return { backgroundColor: `rgb(${rgb.join(", ")})`, color: luminance > 0.179 ? "#000" : "#fff" };
+}
+
 export default function LabelQualityWorkspace({
   runId,
   modelId,
@@ -123,18 +144,27 @@ export default function LabelQualityWorkspace({
           <section className="label-quality-matrix-panel" aria-labelledby="label-quality-matrix-title">
             <div className="label-quality-panel-heading">
               <div><div className="eyebrow">FULL-D NEIGHBOR DISTRIBUTION</div><h2 id="label-quality-matrix-title">類別混淆／分離度</h2></div>
-              <span>Each row is the current label; columns show neighbor labels.</span>
             </div>
-            <div className="label-quality-table-scroll">
-              <table data-testid="label-quality-confusion-matrix">
-                <thead><tr><th>Current label</th>{result.classes.map((label) => <th key={label}>{label}</th>)}</tr></thead>
+            <p className="label-quality-matrix-guide" id="label-quality-matrix-guide">每列是目前標籤的 k 近鄰類別分布。對角線是分離度，其他格是混淆比例。</p>
+            <div className="label-quality-scale" data-testid="label-quality-scale">
+              <strong>鄰居 %</strong>
+              <div className="label-quality-scale-key" role="img" aria-label="鄰居比例色階，淺藍 0% 到深藍 100%">
+                <div className="label-quality-scale-ramp" style={{ backgroundImage: `linear-gradient(to right, ${neighborShareColors.map((rgb) => `rgb(${rgb.join(", ")})`).join(", ")})` }} />
+                <div className="label-quality-scale-ticks" aria-hidden="true"><span>0%</span><span>25%</span><span>50%</span><span>75%</span><span>100%</span></div>
+              </div>
+            </div>
+            <div className="label-quality-table-scroll" tabIndex={0} role="region" aria-label="類別混淆矩陣">
+              <table data-testid="label-quality-confusion-matrix" aria-describedby="label-quality-matrix-guide" style={{ minWidth: `${9 + result.classes.length * 4.5}rem` }}>
+                <caption className="chart-sr-only">列為目前標籤，欄為近鄰標籤。數值為近鄰百分比。</caption>
+                <colgroup><col className="label-quality-row-axis" /><col span={result.classes.length} /></colgroup>
+                <thead><tr><th scope="col">目前標籤 ↓<br />近鄰標籤 →</th>{result.classes.map((label) => <th scope="col" key={label}>{label}</th>)}</tr></thead>
                 <tbody>{result.classes.map((label, row) => <tr key={label}>
                   <th scope="row">{label} <small>{result.counts[row]} records</small></th>
                   {result.classes.map((neighborLabel, column) => {
                     const value = result.confusion[row]?.[column] || 0;
-                    const alpha = 0.08 + value * 0.72;
-                    return <td key={neighborLabel} title={`${label} neighbors labeled ${neighborLabel}: ${(value * 100).toFixed(1)}%`} style={{ backgroundColor: `rgba(73, 118, 208, ${alpha})` }} data-diagonal={row === column}>
-                      {(value * 100).toFixed(1)}%
+                    const percent = `${(value * 100).toFixed(1)}%`;
+                    return <td key={neighborLabel} title={`標為 ${label}、近鄰是 ${neighborLabel}：${percent}`} style={heatmapCellStyle(value)} data-diagonal={row === column}>
+                      {percent}
                     </td>;
                   })}
                 </tr>)}</tbody>

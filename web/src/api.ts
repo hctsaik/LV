@@ -288,6 +288,52 @@ export type AnomalyObjectPage = {
   items: AnomalyObject[];
 };
 
+export type AnomalyObjectFilters = {
+  verdict?: "good" | "bad";
+  class_label?: string;
+  score_min?: number;
+  score_max?: number;
+};
+
+export type AnomalyProjectionPoint = Pick<AnomalyObject, "index" | "filename" | "label" | "obj_index" | "score" | "verdict"> & {
+  x: number;
+  y: number;
+  matches_filter: boolean;
+};
+
+export type AnomalyProjection = {
+  run_id: string;
+  revision: number;
+  method: "fixed_reference" | "centered_svd" | null;
+  total: number;
+  matching: number;
+  points: AnomalyProjectionPoint[];
+  reference_total: number;
+  reference: [number, number][];
+  score_min: number | null;
+  score_max: number | null;
+};
+
+export type AnomalyCostCurve = {
+  run_id: string;
+  revision: number;
+  cost_ratio: number;
+  n_good: number;
+  n_bad: number;
+  minimum_per_class: number;
+  curve: {
+    thresholds: number[];
+    fn: number[];
+    fp: number[];
+    flagged: number[];
+    cost: number[];
+    best_idx: number;
+    n: number;
+    current: { threshold: number; cost: number; fn: number; fp: number; flagged: number } | null;
+    method: string;
+  } | null;
+};
+
 export type AnomalyPrelabelItem = {
   index: number;
   filename: string;
@@ -896,6 +942,13 @@ export type RankingResult = {
   results: Array<{ rank: number; index: number; score: number }>;
 };
 
+export type LabelDisagreementView = {
+  model_id: string;
+  k: number;
+  scores: number[];
+  pairs: Array<[number, number]>;
+};
+
 export type CompareUnit = "whole" | "object";
 export type ComparisonRecord = {
   index: number;
@@ -955,6 +1008,9 @@ export type ComparisonProjection = {
   a_count: number;
   b_count: number;
 };
+
+export type ComparisonBlockCenter = { block_id: number; count: number; x: number; y: number; z: number };
+export type ComparisonBlocks = { centers: ComparisonBlockCenter[]; drilldown_points: ComparisonPoint[] };
 
 export type ComparisonJobInput = {
   folders_a: string[];
@@ -1380,8 +1436,8 @@ async function uploadFile<T>(path: string, file: File): Promise<T> {
 }
 
 export const api = {
-  health: () => request<{ ok: boolean; api_version: string; models_available: number }>("/api/v1/health"),
-  models: () => request<{ items: ModelOption[] }>("/api/v1/models"),
+  health: (signal?: AbortSignal) => request<{ ok: boolean; api_version: string; models_available: number }>("/api/v1/health", { signal }),
+  models: (signal?: AbortSignal) => request<{ items: ModelOption[] }>("/api/v1/models", { signal }),
   createLabelQualityResult: (runId: string, input: { model_id: string; k: number }) =>
     request<LabelQualityResult>(
       "/api/v1/runs/" + encodeURIComponent(runId) + "/label-quality",
@@ -1548,20 +1604,28 @@ export const api = {
   anomalyScoreJob: (jobId: string) => request<AnomalyScoreJob>(
     "/api/v1/anomaly/score-jobs/" + encodeURIComponent(jobId),
   ),
-  anomalyRunObjects: (runId: string, input: {
-    offset?: number;
-    limit?: number;
-    verdict?: "good" | "bad";
-    class_label?: string;
-    score_min?: number;
-    score_max?: number;
-  }) => {
+  anomalyRunObjects: (runId: string, input: AnomalyObjectFilters & { offset?: number; limit?: number }) => {
     const query = new URLSearchParams();
     for (const [key, value] of Object.entries(input)) {
       if (value !== undefined && value !== "") query.set(key, String(value));
     }
     return request<AnomalyObjectPage>(
       "/api/v1/anomaly/runs/" + encodeURIComponent(runId) + "/objects?" + query.toString(),
+    );
+  },
+  anomalyRunProjection: (runId: string, revision: number, filters: AnomalyObjectFilters, signal?: AbortSignal) => {
+    const query = new URLSearchParams({ expected_revision: String(revision) });
+    for (const [key, value] of Object.entries(filters)) {
+      if (value !== undefined && value !== "") query.set(key, String(value));
+    }
+    return request<AnomalyProjection>(
+      "/api/v1/anomaly/runs/" + encodeURIComponent(runId) + "/projection?" + query.toString(), { signal },
+    );
+  },
+  anomalyRunCostCurve: (runId: string, revision: number, costRatio: number, signal?: AbortSignal) => {
+    const query = new URLSearchParams({ expected_revision: String(revision), cost_ratio: String(costRatio) });
+    return request<AnomalyCostCurve>(
+      "/api/v1/anomaly/runs/" + encodeURIComponent(runId) + "/cost-curve?" + query.toString(), { signal },
     );
   },
   previewAnomalyPrelabels: (runId: string, input: AnomalyPrelabelOptions & { offset?: number; limit?: number }) =>
@@ -1871,6 +1935,11 @@ export const api = {
   coverageThumbnailUrl: (runId: string, index: number) =>
     (window.NATIVEAPP_LOCAL_API || "") + "/api/v1/coverage/runs/"
       + encodeURIComponent(runId) + "/images/" + index + "/thumbnail",
+  labelDisagreement: (runId: string, modelId: string, signal?: AbortSignal) =>
+    request<LabelDisagreementView>(
+      "/api/v1/runs/" + encodeURIComponent(runId) + "/label-disagreement?" + new URLSearchParams({ model_id: modelId }),
+      { signal },
+    ),
   rankings: (
     runId: string,
     input: { model_id: string; metric: RankingMetric; label_filter?: string; split_filter?: string },
@@ -1967,6 +2036,13 @@ export const api = {
       body: JSON.stringify({ label, method, dimension, ...filters }),
     },
   ),
+  comparisonBlocks: (runId: string, input: {
+    label: string; method: ProjectionMethod; k: number; block_id?: number;
+    min_confidence: number; max_confidence: number; min_short_px: number;
+  }) => request<ComparisonBlocks>("/api/v1/comparisons/" + encodeURIComponent(runId) + "/blocks", {
+    method: "POST",
+    body: JSON.stringify(input),
+  }),
   comparisonImageUrl: (runId: string, side: "a" | "b", index: number) =>
     (window.NATIVEAPP_LOCAL_API || "") + "/api/v1/comparisons/" + encodeURIComponent(runId)
       + "/images/" + side + "/" + index,

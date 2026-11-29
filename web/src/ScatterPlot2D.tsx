@@ -3,6 +3,9 @@ import createPlotlyComponent from "react-plotly.js/factory";
 import Plotly from "plotly.js-dist-min";
 import type { Data, Layout, PlotMouseEvent, PlotSelectionEvent } from "plotly.js";
 import type { CoverageCandidatePoint, EmbeddingPoint } from "./api";
+import ChartPointControls from "./ChartPointControls";
+import { coverageCandidateColor, coverageCandidateLabel, unknownCoverageClassColor, type CoveragePlotPresentation } from "./coverageChartPresentation";
+import { streamlitTurboColorscale } from "./visualizeChartPresentation";
 
 const Plot = createPlotlyComponent(Plotly);
 const labelColors = ["#4976d0", "#e08144", "#38a27c", "#9a6cc3", "#c95567", "#718096"];
@@ -24,10 +27,9 @@ export default function ScatterPlot2D({
   viewKey,
   testIdPrefix = "embedding",
   colorValues,
-  labelPalette = labelColors,
-  pointSizes,
-  scoreValues,
-  scoreLabel,
+  axisTitles = ["Component 1", "Component 2"],
+  classColors,
+  coveragePresentation,
 }: {
   points: EmbeddingPoint[];
   selectedIndices: number[];
@@ -40,15 +42,18 @@ export default function ScatterPlot2D({
   viewKey: string;
   testIdPrefix?: string;
   colorValues?: number[];
-  labelPalette?: string[];
-  pointSizes?: number[];
-  scoreValues?: number[];
-  scoreLabel?: string;
+  axisTitles?: readonly [string, string];
+  classColors?: ReadonlyMap<string, string>;
+  coveragePresentation?: CoveragePlotPresentation;
 }) {
-  const [selectionMode, setSelectionMode] = useState<false | "select" | "lasso">(false);
-  const colors = colorMap(points, labelPalette);
+  const [selectionMode, setSelectionMode] = useState<false | "select" | "lasso">(coveragePresentation ? "select" : false);
+  const colors = coveragePresentation?.colors ?? classColors ?? colorMap(points, labelColors);
   const numericColor = colorValues !== undefined && colorValues.length === points.length;
-  const numericScores = scoreValues !== undefined && scoreValues.length === points.length;
+  const chartHeight = coveragePresentation?.height ?? 440;
+  // Use the same SVG-to-WebGL threshold as the Streamlit coverage chart.
+  const traceType = coveragePresentation && points.length > 2000 ? "scattergl" : "scatter";
+  const selected = new Set(selectedIndices);
+  const selectedCandidates = new Set(selectedCandidateIndices);
   const pointPositions = new Map(points.map((point, position) => [point.index, position]));
   const selectedPositions = selectedIndices
     .map((index) => pointPositions.get(index))
@@ -57,68 +62,80 @@ export default function ScatterPlot2D({
     .map((index) => candidatePoints.findIndex((point) => point.index === index))
     .filter((position) => position >= 0);
   const data: Data[] = [{
-    type: "scatter",
+    type: traceType,
     mode: "markers",
+    ...(coveragePresentation ? { name: "資料集" } : {}),
     x: points.map((point) => point.x),
     y: points.map((point) => point.y),
-    text: points.map((point, position) => `${point.filename}<br>Class: ${point.label}<br>Split: ${point.split}`
-      + (numericScores && scoreLabel ? `<br>${scoreLabel}: ${scoreValues[position].toFixed(3)}` : "")),
+    text: points.map((point, position) => coveragePresentation?.pointText(point, position)
+      ?? `${point.filename}<br>Class: ${point.label}<br>Split: ${point.split}`),
     customdata: points.map((point) => point.index),
     marker: {
       size: points.map((point, position) => {
-        const baseSize = pointSizes?.length === points.length ? pointSizes[position] : 8;
-        return selectedIndices.includes(point.index) ? Math.max(11, baseSize) : baseSize;
+        const baseSize = coveragePresentation?.pointSizes[position] ?? 8;
+        return selected.has(point.index) ? Math.max(11, baseSize) : baseSize;
       }),
       color: numericColor
         ? colorValues
-        : points.map((point) => colors.get(point.label) || labelPalette[0]),
+        : points.map((point) => colors.get(point.label) ?? (coveragePresentation ? unknownCoverageClassColor : labelColors[0])),
       ...(numericColor ? {
-        colorscale: "Turbo" as const,
+        colorscale: coveragePresentation ? streamlitTurboColorscale : "Turbo" as const,
         showscale: true,
-        colorbar: { title: { text: scoreLabel || "Score" } },
+        colorbar: { title: { text: coveragePresentation?.scoreLabel ?? "Score" }, thickness: 12 },
       } : {}),
-      symbol: points.map((point) => point.split.toLowerCase() === "test"
-        ? "square" : point.split.toLowerCase() === "valid" ? "diamond" : "circle"),
-      line: { color: "#ffffff", width: 1 },
+      ...(coveragePresentation ? { opacity: 0.85 } : {
+        symbol: points.map((point) => point.split.toLowerCase() === "test"
+          ? "square" : point.split.toLowerCase() === "valid" ? "diamond" : "circle"),
+        line: { color: "#ffffff", width: 1 },
+      }),
     },
     ...(selectedPositions.length ? { selectedpoints: selectedPositions } : {}),
     selected: { marker: { opacity: 1 } },
     unselected: { marker: { opacity: 0.55 } },
-    hovertemplate: "%{text}<br>X: %{x:.3f}<br>Y: %{y:.3f}<extra></extra>",
+    hovertemplate: coveragePresentation ? "%{text}<extra></extra>" : "%{text}<br>X: %{x:.3f}<br>Y: %{y:.3f}<extra></extra>",
   }];
   if (candidatePoints.length) {
     data.push({
-      type: "scatter",
+      type: traceType,
       mode: "markers",
+      ...(coveragePresentation ? { name: coverageCandidateLabel(candidatePoints[0].role) } : {}),
       x: candidatePoints.map((point) => point.x),
       y: candidatePoints.map((point) => point.y),
-      text: candidatePoints.map((point) => `${point.filename}<br>Class: ${point.label}<br>Split: ${point.split}`
+      text: candidatePoints.map((point) => coveragePresentation?.candidateText(point)
+        ?? `${point.filename}<br>Class: ${point.label}<br>Split: ${point.split}`
         + `<br>${point.role === "pool" ? "Candidate pool" : "External reference"}`
         + (point.score == null ? "" : `<br>${point.role === "pool" ? "Gap score" : "Distance to main"}: ${point.score.toFixed(3)}`)
         + (point.provisional_label ? `<br>Provisional class: ${point.provisional_label}` : "")),
       customdata: candidatePoints.map((point) => point.index),
       marker: {
-        size: candidatePoints.map((point) => selectedCandidateIndices.includes(point.index) ? 15 : 11),
-        color: candidatePoints.map((point) => point.role === "pool" ? "#f08a24" : "#263238"),
+        size: candidatePoints.map((point) => {
+          const size = coveragePresentation?.candidateSize(point) ?? 11;
+          return selectedCandidates.has(point.index) ? size + 4 : size;
+        }),
+        color: coveragePresentation ? coverageCandidateColor : candidatePoints.map((point) => point.role === "pool" ? "#f08a24" : "#263238"),
         symbol: "diamond",
-        opacity: 0.96,
-        line: { color: "#ffffff", width: 1.5 },
+        opacity: coveragePresentation ? 0.9 : 0.96,
+        line: { color: "#ffffff", width: coveragePresentation ? 1 : 1.5 },
       },
       ...(selectedCandidatePositions.length ? { selectedpoints: selectedCandidatePositions } : {}),
-      hovertemplate: "%{text}<br>X: %{x:.3f}<br>Y: %{y:.3f}<extra></extra>",
+      hovertemplate: coveragePresentation ? "%{text}<extra></extra>" : "%{text}<br>X: %{x:.3f}<br>Y: %{y:.3f}<extra></extra>",
     });
   }
   const layout: Partial<Layout> = {
     autosize: true,
-    height: 440,
-    margin: { l: 50, r: 12, t: 12, b: 42 },
+    height: chartHeight,
+    margin: { l: 50, r: 12, t: coveragePresentation && numericColor ? 34 : 12, b: 42 },
     paper_bgcolor: "#ffffff",
     plot_bgcolor: "#ffffff",
     showlegend: false,
     dragmode: selectionMode,
     uirevision: viewKey,
-    xaxis: { title: { text: "Component 1" }, gridcolor: "#e5eaf1", zerolinecolor: "#d7dde7" },
-    yaxis: { title: { text: "Component 2" }, gridcolor: "#e5eaf1", zerolinecolor: "#d7dde7" },
+    xaxis: { title: { text: axisTitles[0] }, gridcolor: "#e5eaf1", zerolinecolor: "#d7dde7" },
+    yaxis: { title: { text: axisTitles[1] }, gridcolor: "#e5eaf1", zerolinecolor: "#d7dde7" },
+    annotations: coveragePresentation?.blockLabels.map(({ blockId, x, y }) => ({
+      x, y, text: String(blockId), showarrow: false,
+      bgcolor: "rgba(255,255,255,0.76)", borderpad: 2, font: { size: 16, color: "#111827" },
+    })),
   };
 
   function selectPoint(event: Readonly<PlotMouseEvent>) {
@@ -163,13 +180,19 @@ export default function ScatterPlot2D({
       <Plot
         data={data}
         layout={layout}
-        config={{ responsive: true, displaylogo: false, scrollZoom: true, displayModeBar: true }}
+        config={{
+          responsive: true, displaylogo: false, scrollZoom: true, displayModeBar: true,
+          ...(coveragePresentation || testIdPrefix === "block" ? { modeBarButtonsToRemove: ["select2d", "lasso2d"] } : {}),
+        }}
         useResizeHandler
-        style={{ width: "100%", height: "440px" }}
+        style={{ width: "100%", height: chartHeight }}
         onClick={selectPoint}
         onSelected={selectPoints}
       />
-      <div className="screen-reader-points" role="group" aria-label="Accessible 2D points">
+      {coveragePresentation ? (
+        <ChartPointControls points={points} selectedIndices={selectedIndices} onToggleSelection={onToggleSelection} testIdPrefix={testIdPrefix}
+          candidatePoints={candidatePoints} selectedCandidateIndices={selectedCandidateIndices} onToggleCandidateSelection={onToggleCandidateSelection} />
+      ) : <div className="screen-reader-points" role="group" aria-label="Accessible 2D points">
         {points.map((point) => (
           <button
             key={point.index}
@@ -190,7 +213,7 @@ export default function ScatterPlot2D({
             onClick={() => onToggleCandidateSelection?.(point.index)}
           />
         ))}
-      </div>
+      </div>}
     </div>
   );
 }

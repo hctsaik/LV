@@ -1,10 +1,16 @@
 import createPlotlyComponent from "react-plotly.js/factory";
 import Plotly from "plotly.js-dist-min";
 import type { Data, Layout, PlotMouseEvent } from "plotly.js";
-import type { CoverageCandidatePoint, EmbeddingPoint, KMeansCenter } from "./api";
+import type { CoverageCandidatePoint, EmbeddingPoint, KMeansCenter, LabelDisagreementView } from "./api";
+import ChartPointControls from "./ChartPointControls";
+import PlotCameraControls, { usePlotCamera } from "./PlotCameraControls";
+import { disagreementColorscale, splitSymbol, streamlitTurboColorscale, visibleDisagreementPairs } from "./visualizeChartPresentation";
+import { coverageCandidateColor, coverageCandidateLabel, unknownCoverageClassColor, type CoveragePlotPresentation } from "./coverageChartPresentation";
 
 const Plot = createPlotlyComponent(Plotly);
 const labelColors = ["#4976d0", "#e08144", "#38a27c", "#9a6cc3", "#c95567", "#718096"];
+const standardEye = { x: 1.25, y: 1.25, z: 1.25 };
+const visualizeEye = { x: 1.42, y: 1.42, z: 1.42 };
 
 function colorMap(points: EmbeddingPoint[], palette: string[]) {
   const labels = [...new Set(points.map((point) => point.label))].sort();
@@ -25,11 +31,11 @@ export default function ScatterPlot3D({
   viewKey,
   clusterCenters = [],
   colorValues,
-  labelPalette = labelColors,
-  pointSizes,
-  scoreValues,
-  scoreLabel,
   testIdPrefix = "embedding",
+  axisTitles = ["Component 1", "Component 2", "Component 3"],
+  visualizeClassColors,
+  visualizeDisagreement,
+  coveragePresentation,
 }: {
   points: EmbeddingPoint[];
   selectedIndices: number[];
@@ -40,70 +46,112 @@ export default function ScatterPlot3D({
   viewKey: string;
   clusterCenters?: KMeansCenter[];
   colorValues?: number[];
-  labelPalette?: string[];
-  pointSizes?: number[];
-  scoreValues?: number[];
-  scoreLabel?: string;
   testIdPrefix?: string;
+  axisTitles?: readonly [string, string, string];
+  visualizeClassColors?: ReadonlyMap<string, string>;
+  visualizeDisagreement?: LabelDisagreementView;
+  coveragePresentation?: CoveragePlotPresentation;
 }) {
-  const colors = colorMap(points, labelPalette);
+  const defaultEye = visualizeClassColors ? visualizeEye : standardEye;
+  const { plot, setPlot, camera, onRelayout } = usePlotCamera(viewKey, defaultEye);
+  const colors = coveragePresentation?.colors ?? visualizeClassColors ?? colorMap(points, labelColors);
   const numericColor = colorValues !== undefined && colorValues.length === points.length;
-  const numericScores = scoreValues !== undefined && scoreValues.length === points.length;
+  const chartHeight = coveragePresentation?.height ?? 440;
+  const selected = new Set(selectedIndices);
+  const selectedCandidates = new Set(selectedCandidateIndices);
   const selectedCandidatePositions = selectedCandidateIndices
     .map((index) => candidatePoints.findIndex((point) => point.index === index))
     .filter((position) => position >= 0);
   const data: Data[] = [{
     type: "scatter3d",
     mode: "markers",
+    ...(coveragePresentation ? { name: "資料集" } : {}),
     x: points.map((point) => point.x),
     y: points.map((point) => point.y),
     z: points.map((point) => point.z),
-    text: points.map((point, index) => point.filename + objectDescription(point)
-      + (numericScores && scoreLabel ? `<br>${scoreLabel}: ${(scoreValues?.[index] ?? 0).toFixed(3)}` : "")),
+    text: points.map((point, position) => coveragePresentation?.pointText(point, position)
+      ?? point.filename + objectDescription(point)),
     customdata: points.map((point) => [point.index, point.filename, objectDescription(point), point.label, point.split]),
     marker: {
       size: points.map((point, position) => {
-        const baseSize = pointSizes?.length === points.length ? pointSizes[position] : 5;
-        return selectedIndices.includes(point.index) ? Math.max(7, baseSize) : baseSize;
+        const baseSize = coveragePresentation?.pointSizes[position] ?? (visualizeClassColors ? 4 : 5);
+        return !visualizeClassColors && selected.has(point.index) ? Math.max(7, baseSize) : baseSize;
       }),
-      color: numericColor
+      color: visualizeDisagreement ? points.map((point) => visualizeDisagreement.scores[point.index]) : numericColor
         ? colorValues
-        : points.map((point) => colors.get(point.label) || labelPalette[0]),
+        : points.map((point) => colors.get(point.label) ?? (coveragePresentation ? unknownCoverageClassColor : labelColors[0])),
       ...(numericColor ? {
-        colorscale: "Turbo" as const,
+        colorscale: coveragePresentation ? streamlitTurboColorscale : "Turbo" as const,
         showscale: true,
-        colorbar: { title: { text: scoreLabel || "Score" } },
+        colorbar: { title: { text: coveragePresentation?.scoreLabel ?? "Score" }, thickness: 12 },
       } : {}),
-      opacity: 0.9,
-      line: { color: "#ffffff", width: 0.5 },
+      ...(visualizeDisagreement ? { colorscale: disagreementColorscale, cmin: 0, cmax: 1 } : {}),
+      ...(visualizeClassColors && !visualizeDisagreement ? { symbol: points.map((point) => splitSymbol(point.split)) } : {}),
+      opacity: coveragePresentation ? 0.85 : visualizeClassColors ? 0.8 : 0.9,
+      ...(coveragePresentation ? {} : { line: { color: "#ffffff", width: 0.5 } }),
     },
-    hovertemplate: "%{customdata[1]}%{customdata[2]}<br>Class: %{customdata[3]}<br>Split: %{customdata[4]}<br>X: %{x:.3f}<br>Y: %{y:.3f}<br>Z: %{z:.3f}<extra></extra>",
+    hovertemplate: coveragePresentation ? "%{text}<extra></extra>" : visualizeDisagreement
+      ? "%{customdata[1]}%{customdata[2]}<br>分歧：%{marker.color:.2f}<br>#%{customdata[0]}<extra></extra>" : visualizeClassColors
+      ? "%{customdata[1]}%{customdata[2]}<br>Label: %{customdata[3]}<br>Split: %{customdata[4]}<br>#%{customdata[0]}<extra></extra>"
+      : "%{customdata[1]}%{customdata[2]}<br>Class: %{customdata[3]}<br>Split: %{customdata[4]}<br>X: %{x:.3f}<br>Y: %{y:.3f}<br>Z: %{z:.3f}<extra></extra>",
   }];
   if (candidatePoints.length) {
     data.push({
       type: "scatter3d",
       mode: "markers",
+      ...(coveragePresentation ? { name: coverageCandidateLabel(candidatePoints[0].role) } : {}),
       x: candidatePoints.map((point) => point.x),
       y: candidatePoints.map((point) => point.y),
       z: candidatePoints.map((point) => point.z),
-      text: candidatePoints.map((point) => `${point.filename}${objectDescription(point)}`
+      text: candidatePoints.map((point) => coveragePresentation?.candidateText(point)
+        ?? `${point.filename}${objectDescription(point)}`
         + `<br>Class: ${point.label}<br>Split: ${point.split}`
         + `<br>${point.role === "pool" ? "Candidate pool" : "External reference"}`
         + (point.score == null ? "" : `<br>${point.role === "pool" ? "Gap score" : "Distance to main"}: ${point.score.toFixed(3)}`)
         + (point.provisional_label ? `<br>Provisional class: ${point.provisional_label}` : "")),
       customdata: candidatePoints.map((point) => [point.index, point.filename, objectDescription(point), point.label, point.split]),
       marker: {
-        size: candidatePoints.map((point) => selectedCandidateIndices.includes(point.index) ? 9 : 7),
-        color: candidatePoints.map((point) => point.role === "pool" ? "#f08a24" : "#263238"),
+        size: candidatePoints.map((point) => {
+          const size = coveragePresentation?.candidateSize(point) ?? 7;
+          return selectedCandidates.has(point.index) ? size + 2 : size;
+        }),
+        color: coveragePresentation ? coverageCandidateColor : candidatePoints.map((point) => point.role === "pool" ? "#f08a24" : "#263238"),
         symbol: "diamond",
-        opacity: 0.96,
-        line: { color: "#ffffff", width: 1.5 },
+        opacity: coveragePresentation ? 0.9 : 0.96,
+        line: { color: "#ffffff", width: coveragePresentation ? 1 : 1.5 },
       },
       ...(selectedCandidatePositions.length ? { selectedpoints: selectedCandidatePositions } : {}),
-      hovertemplate: "%{text}<br>X: %{x:.3f}<br>Y: %{y:.3f}<br>Z: %{z:.3f}<extra></extra>",
+      hovertemplate: coveragePresentation ? "%{text}<extra></extra>" : "%{text}<br>X: %{x:.3f}<br>Y: %{y:.3f}<br>Z: %{z:.3f}<extra></extra>",
     });
   }
-  if (clusterCenters.length) {
+  if (visualizeDisagreement) {
+    const edges = visibleDisagreementPairs(points, visualizeDisagreement.pairs);
+    if (edges.length) data.push({
+      type: "scatter3d",
+      mode: "lines",
+      name: "相鄰異類",
+      x: edges.flatMap(([a, b]) => [a.x, b.x, null]),
+      y: edges.flatMap(([a, b]) => [a.y, b.y, null]),
+      z: edges.flatMap(([a, b]) => [a.z, b.z, null]),
+      line: { width: 1, color: "rgba(214,39,40,0.35)" },
+      hoverinfo: "skip",
+      showlegend: false,
+    });
+  }
+  if (visualizeClassColors && selectedIndices.length) {
+    const highlighted = points.filter((point) => selected.has(point.index));
+    data.push({
+      type: "scatter3d",
+      mode: "markers",
+      x: highlighted.map((point) => point.x),
+      y: highlighted.map((point) => point.y),
+      z: highlighted.map((point) => point.z),
+      marker: { symbol: "circle-open", size: 12, color: "#222222" },
+      hoverinfo: "skip",
+      showlegend: false,
+    });
+  }
+  if (!visualizeClassColors && clusterCenters.length) {
     data.push({
       type: "scatter3d",
       mode: "text",
@@ -119,17 +167,38 @@ export default function ScatterPlot3D({
   }
   const layout: Partial<Layout> = {
     autosize: true,
-    height: 440,
-    margin: { l: 4, r: 4, t: 5, b: 4 },
+    height: chartHeight,
+    margin: coveragePresentation ? { l: 12, r: 12, t: 12, b: 26 }
+      : visualizeClassColors ? { l: 4, r: 4, t: 8, b: 22 } : { l: 4, r: 4, t: 5, b: 4 },
     paper_bgcolor: "#ffffff",
     showlegend: false,
     uirevision: viewKey,
     scene: {
       dragmode: "orbit",
-      xaxis: { title: { text: "Component 1" }, backgroundcolor: "#ffffff", gridcolor: "#e5eaf1" },
-      yaxis: { title: { text: "Component 2" }, backgroundcolor: "#ffffff", gridcolor: "#e5eaf1" },
-      zaxis: { title: { text: "Component 3" }, backgroundcolor: "#ffffff", gridcolor: "#e5eaf1" },
+      camera,
+      xaxis: { title: { text: axisTitles[0] }, backgroundcolor: "#ffffff", gridcolor: "#e5eaf1" },
+      yaxis: { title: { text: axisTitles[1] }, backgroundcolor: "#ffffff", gridcolor: "#e5eaf1" },
+      zaxis: { title: { text: axisTitles[2] }, backgroundcolor: "#ffffff", gridcolor: "#e5eaf1" },
       bgcolor: "#ffffff",
+      ...(visualizeClassColors ? {
+        annotations: clusterCenters.map((center) => ({
+          x: center.x,
+          y: center.y,
+          z: center.z,
+          text: String(center.block_id),
+          showarrow: false,
+          yshift: 12,
+          font: { size: 18, color: "#111827" },
+          bgcolor: "rgba(255,255,255,0.7)",
+          borderpad: 2,
+        })),
+      } : {}),
+      ...(coveragePresentation ? {
+        annotations: coveragePresentation.blockLabels.map(({ blockId, x, y, z }) => ({
+          x, y, z, text: String(blockId), showarrow: false,
+          bgcolor: "rgba(255,255,255,0.76)", borderpad: 2, font: { size: 16, color: "#111827" },
+        })),
+      } : {}),
     },
   };
 
@@ -144,36 +213,19 @@ export default function ScatterPlot3D({
 
   return (
     <div className="plot-frame plot-frame-3d" data-testid={`${testIdPrefix}-plot-3d`}>
+      <PlotCameraControls plot={plot} defaultEye={defaultEye} axisTitles={axisTitles} />
       <Plot
         data={data}
         layout={layout}
         config={{ responsive: true, displaylogo: false, scrollZoom: true }}
         useResizeHandler
-        style={{ width: "100%", height: "440px" }}
+        style={{ width: "100%", height: chartHeight }}
+        onInitialized={(_, graph) => setPlot(graph)}
+        onRelayout={onRelayout}
         onClick={selectPoint}
       />
-      <div className="screen-reader-points" role="group" aria-label="Accessible 3D points">
-        {points.map((point) => (
-          <button
-            key={point.index}
-            type="button"
-            data-testid={`${testIdPrefix}-point`}
-            aria-label={"Select " + point.filename + objectDescription(point) + ", " + point.label + ", " + point.split}
-            aria-pressed={selectedIndices.includes(point.index)}
-            onClick={() => onToggleSelection(point.index)}
-          />
-        ))}
-        {candidatePoints.map((point) => (
-          <button
-            key={`candidate-${point.index}`}
-            type="button"
-            data-testid={`${testIdPrefix}-candidate-point`}
-            aria-label={`Select candidate ${point.filename}${objectDescription(point)}, ${point.label}, ${point.split}`}
-            aria-pressed={selectedCandidateIndices.includes(point.index)}
-            onClick={() => onToggleCandidateSelection?.(point.index)}
-          />
-        ))}
-      </div>
+      <ChartPointControls points={points} selectedIndices={selectedIndices} onToggleSelection={onToggleSelection} testIdPrefix={testIdPrefix}
+        candidatePoints={candidatePoints} selectedCandidateIndices={selectedCandidateIndices} onToggleCandidateSelection={onToggleCandidateSelection} />
     </div>
   );
 }

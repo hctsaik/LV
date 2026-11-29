@@ -10,6 +10,7 @@ import {
   type VisualizeUnit,
   type RunRecord,
 } from "./api";
+import { useChartWidth } from "./useChartWidth";
 
 type Props = {
   runId: string;
@@ -36,65 +37,41 @@ function saveBlob(blob: Blob, filename: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function PrecisionRecallPlot({ points }: { points: ClassSimilarityEvaluationPreview["precision_recall_curve"] }) {
+function PrecisionRecallPlot({ points, operatingPoint }: {
+  points: ClassSimilarityEvaluationPreview["precision_recall_curve"];
+  operatingPoint: { precision: number | null; recall: number | null } | null;
+}) {
   if (points.length < 2) return <p className="class-similarity-empty">A tuning review set with at least one reviewed incorrect and one reviewed correct item is needed for a PR curve.</p>;
   const xy = points.map((point) => `${32 + point.recall * 260},${180 - point.precision * 150}`).join(" ");
-  return <svg className="class-similarity-pr-plot" viewBox="0 0 320 210" role="img" aria-label="Precision recall curve">
+  return <svg className="class-similarity-pr-plot" viewBox="0 0 320 220" role="img" aria-label="Precision recall curve">
+    {[0, 0.25, 0.5, 0.75, 1].map((tick) => <g key={tick}>
+      <line x1={32 + tick * 260} x2={32 + tick * 260} y1="30" y2="180" className="class-similarity-scatter-grid" />
+      <line x1="32" x2="292" y1={180 - tick * 150} y2={180 - tick * 150} className="class-similarity-scatter-grid" />
+      <text x={32 + tick * 260} y="195" textAnchor="middle" className="class-similarity-pr-label">{tick}</text>
+      <text x="26" y={183 - tick * 150} textAnchor="end" className="class-similarity-pr-label">{tick}</text>
+    </g>)}
     <line x1="32" y1="30" x2="32" y2="180" className="class-similarity-pr-axis" />
     <line x1="32" y1="180" x2="292" y2="180" className="class-similarity-pr-axis" />
     <polyline points={xy} className="class-similarity-pr-line" />
     {points.map((point, index) => <circle key={`${point.threshold}-${index}`} cx={32 + point.recall * 260} cy={180 - point.precision * 150} r="3" className="class-similarity-pr-point" />)}
-    <text x="150" y="204" className="class-similarity-pr-label">Recall</text>
+    {operatingPoint?.recall != null && operatingPoint.precision != null && <circle
+      cx={32 + operatingPoint.recall * 260} cy={180 - operatingPoint.precision * 150} r="5"
+      className="class-similarity-operating-point" data-testid="class-similarity-pr-operating-point"
+    ><title>{`目前：Recall ${operatingPoint.recall.toFixed(3)}，Precision ${operatingPoint.precision.toFixed(3)}`}</title></circle>}
+    <text x="162" y="213" textAnchor="middle" className="class-similarity-pr-label">Recall</text>
     <text x="4" y="22" className="class-similarity-pr-label">Precision</text>
   </svg>;
 }
 
-function BoxPlot({ rows, threshold = null, domain }: { rows: ClassSimilarityBoxSummary[]; threshold?: number | null; domain?: [number, number] }) {
-  const scored = rows.filter((row) => row.q1 !== undefined && row.q3 !== undefined);
-  if (!scored.length) return <p className="class-similarity-empty">No records have a score for this measure.</p>;
-  const min = domain?.[0] ?? Math.min(...scored.map((row) => row.whisker_low ?? row.q1 ?? 0));
-  const max = domain?.[1] ?? Math.max(...scored.map((row) => row.whisker_high ?? row.q3 ?? 0));
-  const span = max - min || 1;
-  const left = 150;
-  const right = 760;
-  const x = (value: number) => left + ((value - min) / span) * (right - left);
-  const height = Math.max(68, rows.length * 46 + 24);
-
-  return (
-    <svg className="class-similarity-boxplot" viewBox={`0 0 800 ${height}`} role="img" aria-label="Per-class similarity box plot">
-      {threshold !== null && threshold >= min && threshold <= max && <line x1={x(threshold)} x2={x(threshold)} y1="12" y2={height - 16} className="class-similarity-threshold-line" />}
-      {rows.map((row, index) => {
-        const y = 34 + index * 46;
-        if (row.q1 === undefined || row.q3 === undefined || row.median === undefined) {
-          return <g key={row.label}><text x="8" y={y + 4} className="class-similarity-axis-label">{row.label}</text><text x={left} y={y + 4} className="class-similarity-unscored">No scored records · {row.n_unscored} unscored</text></g>;
-        }
-        const low = row.whisker_low ?? row.q1;
-        const high = row.whisker_high ?? row.q3;
-        return (
-          <g key={row.label}>
-            <text x="8" y={y + 4} className="class-similarity-axis-label">{row.label}</text>
-            <line x1={x(low)} x2={x(high)} y1={y} y2={y} className="class-similarity-whisker" />
-            <line x1={x(low)} x2={x(low)} y1={y - 6} y2={y + 6} className="class-similarity-whisker-cap" />
-            <line x1={x(high)} x2={x(high)} y1={y - 6} y2={y + 6} className="class-similarity-whisker-cap" />
-            <rect x={x(row.q1)} y={y - 11} width={Math.max(1, x(row.q3) - x(row.q1))} height="22" rx="3" className="class-similarity-box" />
-            <line x1={x(row.median)} x2={x(row.median)} y1={y - 12} y2={y + 12} className="class-similarity-median" />
-            <text x="790" y={y + 4} textAnchor="end" className="class-similarity-count">n={row.n_scored}/{row.n_total}</text>
-          </g>
-        );
-      })}
-      <text x={left} y={height - 4} className="class-similarity-axis-value">{min.toFixed(3)}</text>
-      <text x={right} y={height - 4} textAnchor="end" className="class-similarity-axis-value">{max.toFixed(3)}</text>
-    </svg>
-  );
-}
-
 function ScatterPlot({
-  items, labels, metric, domain, threshold, candidateIds, selectedIds,
+  items, rows, labels, metric, metricLabel, domain, threshold, candidateIds, selectedIds,
   onInspect, onBoxSelect,
 }: {
   items: ClassSimilarityScatterItem[];
+  rows: ClassSimilarityBoxSummary[];
   labels: string[];
   metric: ClassSimilarityMetric;
+  metricLabel: string;
   domain: [number, number];
   threshold: number | null;
   candidateIds: Set<string>;
@@ -102,17 +79,21 @@ function ScatterPlot({
   onInspect: (recordId: string) => void;
   onBoxSelect: (recordIds: string[]) => void;
 }) {
-  const width = 800;
+  const { ref: plotRef, width } = useChartWidth(800);
   const height = 390;
-  const left = 72;
-  const right = 782;
+  const left = width < 540 ? 62 : Math.round(width * 72 / 800);
+  const right = Math.round(width * 782 / 800);
   const top = 18;
   const bottom = 342;
   const span = domain[1] - domain[0] || 1;
-  const step = labels.length > 1 ? (right - left) / (labels.length - 1) : 0;
-  const xAt = (item: ClassSimilarityScatterItem) => Math.max(left, Math.min(right, left + labels.indexOf(item.label || "") * step + item.jitter * Math.max(step, 48)));
+  const step = (right - left) / Math.max(1, labels.length);
+  const classPositions = new Map(labels.map((label, index) => [label, left + (index + 0.5) * step]));
+  const xAt = (item: ClassSimilarityScatterItem) => (classPositions.get(item.label || "") ?? left) + item.jitter * step;
   const yAt = (value: number) => bottom - ((value - domain[0]) / span) * (bottom - top);
-  const points = items.filter((item) => labels.includes(item.label || ""));
+  const points = items.filter((item) => classPositions.has(item.label || ""));
+  const thresholdVisible = threshold !== null && threshold >= domain[0] && threshold <= domain[1];
+  const boxHalfWidth = Math.min(32, step * 0.32);
+  const maxLabelLength = Math.max(3, Math.floor((step - 4) / 8));
   const startRef = useRef<{ x: number; y: number } | null>(null);
   const draggedRef = useRef(false);
   const [drag, setDrag] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
@@ -128,21 +109,30 @@ function ScatterPlot({
     startRef.current = p;
     draggedRef.current = false;
     setDrag({ x1: p.x, y1: p.y, x2: p.x, y2: p.y });
-    event.currentTarget.setPointerCapture(event.pointerId);
   }
 
   function pointerMove(event: ReactPointerEvent<SVGSVGElement>) {
     if (!startRef.current) return;
     const p = point(event);
-    if (Math.abs(p.x - startRef.current.x) + Math.abs(p.y - startRef.current.y) > 5) draggedRef.current = true;
+    if (!draggedRef.current && Math.abs(p.x - startRef.current.x) + Math.abs(p.y - startRef.current.y) > 5) {
+      draggedRef.current = true;
+      event.currentTarget.setPointerCapture(event.pointerId);
+    }
     setDrag({ x1: startRef.current.x, y1: startRef.current.y, x2: p.x, y2: p.y });
   }
 
-  function pointerUp() {
-    if (!startRef.current || !drag) return;
+  function clearDrag() {
+    startRef.current = null;
+    setDrag(null);
+  }
+
+  function pointerUp(event: ReactPointerEvent<SVGSVGElement>) {
+    const start = startRef.current;
+    if (!start) return;
     if (draggedRef.current) {
-      const x1 = Math.min(drag.x1, drag.x2), x2 = Math.max(drag.x1, drag.x2);
-      const y1 = Math.min(drag.y1, drag.y2), y2 = Math.max(drag.y1, drag.y2);
+      const end = point(event);
+      const x1 = Math.min(start.x, end.x), x2 = Math.max(start.x, end.x);
+      const y1 = Math.min(start.y, end.y), y2 = Math.max(start.y, end.y);
       const selected = points.filter((item) => {
         const x = xAt(item), y = yAt(item.value);
         return x >= x1 && x <= x2 && y >= y1 && y <= y2;
@@ -150,36 +140,62 @@ function ScatterPlot({
       if (selected.length) onBoxSelect(selected);
       window.setTimeout(() => { draggedRef.current = false; }, 0);
     }
-    startRef.current = null;
-    setDrag(null);
+    clearDrag();
   }
 
   const selected = new Set(selectedIds);
-  return <svg className="class-similarity-scatter" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`${metric} distribution scatter plot`}
-    onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={pointerUp} onPointerCancel={pointerUp}>
+  const tickDigits = Math.max(2, -Math.floor(Math.log10(span / 4)));
+  return <svg ref={plotRef} className="class-similarity-scatter" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`${metric} distribution scatter plot`}
+    onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={pointerUp} onPointerCancel={clearDrag}>
+    <rect width={width} height={height} fill="transparent" />
     {[0, 0.25, 0.5, 0.75, 1].map((fraction) => {
       const value = domain[0] + span * fraction;
       const y = yAt(value);
-      return <g key={fraction}><line x1={left} x2={right} y1={y} y2={y} className="class-similarity-scatter-grid" /><text x={left - 8} y={y + 4} textAnchor="end" className="class-similarity-scatter-axis">{value.toFixed(2)}</text></g>;
+      return <g key={fraction}><line x1={left} x2={right} y1={y} y2={y} className="class-similarity-scatter-grid" /><text x={left - 8} y={y + 4} textAnchor="end" className="class-similarity-scatter-axis">{value.toFixed(tickDigits)}</text></g>;
+    })}
+    {rows.map((row) => {
+      const x = classPositions.get(row.label);
+      if (x === undefined || row.q1 === undefined || row.q3 === undefined || row.median === undefined) return null;
+      const low = yAt(row.whisker_low ?? row.q1);
+      const high = yAt(row.whisker_high ?? row.q3);
+      const median = yAt(row.median);
+      return <g key={row.label} className="class-similarity-box-summary" data-testid="class-similarity-box-summary">
+        <title>{`${row.label} · ${row.n_scored}/${row.n_total} scored · median ${row.median.toFixed(4)}`}</title>
+        <line x1={x} x2={x} y1={low} y2={high} className="class-similarity-whisker" />
+        <line x1={x - boxHalfWidth / 2} x2={x + boxHalfWidth / 2} y1={low} y2={low} className="class-similarity-whisker-cap" />
+        <line x1={x - boxHalfWidth / 2} x2={x + boxHalfWidth / 2} y1={high} y2={high} className="class-similarity-whisker-cap" />
+        <rect x={x - boxHalfWidth} y={yAt(row.q3)} width={boxHalfWidth * 2} height={Math.max(1, yAt(row.q1) - yAt(row.q3))} rx="2" className="class-similarity-box" />
+        <line x1={x - boxHalfWidth} x2={x + boxHalfWidth} y1={median} y2={median} className="class-similarity-median" />
+      </g>;
     })}
     {metric === "margin" && domain[0] <= 0 && domain[1] >= 0 && <line x1={left} x2={right} y1={yAt(0)} y2={yAt(0)} className="class-similarity-scatter-zero" />}
-    {threshold !== null && threshold >= domain[0] && threshold <= domain[1] && <line x1={left} x2={right} y1={yAt(threshold)} y2={yAt(threshold)} className="class-similarity-scatter-threshold" />}
-    {labels.map((label, index) => <g key={label}><line x1={labels.length === 1 ? (left + right) / 2 : left + index * step} x2={labels.length === 1 ? (left + right) / 2 : left + index * step} y1={top} y2={bottom} className="class-similarity-scatter-class-guide" /><text x={labels.length === 1 ? (left + right) / 2 : left + index * step} y={bottom + 24} textAnchor="middle" className="class-similarity-scatter-axis">{label.length > 18 ? `${label.slice(0, 16)}…` : label}</text></g>)}
+    {thresholdVisible && <g>
+      <line x1={left} x2={right} y1={yAt(threshold)} y2={yAt(threshold)} className="class-similarity-scatter-threshold" />
+      <text x={right - 4} y={yAt(threshold) < top + 18 ? yAt(threshold) + 15 : yAt(threshold) - 6} textAnchor="end" className="class-similarity-threshold-tag">t={threshold.toFixed(6)}</text>
+    </g>}
+    {labels.map((label) => <text key={label} x={classPositions.get(label)} y={bottom + 23} textAnchor="middle" className="class-similarity-scatter-axis">
+      <title>{label}</title>{label.length > maxLabelLength ? `${label.slice(0, maxLabelLength - 1)}…` : label}
+    </text>)}
     {points.map((item) => <circle key={item.record_id} cx={xAt(item)} cy={yAt(item.value)} r={selected.has(item.record_id) ? 5.5 : 4} className={candidateIds.has(item.record_id) ? "class-similarity-scatter-point candidate" : "class-similarity-scatter-point"} data-record-id={item.record_id} onClick={(event) => { event.stopPropagation(); if (!draggedRef.current) onInspect(item.record_id); }}><title>{`${item.label || "Unclassified"} · ${item.value.toFixed(4)} · ${item.record_id}`}</title></circle>)}
     {draggedRef.current && drag && <rect x={Math.min(drag.x1, drag.x2)} y={Math.min(drag.y1, drag.y2)} width={Math.abs(drag.x2 - drag.x1)} height={Math.abs(drag.y2 - drag.y1)} className="class-similarity-scatter-selection" />}
-    <text x={(left + right) / 2} y={height - 4} textAnchor="middle" className="class-similarity-scatter-axis">Drag a box to add points to selection · click a point to inspect</text>
+    <text x={(left + right) / 2} y={height - 5} textAnchor="middle" className="class-similarity-scatter-axis">類別</text>
+    <text transform={`translate(15 ${(top + bottom) / 2}) rotate(-90)`} textAnchor="middle" className="class-similarity-scatter-axis">{metricLabel}</text>
   </svg>;
 }
 
 function WorkloadCurve({ points }: { points: Array<{ candidate_n: number; mode: string; threshold: number | null }> }) {
   if (points.length < 2) return null;
-  const width = 760, height = 170, left = 36, right = 744, top = 16, bottom = 140;
-  const max = Math.max(1, ...points.map((point) => point.candidate_n));
+  const width = 760, height = 205, left = 56, right = 735, top = 16, bottom = 144;
+  const max = Math.max(1, points.at(-1)?.candidate_n ?? 0);
+  const ticks = [...new Set([0, Math.round(max / 2), max])];
   const coords = points.map((point, index) => `${left + index * (right - left) / (points.length - 1)},${bottom - point.candidate_n / max * (bottom - top)}`).join(" ");
   return <svg className="class-similarity-workload-plot" viewBox={`0 0 ${width} ${height}`} role="img" aria-label="Workload curve">
-    {[0, 0.5, 1].map((fraction) => { const y = bottom - fraction * (bottom - top); return <g key={fraction}><line x1={left} x2={right} y1={y} y2={y} className="class-similarity-scatter-grid" /><text x={left - 7} y={y + 4} textAnchor="end" className="class-similarity-scatter-axis">{Math.round(max * fraction)}</text></g>; })}
+    {ticks.map((tick) => { const y = bottom - tick / max * (bottom - top); return <g key={tick}><line x1={left} x2={right} y1={y} y2={y} className="class-similarity-scatter-grid" /><text x={left - 7} y={y + 4} textAnchor="end" className="class-similarity-scatter-axis">{tick.toLocaleString()}</text></g>; })}
     <polyline points={coords} className="class-similarity-workload-line" />
-    <text x={(left + right) / 2} y={height - 4} textAnchor="middle" className="class-similarity-scatter-axis">Threshold rank · {points.length - 2} distinct scored margins</text>
+    <text x={left} y={bottom + 20} textAnchor="start" className="class-similarity-scatter-axis">無候選</text>
+    <text x={right} y={bottom + 20} textAnchor="end" className="class-similarity-scatter-axis">全部可計分</text>
+    <text x={(left + right) / 2} y={height - 14} textAnchor="middle" className="class-similarity-scatter-axis">門檻順序 · {points.length - 2} 個不同 margin</text>
+    <text transform={`translate(13 ${(top + bottom) / 2}) rotate(-90)`} textAnchor="middle" className="class-similarity-scatter-axis">候選數</text>
   </svg>;
 }
 
@@ -224,21 +240,31 @@ export default function ClassSimilarityWorkspace({ runId, modelId, unit, records
   const chartClasses = visibleClasses.length ? visibleClasses : classes;
   const candidateIdSet = useMemo(() => new Set(candidateIds), [candidateIds]);
   const itemById = useMemo(() => new Map((result?.items || []).map((item) => [item.record_id, item])), [result]);
-  const visibleMetricValues = (result?.items || []).filter((item) => chartClasses.includes(item.label || "")).map((item) => item[metric]).filter((value): value is number => value !== null && Number.isFinite(value));
+  const visibleMetricValues = useMemo(() => {
+    const visibleLabels = new Set(chartClasses);
+    return (result?.items || []).filter((item) => visibleLabels.has(item.label || ""))
+      .map((item) => item[metric]).filter((value): value is number => value !== null && Number.isFinite(value));
+  }, [result, chartClasses, metric]);
   const plotDomain = useMemo<[number, number]>(() => {
     if (axisMode === "full") return metric === "margin" ? [-2, 2] : [-1, 1];
     if (!visibleMetricValues.length) return metric === "margin" ? [-2, 2] : [-1, 1];
-    const lo = Math.min(...visibleMetricValues), hi = Math.max(...visibleMetricValues);
+    let lo = visibleMetricValues[0], hi = lo;
+    for (const value of visibleMetricValues) { lo = Math.min(lo, value); hi = Math.max(hi, value); }
     const pad = Math.max((hi - lo) * 0.05, 1e-4);
     return [lo - pad, hi + pad];
-  }, [axisMode, metric, result, visibleClasses]);
+  }, [axisMode, metric, visibleMetricValues]);
   const workloadCurve = useMemo(() => {
-    const margins = [...new Set((result?.items || []).map((item) => item.margin).filter((value): value is number => value !== null && Number.isFinite(value)))].sort((a, b) => a - b);
-    const eligible = result?.items.filter((item) => item.margin !== null && Number.isFinite(item.margin)).length || 0;
-    return [{ candidate_n: 0, mode: "none", threshold: null }, ...margins.map((value, index) => ({
-      candidate_n: index + 1,
-      mode: "threshold", threshold: value,
-    })), { candidate_n: eligible, mode: "all_eligible", threshold: null }];
+    const counts = new Map<number, number>();
+    for (const { margin } of result?.items || []) {
+      if (margin !== null && Number.isFinite(margin)) counts.set(margin, (counts.get(margin) ?? 0) + 1);
+    }
+    let candidates = 0;
+    const thresholds = [...counts.keys()].sort((a, b) => a - b).map((margin) => {
+      // Evaluate the strict threshold just above each distinct margin, as Streamlit does.
+      candidates += counts.get(margin) ?? 0;
+      return { candidate_n: candidates, mode: "threshold", threshold: margin };
+    });
+    return [{ candidate_n: 0, mode: "none", threshold: null }, ...thresholds, { candidate_n: candidates, mode: "all_eligible", threshold: null }];
   }, [result]);
   const perClassSummary = useMemo(() => {
     const summary = new Map<string, { label: string; total: number; scored: number; candidates: number }>();
@@ -479,10 +505,12 @@ export default function ClassSimilarityWorkspace({ runId, modelId, unit, records
   }
 
   const metricLabels: Record<ClassSimilarityMetric, string> = {
-    margin: "Same-class minus rival similarity",
-    same: "Same-class similarity",
-    other: "Closest rival-class similarity",
+    margin: "margin（same − other）",
+    same: "同類 Top-K 平均 cosine",
+    other: "最接近異類 Top-K 平均 cosine",
   };
+  const activeThreshold = metric === "margin" && candidateMode === "threshold" ? threshold : null;
+  const scatterItems = result?.scatter_items[metric].filter((item) => chartClasses.includes(item.label || "")) ?? [];
 
   return (
     <main className="class-similarity-workspace" data-testid="class-similarity-workspace" aria-labelledby="class-similarity-title">
@@ -526,7 +554,7 @@ export default function ClassSimilarityWorkspace({ runId, modelId, unit, records
 
           <section className="class-similarity-chart-panel" aria-labelledby="class-similarity-chart-title">
             <div className="class-similarity-panel-heading">
-              <div><div className="eyebrow">PER-CLASS DISTRIBUTION</div><h2 id="class-similarity-chart-title">Similarity box plot</h2></div>
+              <div><h2 id="class-similarity-chart-title">依類別比較相似度</h2></div>
               <label><span>Measure</span><select aria-label="Class similarity measure" value={metric} onChange={(event) => setMetric(event.target.value as ClassSimilarityMetric)}>
                 {(Object.keys(metricLabels) as ClassSimilarityMetric[]).map((key) => <option value={key} key={key}>{metricLabels[key]}</option>)}
               </select></label>
@@ -542,18 +570,27 @@ export default function ClassSimilarityWorkspace({ runId, modelId, unit, records
               <button type="button" className="secondary-action" onClick={() => setAxisMode("full")}>Reset full range</button>
             </div>
             <p className="class-similarity-empty">{visibleClasses.length ? `Showing ${visibleClasses.length} class(es); analysis and candidate counts still use all records.` : "No class filter is selected; showing every class."}</p>
-            <BoxPlot rows={result.summaries[metric].filter((row) => chartClasses.includes(row.label))} domain={plotDomain} threshold={metric === "margin" && candidateMode === "threshold" ? threshold : null} />
+            <div className="class-similarity-chart-key">
+              <span>箱型圖使用全量 · 散點顯示 {scatterItems.length.toLocaleString()}/{visibleMetricValues.length.toLocaleString()}</span>
+              <span><i className="similarity-record-swatch" aria-hidden="true" />資料點</span>
+              <span><i className="similarity-candidate-swatch" aria-hidden="true" />覆核候選</span>
+            </div>
+            {activeThreshold !== null && (activeThreshold < plotDomain[0] || activeThreshold > plotDomain[1]) &&
+              <p className="class-similarity-threshold-outside" role="status">門檻 {activeThreshold.toFixed(6)} 在目前圖表範圍外。</p>}
             <ScatterPlot
-              items={result.scatter_items[metric].filter((item) => chartClasses.includes(item.label || ""))}
+              items={scatterItems}
+              rows={result.summaries[metric]}
               labels={chartClasses}
               metric={metric}
+              metricLabel={metricLabels[metric]}
               domain={plotDomain}
-              threshold={metric === "margin" && candidateMode === "threshold" ? threshold : null}
+              threshold={activeThreshold}
               candidateIds={candidateIdSet}
               selectedIds={selectedIds}
               onInspect={(recordId) => setSelected(itemById.get(recordId) || null)}
               onBoxSelect={(recordIds) => setSelectedIds((current) => [...new Set([...current, ...recordIds])])}
             />
+            <p className="class-similarity-chart-instructions">拖曳框選可加入多個資料點。點一下可查看對應紀錄。</p>
             <details className="class-similarity-class-summary">
               <summary>Per-class candidate summary</summary>
               <table><thead><tr><th>Class</th><th>Records</th><th>Scored</th><th>Candidates</th><th>Candidate ratio</th></tr></thead>
@@ -623,7 +660,12 @@ export default function ClassSimilarityWorkspace({ runId, modelId, unit, records
                 <span><strong>{evaluationPreview.counts?.recall === null || evaluationPreview.counts?.recall === undefined ? "—" : evaluationPreview.counts.recall.toFixed(3)}</strong> recall</span>
               </div>
               {evaluationPreview.counts?.status === "ready" ? <div className="class-similarity-confusion-drill" aria-label="Filter records by confusion category">{(["tp", "fp", "fn", "tn"] as const).map((key) => <button type="button" className={confusionFilter === key ? "active" : ""} key={key} onClick={() => setConfusionFilter((current) => current === key ? null : key)}>{key.toUpperCase()} {evaluationPreview.counts?.[key]}</button>)}<span>{evaluationPreview.evaluation.purpose}</span></div> : <p className="class-similarity-empty">Precision / Recall unavailable: {evaluationPreview.counts?.unavailable_reason || "review enough frozen items first"}.</p>}
-              {evaluationPreview.evaluation.purpose === "tuning" && <PrecisionRecallPlot points={evaluationPreview.precision_recall_curve} />}
+              {evaluationPreview.evaluation.purpose === "tuning" && <div className="class-similarity-pr-panel">
+                <h3>PR 曲線（找出誤標）</h3>
+                <PrecisionRecallPlot points={evaluationPreview.precision_recall_curve} operatingPoint={evaluationPreviewIsCurrent ? evaluationPreview.counts : null} />
+                {evaluationPreviewIsCurrent && evaluationPreview.counts?.recall != null && evaluationPreview.counts.precision != null &&
+                  <p className="class-similarity-chart-instructions"><i className="similarity-operating-swatch" aria-hidden="true" />目前門檻的 Precision／Recall</p>}
+              </div>}
               {!evaluationPreviewIsCurrent && <p className="class-similarity-empty">The threshold changed. Evaluate again to update these metrics.</p>}
             </div>}
             <div className="class-similarity-export-controls" aria-label="Export class similarity evidence">

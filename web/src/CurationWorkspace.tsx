@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, ActiveLearningRound, CurationHandoffPreview, CurationItem, CurationSubsetOptions, CurationSubsetPreview, LabelingHandoff, LearningCurveAdvice, ReadbackAuditResponse, VisualizationRun } from "./api";
+import { useChartWidth } from "./useChartWidth";
+import { projectionAxis } from "./visualizeChartPresentation";
 
 type Props = {
+  onOpenVisualize: () => void;
   onCountChange: (count: number) => void;
   currentRunId: string | null;
   onRunUpdated: (run: VisualizationRun) => void;
@@ -13,7 +16,49 @@ const downloadName: Record<"csv" | "json" | "zip", string> = {
   zip: "curation_cart_images.zip",
 };
 
-export default function CurationWorkspace({ onCountChange, currentRunId, onRunUpdated }: Props) {
+function LearningCurve({ metric, points }: { metric: string; points: { x: number; y: number; roundId: string }[] }) {
+  const { ref, width } = useChartWidth(720);
+  const height = 255;
+  const plotWidth = Math.max(250, width);
+  const left = 56;
+  const right = plotWidth - 14;
+  const top = 14;
+  const bottom = 211;
+  const xAxis = projectionAxis(points.map(({ x }) => x), width < 440 ? 4 : 7);
+  const yAxis = projectionAxis(points.map(({ y }) => y));
+  const xTicks = xAxis.ticks.filter((tick) => tick >= 0 && Number.isInteger(tick));
+  const xAt = (x: number) => left + (x - xAxis.min) / (xAxis.max - xAxis.min) * (right - left);
+  const yAt = (y: number) => bottom - (y - yAxis.min) / (yAxis.max - yAxis.min) * (bottom - top);
+
+  return <>
+    <svg ref={ref} className="active-learning-curve-chart" data-testid="active-learning-curve-chart"
+      viewBox={`0 0 ${plotWidth} ${height}`} role="img" aria-label={`${metric} by cumulative labeled images`}>
+      <rect className="learning-curve-grid-background" x={left} y={top} width={right - left} height={bottom - top} />
+      {xTicks.map((tick) => <g key={tick} aria-hidden="true">
+        <line x1={xAt(tick)} x2={xAt(tick)} y1={top} y2={bottom} />
+        <text x={xAt(tick)} y={bottom + 16} data-axis-tick="x">{xAxis.format(tick)}</text>
+      </g>)}
+      {yAxis.ticks.map((tick) => <g key={tick} aria-hidden="true">
+        <line x1={left} x2={right} y1={yAt(tick)} y2={yAt(tick)} />
+        <text x={left - 6} y={yAt(tick) + 4} className="learning-chart-y-tick" data-axis-tick="y">{yAxis.format(tick)}</text>
+      </g>)}
+      <polyline points={points.map(({ x, y }) => `${xAt(x)},${yAt(y)}`).join(" ")} />
+      {points.map(({ x, y, roundId }) => <circle key={roundId} cx={xAt(x)} cy={yAt(y)} r={5}>
+        <title>{`${roundId}: ${x} labeled · ${metric}=${y}`}</title>
+      </circle>)}
+      <text className="learning-curve-axis-title" x={(left + right) / 2} y={height - 5}>Cumulative labeled images</text>
+      <text className="learning-curve-axis-title" x={13} y={(top + bottom) / 2} transform={`rotate(-90 13 ${(top + bottom) / 2})`}>{metric}</text>
+    </svg>
+    <details className="learning-curve-values">
+      <summary>View chart values</summary>
+      <table><thead><tr><th scope="col">Round</th><th scope="col">Cumulative labeled images</th><th scope="col">{metric}</th></tr></thead>
+        <tbody>{points.map(({ roundId, x, y }) => <tr key={roundId}><th scope="row">{roundId}</th><td>{x.toLocaleString()}</td><td>{y}</td></tr>)}</tbody>
+      </table>
+    </details>
+  </>;
+}
+
+export default function CurationWorkspace({ onCountChange, currentRunId, onRunUpdated, onOpenVisualize }: Props) {
   const [items, setItems] = useState<CurationItem[]>([]);
   const [sourceFilter, setSourceFilter] = useState("all");
   const [reasonDraft, setReasonDraft] = useState("");
@@ -445,12 +490,11 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
   }
 
   return (
-    <main className="curation-workspace" data-testid="curation-workspace">
+    <main className="curation-workspace" data-testid="curation-workspace" aria-labelledby="curation-heading">
       <header className="curation-header">
         <div>
-          <div className="eyebrow">CURATED IMAGE SET</div>
-          <h1>My curation list</h1>
-          <p>{items.length} item(s) · saved locally across analysis runs and worker restarts</p>
+          <h1 id="curation-heading">Curation</h1>
+          <p>Review collected images, send them for labeling, or export a subset.</p>
         </div>
         <div className="curation-export-actions" aria-label="Export curation list">
           <button type="button" data-testid="curation-export-csv" disabled={busy || !items.length} onClick={() => void exportItems("csv")}>Export CSV</button>
@@ -483,6 +527,32 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
           </div>
         ) : (
           <button type="button" className="curation-clear" disabled={busy || !items.length} onClick={() => void clearItems()}>Clear list</button>
+        )}
+      </section>
+
+      <section className="curation-queue" aria-labelledby="curation-queue-title">
+        <div className="curation-queue-heading"><h2 id="curation-queue-title">Collected samples</h2><span>{visibleItems.length} of {items.length} shown</span></div>
+        {loading ? <div className="curation-empty" role="status">Loading the saved curation list…</div> : visibleItems.length === 0 ? (
+          <div className="curation-empty" data-testid="curation-empty">
+            {items.length ? <><strong>No samples match this source.</strong>
+              <button type="button" className="workspace-secondary" onClick={() => setSourceFilter("all")}>Show all sources</button></>
+              : <><strong>No samples collected yet</strong><p>Select points in Visualize to add their source images to this list.</p>
+                <button type="button" className="workspace-secondary" onClick={onOpenVisualize}>Find images in Visualize</button></>}
+          </div>
+        ) : (
+          <section className="curation-grid" aria-label="Curated images">
+            {visibleItems.map((item) => (
+              <article className="curation-item" key={item.id} data-testid="curation-item" data-item-id={item.id}>
+                <img src={api.curationThumbnailUrl(item.id)} alt={item.filename} loading="lazy" />
+                <div className="curation-item-content">
+                  <div className="curation-item-heading"><strong title={item.filename}>{item.filename}</strong><button type="button" aria-label={`Remove ${item.filename} from curation`} disabled={busy} onClick={() => void removeItem(item.id)}>Remove</button></div>
+                  <div className="curation-item-meta">{item.label || "Unlabelled"} · {item.split || "Unsplit"} · {item.source || "manual"}{item.level === "object" ? ` · object ${(item.obj_index ?? 0) + 1}` : ""}{item.score === null ? "" : ` · Score ${item.score.toFixed(4)}`}</div>
+                  <details className="curation-item-sha"><summary>Source fingerprint</summary><code>SHA-256 {item.sha256}</code></details>
+                  <p className="curation-item-reason">{item.reason || "No reason recorded"}</p>
+                </div>
+              </article>
+            ))}
+          </section>
         )}
       </section>
 
@@ -651,26 +721,6 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
         )}
       </section>
 
-      {loading ? <div className="curation-empty" role="status">Loading the saved curation list…</div> : visibleItems.length === 0 ? (
-        <div className="curation-empty" data-testid="curation-empty">
-          {items.length ? "No items match this source filter." : "The curation list is empty. Select points in Visualize and add them here."}
-        </div>
-      ) : (
-        <section className="curation-grid" aria-label="Curated images">
-          {visibleItems.map((item) => (
-            <article className="curation-item" key={item.id} data-testid="curation-item" data-item-id={item.id}>
-              <img src={api.curationThumbnailUrl(item.id)} alt={item.filename} loading="lazy" />
-              <div className="curation-item-content">
-                <div className="curation-item-heading"><strong title={item.filename}>{item.filename}</strong><button type="button" aria-label={`Remove ${item.filename} from curation`} disabled={busy} onClick={() => void removeItem(item.id)}>Remove</button></div>
-                <div className="curation-item-meta">{item.label || "Unlabelled"} · {item.split || "Unsplit"} · {item.source || "manual"}{item.level === "object" ? ` · object ${(item.obj_index ?? 0) + 1}` : ""}{item.score === null ? "" : ` · ${item.score.toFixed(4)}`}</div>
-                <div className="curation-item-sha" title={item.sha256}>SHA-256 {item.sha256}</div>
-                <p className="curation-item-reason">{item.reason || "No reason recorded"}</p>
-              </div>
-            </article>
-          ))}
-        </section>
-      )}
-
       <section className="active-learning-timeline" aria-label="Active-learning rounds" data-testid="active-learning-timeline">
         <header className="active-learning-heading">
           <div>
@@ -707,32 +757,8 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
                   <strong>Learning curve · cumulative labeled images</strong>
                   <label><span>Metric</span><select aria-label="Learning curve metric" value={activeCurveMetric} onChange={(event) => setCurveMetric(event.target.value)}>{metricNames.map((name) => <option key={name} value={name}>{name}</option>)}</select></label>
                 </div>
-                {curvePoints.length < 2 ? <p>Record this metric in at least two rounds to draw a curve.</p> : (() => {
-                  const width = 720;
-                  const height = 190;
-                  const pad = 28;
-                  const xs = curvePoints.map((point) => point.x);
-                  const ys = curvePoints.map((point) => point.y);
-                  const xMin = Math.min(...xs);
-                  const xMax = Math.max(...xs);
-                  const yMin = Math.min(...ys);
-                  const yMax = Math.max(...ys);
-                  const xSpan = xMax - xMin || 1;
-                  const ySpan = yMax - yMin || 1;
-                  const coords = curvePoints.map((point) => ({
-                    ...point,
-                    px: pad + ((point.x - xMin) / xSpan) * (width - pad * 2),
-                    py: height - pad - ((point.y - yMin) / ySpan) * (height - pad * 2),
-                  }));
-                  return <svg className="active-learning-curve-chart" data-testid="active-learning-curve-chart" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`${activeCurveMetric} by cumulative labeled images`}>
-                    <line x1={pad} y1={height - pad} x2={width - pad} y2={height - pad} />
-                    <line x1={pad} y1={pad} x2={pad} y2={height - pad} />
-                    <polyline points={coords.map((point) => `${point.px},${point.py}`).join(" ")} />
-                    {coords.map((point) => <circle key={point.roundId} cx={point.px} cy={point.py} r="5"><title>{`${point.roundId}: ${point.x} labeled · ${activeCurveMetric}=${point.y}`}</title></circle>)}
-                    <text x={width / 2} y={height - 3}>Cumulative labeled images</text>
-                    <text x={13} y={height / 2} transform={`rotate(-90 13 ${height / 2})`}>{activeCurveMetric}</text>
-                  </svg>;
-                })()}
+                {curvePoints.length < 2 ? <p>Record this metric in at least two rounds to draw a curve.</p>
+                  : <LearningCurve metric={activeCurveMetric} points={curvePoints} />}
                 {curveAdvice && <p className="active-learning-advice" data-testid="active-learning-advice"><strong>停止建議：</strong>{curveAdvice.reason}</p>}
                 <p className="active-learning-curve-note">Probe metrics are directional only. Review an independent hold-out set; LV never stops a workflow automatically. You decide when to stop.</p>
               </div>

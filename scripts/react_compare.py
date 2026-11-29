@@ -4,11 +4,15 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import warnings as warning_filters
 from collections import Counter
 from pathlib import Path
 from typing import Callable, Sequence
 
 import numpy as np
+from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA
+from sklearn.exceptions import ConvergenceWarning
 
 from _utils import extract_embeddings, load_model
 from interaction import discover_yolo_objects
@@ -480,3 +484,32 @@ def project_comparison(
         "a_count": len(keep_a),
         "b_count": len(keep_b),
     }
+
+
+def fit_comparison_blocks(points: Sequence[dict], k: int) -> tuple[list[dict], np.ndarray]:
+    coordinates = np.asarray([[point["x"], point["y"], point["z"]] for point in points], dtype=float)
+    effective_k = min(k, len(points))
+    # Small legacy projections may place many points at the same coordinate.
+    # Keep the corresponding KMeans memberships and skip their empty centers.
+    with warning_filters.catch_warnings():
+        warning_filters.simplefilter("ignore", ConvergenceWarning)
+        fitted = KMeans(n_clusters=effective_k, n_init=4, random_state=42).fit(coordinates)
+    counts = np.bincount(fitted.labels_, minlength=effective_k)
+    centers = [
+        {"block_id": index, "count": int(counts[index]), "x": float(x), "y": float(y), "z": float(z)}
+        for index, (x, y, z) in enumerate(fitted.cluster_centers_)
+        if counts[index]
+    ]
+    return centers, fitted.labels_
+
+
+def project_comparison_block(comparison: dict, points: Sequence[dict]) -> list[dict]:
+    if len(points) <= 2:
+        return [{**point, "z": 0.0} for point in points]
+    vectors_by_group = {"A": comparison["_embeddings_a"], "B": comparison["_embeddings_b"]}
+    vectors = np.stack([vectors_by_group[point["group"]][point["index"]] for point in points])
+    coordinates = PCA(n_components=2, random_state=42).fit_transform(vectors)
+    return [
+        {**point, "x": float(x), "y": float(y), "z": 0.0}
+        for point, (x, y) in zip(points, coordinates)
+    ]

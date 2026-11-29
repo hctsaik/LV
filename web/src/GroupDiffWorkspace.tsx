@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type CSSProperties } from "react";
 import { api, type GroupDiffPca, type GroupDiffRegion, type GroupDiffRun, type JobStatus, type ModelOption } from "./api";
+import "./comparisonCharts.css";
 
 type Side = "good" | "bad";
 
@@ -8,27 +9,28 @@ function folderName(path: string) {
 }
 
 function FolderList({
-  side, title, folders, draft, setDraft, add, remove, choose,
+  side, title, folders, draft, setDraft, add, remove, choose, disabled,
 }: {
   side: Side; title: string; folders: string[]; draft: string;
   setDraft: (value: string) => void; add: () => void; remove: (path: string) => void; choose: () => void;
+  disabled: boolean;
 }) {
   return (
     <section className="compare-folder-section">
-      <div className="section-heading"><span className="step-number">{side === "good" ? "01" : "02"}</span><h2>{title}</h2></div>
-      <button className="host-picker" type="button" onClick={choose}>
-        <span className="folder-icon" aria-hidden="true">▱</span>從本機選擇 {title} 資料夾<span className="picker-hint">Native</span>
+      <div className="section-heading"><h2>{title}</h2></div>
+      <button className="host-picker" type="button" onClick={choose} disabled={disabled}>
+        從本機選擇 {title} 資料夾
       </button>
       <label className="field-label" htmlFor={`groupdiff-${side}-folder`}>資料夾路徑</label>
       <div className="folder-input-row">
         <input id={`groupdiff-${side}-folder`} value={draft} onChange={(event) => setDraft(event.target.value)}
-          onKeyDown={(event) => event.key === "Enter" && add()} placeholder="貼上本機影像資料夾路徑" autoComplete="off" />
-        <button type="button" className="add-folder" onClick={add} aria-label={`Add ${title} folder`}>+</button>
+          onKeyDown={(event) => event.key === "Enter" && add()} placeholder="貼上本機影像資料夾路徑" autoComplete="off" disabled={disabled} />
+        <button type="button" className="add-folder" onClick={add} aria-label={`Add ${title} folder`} disabled={disabled}>+</button>
       </div>
       {folders.length > 0 && <ul className="folder-list" aria-label={`${title} folders`}>
         {folders.map((folder) => <li key={folder} title={folder}><span className="folder-chip-dot" />
           <span className="folder-chip-name">{folderName(folder)}</span>
-          <button type="button" aria-label={`Remove ${folder}`} onClick={() => remove(folder)}>×</button>
+          <button type="button" aria-label={`Remove ${folder}`} onClick={() => remove(folder)} disabled={disabled}>×</button>
         </li>)}
       </ul>}
     </section>
@@ -41,20 +43,42 @@ function GroupPca({ pca }: { pca: GroupDiffPca }) {
   const xs = all.map((point) => point[0]);
   const ys = all.map((point) => point[1]);
   const xMin = Math.min(...xs), xMax = Math.max(...xs), yMin = Math.min(...ys), yMax = Math.max(...ys);
-  const xSpan = xMax - xMin || 1, ySpan = yMax - yMin || 1;
+  const xPad = (xMax - xMin || 1) * 0.08, yPad = (yMax - yMin || 1) * 0.08;
+  const xSpan = xMax - xMin + 2 * xPad, ySpan = yMax - yMin + 2 * yPad;
+  const left = 66, right = 638, top = 24, bottom = 324;
+  const xLabel = `PC1（${(pca.evr[0] * 100).toFixed(0)}%）`;
+  const yLabel = `PC2（${(pca.evr[1] * 100).toFixed(0)}%）`;
+  const format = new Intl.NumberFormat("en-US", { maximumSignificantDigits: 3 });
+  const ticks = Array.from({ length: 5 }, (_, index) => index / 4);
   const at = (point: number[]) => ({
-    x: 36 + ((point[0] - xMin) / xSpan) * 588,
-    y: 344 - ((point[1] - yMin) / ySpan) * 302,
+    x: left + ((point[0] - xMin + xPad) / xSpan) * (right - left),
+    y: bottom - ((point[1] - yMin + yPad) / ySpan) * (bottom - top),
   });
-  return <div className="groupdiff-pca" data-testid="groupdiff-pca">
-    <svg viewBox="0 0 660 380" role="img" aria-label="Good and Bad non-supervised PCA projection">
-      <line x1="36" y1="344" x2="624" y2="344" /><line x1="36" y1="42" x2="36" y2="344" />
+  return <figure className="groupdiff-pca" data-testid="groupdiff-pca">
+    <ul className="comparison-chart-legend" aria-label="PCA 圖例">
+      <li><i className="groupdiff-pca-key-good" data-symbol="circle" aria-hidden="true" />Good</li>
+      <li><i className="groupdiff-pca-key-bad" data-symbol="square" aria-hidden="true" />Bad</li>
+    </ul>
+    <svg className="comparison-chart" viewBox="0 0 660 380" role="img" aria-label={`Good／Bad 非監督 PCA：${xLabel}、${yLabel}`}>
+      <g aria-hidden="true">
+        {ticks.map((step) => {
+          const x = left + step * (right - left), y = bottom - step * (bottom - top);
+          return <g key={step}>
+            <line className="comparison-chart-grid" x1={x} y1={top} x2={x} y2={bottom} />
+            <line className="comparison-chart-grid" x1={left} y1={y} x2={right} y2={y} />
+            <text className="comparison-chart-tick" x={x} y={bottom + 19} textAnchor="middle">{format.format(xMin - xPad + step * xSpan)}</text>
+            <text className="comparison-chart-tick" x={left - 8} y={y} dominantBaseline="middle" textAnchor="end">{format.format(yMin - yPad + step * ySpan)}</text>
+          </g>;
+        })}
+        <path className="comparison-chart-axis" d={`M ${left} ${top} V ${bottom} H ${right}`} />
+      </g>
+      <text className="comparison-chart-label" x={(left + right) / 2} y="371" textAnchor="middle">{xLabel}</text>
+      <text className="comparison-chart-label" transform={`translate(16 ${(top + bottom) / 2}) rotate(-90)`} textAnchor="middle">{yLabel}</text>
       {pca.xy_good.map((point, index) => { const pos = at(point); return <circle key={`g-${index}`} cx={pos.x} cy={pos.y} r="5" className="groupdiff-pca-good"><title>{`Good ${index + 1}`}</title></circle>; })}
       {pca.xy_bad.map((point, index) => { const pos = at(point); return <rect key={`b-${index}`} x={pos.x - 4.5} y={pos.y - 4.5} width="9" height="9" rx="1" className="groupdiff-pca-bad"><title>{`Bad ${index + 1}`}</title></rect>; })}
     </svg>
-    <div className="groupdiff-pca-legend"><span><i className="groupdiff-pca-good" />Good</span><span><i className="groupdiff-pca-bad" />Bad</span>
-      <small>PC1 {(pca.evr[0] * 100).toFixed(1)}% · PC2 {(pca.evr[1] * 100).toFixed(1)}%</small></div>
-  </div>;
+    <figcaption className="comparison-chart-caption">PCA 軸不使用 Good／Bad 標籤，括號內是各軸解釋的變異比例。兩群若重疊，應更保守解讀局部差異。</figcaption>
+  </figure>;
 }
 
 function RegionGallery({ runId, region, side }: { runId: string; region: GroupDiffRegion; side: Side }) {
@@ -91,9 +115,10 @@ export default function GroupDiffWorkspace({
   const [displayWidth, setDisplayWidth] = useState(640);
   const [outputDir, setOutputDir] = useState("");
   const [pca, setPca] = useState<GroupDiffPca | null>(null);
+  const [loadingPca, setLoadingPca] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
+  const [exportFeedback, setExportFeedback] = useState<{ message: string; complete: boolean } | null>(null);
   const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
   const dinoModels = useMemo(() => models.filter((model) => model.model_id.startsWith("dinov2_vit")), [models]);
 
   useEffect(() => {
@@ -105,6 +130,11 @@ export default function GroupDiffWorkspace({
 
   const effectiveGoodFolders = goodDraft.trim() && !goodFolders.includes(goodDraft.trim()) ? [...goodFolders, goodDraft.trim()] : goodFolders;
   const effectiveBadFolders = badDraft.trim() && !badFolders.includes(badDraft.trim()) ? [...badFolders, badDraft.trim()] : badFolders;
+  const runRequirement = !effectiveGoodFolders.length || !effectiveBadFolders.length ? "Good 與 Bad 各需至少一個資料夾。"
+    : loadingModels ? "正在載入本機特徵模型…"
+    : !connected ? "連線至本機服務後才能開始分析。"
+    : !modelId ? "請先選擇可用的 DINOv2 模型。"
+    : "";
   const currentSignature = JSON.stringify({ goodFolders: effectiveGoodFolders, badFolders: effectiveBadFolders, goodDraft: "", badDraft: "", modelId, nPerm, alpha, topK, seed });
   const stale = Boolean(run && runSignature !== currentSignature);
   const selectedRegion = run?.regions.find((region) => region.rank === regionRank) ?? run?.regions[0] ?? null;
@@ -121,10 +151,12 @@ export default function GroupDiffWorkspace({
   }, [baseChoice, run]);
 
   useEffect(() => {
-    if (!run) { setPca(null); return; }
+    if (!run) { setPca(null); setLoadingPca(false); return; }
     let active = true;
+    setLoadingPca(true);
     api.groupDiffPca(run.run_id).then((value) => { if (active) setPca(value); })
-      .catch(() => { if (active) setPca(null); });
+      .catch(() => { if (active) setPca(null); })
+      .finally(() => { if (active) setLoadingPca(false); });
     return () => { active = false; };
   }, [run]);
 
@@ -138,7 +170,7 @@ export default function GroupDiffWorkspace({
 
   async function chooseFolder(side: Side) {
     setError("");
-    if (!window.cimHost?.chooseFile) { setNotice("Native folder picker 尚未連線，請直接輸入本機資料夾路徑。"); return; }
+    if (!window.cimHost?.chooseFile) { document.getElementById(`groupdiff-${side}-folder`)?.focus(); return; }
     try {
       const result = await window.cimHost.chooseFile();
       if (result.canceled) return;
@@ -150,15 +182,15 @@ export default function GroupDiffWorkspace({
   }
 
   async function chooseOutputFolder() {
-    setError("");
-    if (!window.cimHost?.chooseFile) { setNotice("Native folder picker 尚未連線，請直接輸入輸出路徑。"); return; }
+    setExportFeedback(null);
+    if (!window.cimHost?.chooseFile) { document.getElementById("groupdiff-output-folder")?.focus(); return; }
     try {
       const result = await window.cimHost.chooseFile();
       if (result.canceled) return;
       const path = result.paths?.[0] || result.path || "";
       if (!path) throw new Error("Native host 沒有回傳輸出資料夾。");
       setOutputDir(path);
-    } catch (reason) { setError(reason instanceof Error ? reason.message : "無法選擇輸出資料夾。"); }
+    } catch (reason) { setExportFeedback({ message: reason instanceof Error ? reason.message : "無法選擇輸出資料夾。", complete: false }); }
   }
 
   async function runAnalysis() {
@@ -168,7 +200,7 @@ export default function GroupDiffWorkspace({
     if (badDraft.trim() && !bad.includes(badDraft.trim())) bad.push(badDraft.trim());
     if (!good.length || !bad.length) { setError("Good 與 Bad 各至少選擇一個資料夾。"); return; }
     if (!modelId) { setError("請安裝可用的 DINOv2 模型後再分析。"); return; }
-    setError(""); setNotice(""); setRun(null); setPca(null); setBusy(true); setJob(null);
+    setError(""); setExportFeedback(null); setRun(null); setPca(null); setBusy(true); setJob(null);
     const signature = JSON.stringify({ goodFolders: good, badFolders: bad, goodDraft: "", badDraft: "", modelId, nPerm, alpha, topK, seed });
     try {
       const created = await api.createGroupDiffJob({ good_dirs: good, bad_dirs: bad, model_id: modelId, n_perm: nPerm, alpha, top_k: topK, seed });
@@ -185,44 +217,38 @@ export default function GroupDiffWorkspace({
       const result = await api.groupDiffRun(latest.run_id);
       setRun(result); setRunSignature(signature); setRegionRank(result.regions[0]?.rank ?? 1);
       setBaseChoice("auto-bad");
-      if (result.warn_msgs.length) setNotice(result.warn_msgs.join(" "));
     } catch (reason) { setError(reason instanceof Error ? reason.message : "群組差異分析失敗。"); }
     finally { setBusy(false); }
   }
 
   async function exportReport() {
-    if (!run || !outputDir.trim()) { setError("請選擇報告輸出資料夾。"); return; }
-    setError(""); setNotice(""); setExportBusy(true);
+    if (!run || !outputDir.trim()) return;
+    setExportFeedback(null); setExportBusy(true);
     try {
       const result = await api.exportGroupDiff(run.run_id, outputDir.trim());
-      setNotice(`已匯出 ${result.count} 個檔案：${result.files.join("、")} → ${outputDir.trim()}`);
-    } catch (reason) { setError(reason instanceof Error ? reason.message : "匯出差異分析報告失敗。"); }
+      setExportFeedback({ message: `已匯出 ${result.count} 個檔案：${result.files.join("、")} → ${outputDir.trim()}`, complete: true });
+    } catch (reason) { setExportFeedback({ message: reason instanceof Error ? reason.message : "匯出差異分析報告失敗。", complete: false }); }
     finally { setExportBusy(false); }
   }
 
   return (
     <div className="compare-workspace groupdiff-workspace">
       <aside className="compare-controls">
-        <div className="eyebrow">GOOD / BAD PATCH DIFFERENCE</div>
         <h1>Good／Bad 差異探索</h1>
-        <p className="intro">逐 patch 比較兩群影像，找出穩定差異的位置。這是製程線索；兩群需來自大致對齊的拍攝視角。</p>
-        <details className="groupdiff-help"><summary>適用情況與解讀方式</summary>
-          <p>這裡比較 Good 群與 Bad 群在相同 patch 位置的特徵分布；Compare 比的是整體分布，瑕疵偵測則是單張影像相對正常群。</p>
-          <p>拍攝站點和視角需大致一致。統計未顯著時會明示 null，熱圖只供參考；區域穩定度表示 Bad 群有多少影像在該位置與 Good 群明顯不同。</p>
-        </details>
+        <p className="intro">比對相同位置的特徵，找出兩群影像的穩定差異。請使用大致對齊的影像。</p>
         <FolderList side="good" title="Good（良品）" folders={goodFolders} draft={goodDraft} setDraft={setGoodDraft}
-          add={() => addFolder("good")} remove={(path) => setGoodFolders((current) => current.filter((item) => item !== path))} choose={() => void chooseFolder("good")} />
+          add={() => addFolder("good")} remove={(path) => setGoodFolders((current) => current.filter((item) => item !== path))} choose={() => void chooseFolder("good")} disabled={busy} />
         <FolderList side="bad" title="Bad（不良品）" folders={badFolders} draft={badDraft} setDraft={setBadDraft}
-          add={() => addFolder("bad")} remove={(path) => setBadFolders((current) => current.filter((item) => item !== path))} choose={() => void chooseFolder("bad")} />
+          add={() => addFolder("bad")} remove={(path) => setBadFolders((current) => current.filter((item) => item !== path))} choose={() => void chooseFolder("bad")} disabled={busy} />
 
         <section className="compare-config groupdiff-config">
-          <div className="section-heading"><span className="step-number">03</span><h2>分析設定</h2></div>
+          <div className="section-heading"><h2>分析設定</h2></div>
           <label className="field-label" htmlFor="groupdiff-model">特徵模型</label>
           <select id="groupdiff-model" aria-label="特徵模型" value={modelId} onChange={(event) => setModelId(event.target.value)} disabled={busy || loadingModels}>
             {dinoModels.map((model) => <option key={model.model_id} value={model.model_id}>{model.name}</option>)}
           </select>
           {!loadingModels && !dinoModels.length && <div className="model-empty">請先安裝 DINOv2 模型以進行 patch 差異分析。</div>}
-          <details className="groupdiff-advanced"><summary>進階統計參數</summary>
+          <details className="groupdiff-advanced comparison-disclosure"><summary>進階統計參數</summary>
             <label className="field-label" htmlFor="groupdiff-top-k">Top-K 差異區域</label>
             <input id="groupdiff-top-k" aria-label="Top-K 差異區域" type="number" min="1" max="10" value={topK} onChange={(event) => setTopK(Math.max(1, Math.min(10, Number(event.target.value) || 1)))} disabled={busy} />
             <label className="field-label" htmlFor="groupdiff-permutations">隨機重分組次數（null 校準）</label>
@@ -238,19 +264,18 @@ export default function GroupDiffWorkspace({
           </details>
         </section>
 
-        {(error || notice) && <div className={`alert ${error ? "alert-error" : "alert-info"}`} role={error ? "alert" : "status"}>{error || notice}</div>}
+        {error && <div className="alert alert-error" role="alert">{error}</div>}
         <button className="run-button" type="button" data-testid="groupdiff-run" onClick={() => void runAnalysis()}
-          disabled={busy || !connected || loadingModels || !modelId || !goodFolders.length && !goodDraft.trim() || !badFolders.length && !badDraft.trim()}>
-          <span aria-hidden="true">{busy ? "◌" : "▶"}</span>{busy ? "正在分析差異" : "🔬 分析差異"}
+          disabled={busy || Boolean(runRequirement)} aria-describedby={runRequirement ? "groupdiff-run-requirement" : undefined}>
+          {busy ? "正在分析差異…" : "分析差異"}
         </button>
-        <div className="privacy-note"><span aria-hidden="true">⌁</span> 本機處理 · 不上傳影像</div>
+        {runRequirement && !busy && <p id="groupdiff-run-requirement" className="field-note">{runRequirement}</p>}
       </aside>
 
       <main className="compare-results groupdiff-results">
-        <div className="results-header"><div><div className="eyebrow">PATCH-ALIGNED GROUP ANALYSIS</div>
+        <div className="results-header"><div>
           <h2>{run ? "差異分析結果" : "開始 Good／Bad 群組分析"}</h2>
-          <p>{run ? `Good ${run.n_good} 張 · Bad ${run.n_bad} 張 · ${run.meta.model} · ${run.grid[0]}×${run.grid[1]} patch` : "各選一組已拍攝對齊的良品與不良品資料夾，再開始本機分析。"}</p></div>
-          {run && <div className="run-badge"><span className="badge-dot" />結果可檢視</div>}
+          <p>{run ? models.find((model) => model.model_id === run.meta.model)?.name || run.meta.model : "找出良品與不良品反覆出現差異的位置。"}</p></div>
         </div>
         {busy && <div className="progress-card" data-testid="groupdiff-job-status" role="status">
           <div className="progress-row"><span>{job?.message || "準備差異分析"}</span><strong>{Math.round(job?.percent || 0)}%</strong></div>
@@ -260,11 +285,16 @@ export default function GroupDiffWorkspace({
         {stale && <div className="alert alert-warning" role="status">設定已變更；下方仍是上次分析結果，請重新執行以套用新設定。</div>}
 
         {run ? <>
-          {run.verdict ? <div className="alert alert-success groupdiff-verdict" data-testid="groupdiff-verdict" role="status">
-            ✅ 兩群存在穩定的局部差異（p={run.p_global.toFixed(4)}；Good {run.n_good} 張 vs Bad {run.n_bad} 張）
-          </div> : <div className="alert alert-warning groupdiff-verdict" data-testid="groupdiff-verdict" role="status">
-            ⚠ 未發現穩定差異——目前兩群在局部特徵上無法可靠區分（p={run.p_global.toFixed(4)}；Good {run.n_good} 張 vs Bad {run.n_bad} 張）。不建議把下方熱圖當製程線索。
-          </div>}
+          <section className={`groupdiff-verdict comparison-evidence ${run.verdict ? "groupdiff-verdict-found" : "groupdiff-verdict-null"}`} data-testid="groupdiff-verdict" role="status">
+            <h3>{run.verdict ? "兩群存在穩定的局部差異" : "未發現穩定差異"}</h3>
+            <p>{run.verdict ? "可從熱圖和區域對照找出製程線索。" : "這次分析沒有足夠的統計證據區分兩群的局部特徵。熱圖僅供參考。"}</p>
+            <dl className="groupdiff-run-metrics">
+              <div><dt>Good 樣本</dt><dd>{run.n_good.toLocaleString()} 張</dd></div>
+              <div><dt>Bad 樣本</dt><dd>{run.n_bad.toLocaleString()} 張</dd></div>
+              <div><dt>整體顯著性</dt><dd>p={run.p_global.toFixed(4)}</dd></div>
+              <div><dt>顯著水準</dt><dd>α={run.meta.alpha.toFixed(2)}</dd></div>
+            </dl>
+          </section>
           {run.warn_msgs.map((warning) => <div className="alert alert-warning" role="status" key={warning}>⚠ {warning}</div>)}
           <details className="groupdiff-heat-card" data-testid="groupdiff-heatmap-details" open={run.verdict}>
             <summary>{run.verdict ? "差異熱圖" : "仍要看熱圖（統計未達顯著，僅供參考）"}</summary>
@@ -281,32 +311,43 @@ export default function GroupDiffWorkspace({
               <figure><img src={api.groupDiffBaseUrl(run.run_id, base.side, base.index, false, overlayAlpha)} alt={`${base.side} 原始底圖`} />
                 <figcaption>原圖：{(base.side === "good" ? run.bases_good : run.bases_bad)[base.index]}</figcaption></figure>
               <figure><img data-testid="groupdiff-heatmap" src={api.groupDiffBaseUrl(run.run_id, base.side, base.index, true, overlayAlpha)} alt="群組 patch 差異熱圖" />
-                <figcaption>越紅代表兩群在該位置的系統性差異越大。</figcaption></figure>
+                <figcaption>越紅，表示兩群在該位置的系統性差異越大。底圖用來定位，顏色反映整組 Good 與 Bad 的差異。</figcaption></figure>
             </div>}
           </details>
           {selectedRegion ? <section className="drift-card groupdiff-region-card" data-testid="groupdiff-top-region">
-            <div className="section-heading"><span className="step-number">04</span><h2>Top 差異區域</h2></div>
+            <div className="section-heading"><h2>差異最大的區域</h2></div>
             <label className="field-label" htmlFor="groupdiff-region">選擇區域</label>
             <select id="groupdiff-region" aria-label="選擇差異區域" value={selectedRegion.rank} onChange={(event) => setRegionRank(Number(event.target.value))}>
               {run.regions.map((region) => <option key={region.rank} value={region.rank}>第 {region.rank} 名 · z={region.peak_z.toFixed(2)} · Bad {region.pct}%</option>)}
             </select>
-            <p className="field-note"><strong>{selectedRegion.text}</strong>（峰值 z={selectedRegion.peak_z.toFixed(2)}，顯著門檻 {run.threshold_z.toFixed(2)}；穩定度 {selectedRegion.pct}%）</p>
+            <p className="comparison-chart-caption"><strong>{selectedRegion.text}</strong>（峰值 z={selectedRegion.peak_z.toFixed(2)}，顯著門檻 {run.threshold_z.toFixed(2)}；穩定度 {selectedRegion.pct}%）。紅框標出差異區域。</p>
             <div className="groupdiff-region-grid"><RegionGallery runId={run.run_id} region={selectedRegion} side="good" /><RegionGallery runId={run.run_id} region={selectedRegion} side="bad" /></div>
           </section> : run.verdict && <div className="alert alert-info">統計顯著，但沒有連通區域超過門檻。可查看上方熱圖。</div>}
-          <details className="groupdiff-pca-card"><summary>📎 整體旁證（PCA，非監督）</summary>
-            {pca ? <GroupPca pca={pca} /> : <p className="field-note">樣本不足或無法建立 PCA 旁證。</p>}
-            <p className="field-note">PCA 軸不使用 Good／Bad 標籤，避免監督投影製造假分離；此圖只作整體旁證。</p>
+          <details className="groupdiff-pca-card"><summary>整體旁證（PCA，非監督）</summary>
+            {pca ? <GroupPca pca={pca} /> : <p className="field-note" role="status">{loadingPca ? "正在計算 PCA 旁證…" : "目前無法繪製 PCA 旁證。"}</p>}
           </details>
           <section className="drift-card groupdiff-export-card">
-            <div className="section-heading"><span className="step-number">05</span><h2>匯出差異報告</h2></div>
-            <div className="groupdiff-export-row"><input aria-label="報告輸出資料夾" value={outputDir} onChange={(event) => setOutputDir(event.target.value)} placeholder="選擇另一個輸出資料夾" />
-              <button type="button" className="host-picker" onClick={() => void chooseOutputFolder()}>📁 瀏覽</button>
-              <button type="button" className="secondary-action" onClick={() => void exportReport()} disabled={exportBusy || !outputDir.trim()}>{exportBusy ? "匯出中…" : "📦 匯出報告"}</button>
+            <div className="section-heading"><h2>匯出差異報告</h2></div>
+            <div className="groupdiff-export-row"><input id="groupdiff-output-folder" aria-label="報告輸出資料夾" value={outputDir} onChange={(event) => setOutputDir(event.target.value)} placeholder="選擇另一個輸出資料夾" />
+              <button type="button" className="host-picker" onClick={() => void chooseOutputFolder()}>瀏覽</button>
+              <button type="button" className="secondary-action" onClick={() => void exportReport()} disabled={exportBusy || !outputDir.trim()}>{exportBusy ? "匯出中…" : "匯出報告"}</button>
             </div>
             <p className="field-note">匯出熱圖、Top 區域 CSV、Good／Bad 對照圖及統計摘要。輸出路徑不能位於來源資料夾內。</p>
+            {exportFeedback && <p className={`alert ${exportFeedback.complete ? "alert-info" : "alert-error"}`} role={exportFeedback.complete ? "status" : "alert"}>{exportFeedback.message}</p>}
           </section>
-        </> : <div className="empty-canvas compare-empty"><div className="empty-illustration" aria-hidden="true"><span className="orbit orbit-one" /><span className="orbit orbit-two" /><i className="dot dot-one" /><i className="dot dot-two" /><i className="dot dot-three" /><i className="dot dot-four" /><b>G/B</b></div>
-          <h3>比較兩群對齊影像</h3><p>統計不顯著時會如實顯示 null 結果，不會把噪聲包裝成製程線索。</p></div>}
+        </> : !busy && <section className="comparison-start" aria-labelledby="groupdiff-start-title">
+          <h3 id="groupdiff-start-title">準備兩組對齊影像</h3>
+          <p>選擇同一拍攝站點、相近角度與比例的影像。每組至少選一個資料夾。</p>
+          <dl className="comparison-start-options">
+            <div><dt>Good（良品）</dt><dd>可代表正常狀態的一組影像。</dd></div>
+            <div><dt>Bad（不良品）</dt><dd>要與正常組比較的一組影像。</dd></div>
+          </dl>
+          <button type="button" className="comparison-primary-action" onClick={() => {
+            if (!effectiveGoodFolders.length) void chooseFolder("good");
+            else if (!effectiveBadFolders.length) void chooseFolder("bad");
+            else document.getElementById("groupdiff-model")?.focus();
+          }}>{!effectiveGoodFolders.length ? "設定 Good 資料夾" : !effectiveBadFolders.length ? "設定 Bad 資料夾" : "檢查模型設定"}</button>
+        </section>}
       </main>
     </div>
   );

@@ -276,6 +276,53 @@ def anomaly_run_view(run: dict) -> dict:
     }
 
 
+def anomaly_score_projection(obj_emb, model_projection: dict | None) -> dict | None:
+    """Project scored objects exactly as the Streamlit score scatter does."""
+    if obj_emb is None:
+        return None
+    embeddings = np.asarray(obj_emb)
+    if embeddings.ndim != 2 or min(embeddings.shape) < 2 or not np.isfinite(embeddings).all():
+        return None
+    reference = np.empty((0, 2), dtype=float)
+    mean = np.asarray((model_projection or {}).get("mean", []))
+    components = np.asarray((model_projection or {}).get("components", []))
+    if (model_projection and mean.shape == (embeddings.shape[1],)
+            and components.ndim == 2 and components.shape[1] == embeddings.shape[1]):
+        from anomaly_project import transform_new
+
+        coords = transform_new(model_projection, embeddings)
+        reference = np.asarray(model_projection.get("ref_coords", reference), dtype=float)
+        method = "fixed_reference"
+    else:
+        embeddings = np.asarray(embeddings, dtype=float)
+        centered = embeddings - embeddings.mean(axis=0, keepdims=True)
+        try:
+            left, values, _ = np.linalg.svd(centered, full_matrices=False)
+            coords = left[:, :2] * values[:2]
+        except np.linalg.LinAlgError:
+            coords = centered[:, :2]
+        method = "centered_svd"
+    if coords.ndim != 2 or coords.shape[1] < 2 or not np.isfinite(coords[:, :2]).all():
+        return None
+    if reference.ndim != 2 or reference.shape[1] < 2:
+        reference = np.empty((0, 2), dtype=float)
+    reference = reference[np.isfinite(reference[:, :2]).all(axis=1), :2]
+    return {"coords": coords[:, :2], "reference": reference, "method": method}
+
+
+def _anomaly_filtered_indices(
+    run: dict, verdict: str | None, class_label: str | None, score_min: float | None, score_max: float | None,
+) -> list[int]:
+    scores, labels, records = run["scores"], run["labels"], run["records"]
+    return [
+        int(index) for index in run["ranking"]
+        if (not verdict or labels[index] == verdict)
+        and (not class_label or str(records[index].get("label") or "") == class_label)
+        and (score_min is None or scores[index] >= score_min)
+        and (score_max is None or scores[index] <= score_max)
+    ]
+
+
 def anomaly_run_objects(
     run: dict,
     *,
@@ -290,18 +337,10 @@ def anomaly_run_objects(
     limit = min(200, max(1, int(limit)))
     scores = np.asarray(run["scores"], dtype=float)
     labels = np.asarray(run["labels"], dtype=object)
+    indices = _anomaly_filtered_indices(run, verdict, class_label, score_min, score_max)
     visible = []
-    for index in run["ranking"]:
+    for index in indices[offset:offset + limit]:
         row = run["records"][index]
-        score = float(scores[index])
-        if verdict and labels[index] != verdict:
-            continue
-        if class_label and str(row.get("label") or "") != class_label:
-            continue
-        if score_min is not None and score < score_min:
-            continue
-        if score_max is not None and score > score_max:
-            continue
         visible.append({
             "index": int(index),
             "filename": Path(str(row["image_path"])).name,
@@ -309,7 +348,7 @@ def anomaly_run_objects(
             "split": str(row.get("split") or ""),
             "bbox": [float(value) for value in row["bbox"]],
             "obj_index": int(row.get("obj_index") or 0),
-            "score": score,
+            "score": float(scores[index]),
             "verdict": str(labels[index]),
             "confirmed": (run.get("confirmed") or {}).get(str(index), ""),
         })
@@ -318,8 +357,69 @@ def anomaly_run_objects(
         "revision": int(run["revision"]),
         "offset": offset,
         "limit": limit,
-        "total": len(visible),
-        "items": visible[offset:offset + limit],
+        "total": len(indices),
+        "items": visible,
+    }
+
+
+def anomaly_projection_view(
+    run: dict, *, verdict: str | None, class_label: str | None, score_min: float | None, score_max: float | None,
+) -> dict:
+    """Expose bounded coordinates and identities, never source paths or embeddings."""
+    projection = run.get("score_projection")
+    scores, labels, records = run["scores"], run["labels"], run["records"]
+    indices = _anomaly_filtered_indices(run, verdict, class_label, score_min, score_max)
+    points = []
+    reference = np.empty((0, 2), dtype=float)
+    reference_total = 0
+    if projection is not None and len(projection["coords"]) == len(records):
+        visible = set(indices)
+        max_points = 5000
+        shown = indices[:max_points]
+        if len(shown) < max_points:
+            dimmed = [int(index) for index in run["ranking"] if index not in visible]
+            shown.extend(dimmed[:max_points - len(shown)])
+        for index in shown:
+            row = records[index]
+            x, y = projection["coords"][index]
+            points.append({
+                "index": index, "x": float(x), "y": float(y),
+                "filename": Path(str(row["image_path"])).name, "label": str(row.get("label") or ""),
+                "obj_index": int(row.get("obj_index") or 0), "score": float(scores[index]),
+                "verdict": str(labels[index]), "matches_filter": index in visible,
+            })
+        reference = projection["reference"]
+        reference_total = len(reference)
+        if reference_total > 2000:
+            reference = reference[np.linspace(0, reference_total - 1, 2000, dtype=int)]
+    return {
+        "run_id": run["run_id"], "revision": int(run["revision"]),
+        "method": projection["method"] if projection is not None and points else None,
+        "total": len(records), "matching": len(indices), "points": points,
+        "reference_total": reference_total, "reference": reference.tolist(),
+        "score_min": float(np.min(scores)) if len(scores) else None,
+        "score_max": float(np.max(scores)) if len(scores) else None,
+    }
+
+
+def anomaly_cost_curve_view(run: dict, cost_ratio: int) -> dict:
+    """Estimate alternate thresholds without mutating the run or reading unreviewed labels."""
+    from cost_curve import cost_curve
+
+    scores = run["scores"]
+    reviewed = [(int(index), verdict) for index, verdict in (run.get("confirmed") or {}).items()
+                if verdict in {"good", "bad"} and 0 <= int(index) < len(scores)]
+    n_bad = sum(verdict == "bad" for _, verdict in reviewed)
+    n_good = len(reviewed) - n_bad
+    curve = None
+    if n_bad >= 5 and n_good >= 5:
+        curve = cost_curve(
+            [float(scores[index]) for index, _ in reviewed], [int(verdict == "bad") for _, verdict in reviewed],
+            cost_miss=cost_ratio, cost_fa=1, current_threshold=float(run["threshold"]),
+        )
+    return {
+        "run_id": run["run_id"], "revision": int(run["revision"]), "cost_ratio": cost_ratio,
+        "n_good": n_good, "n_bad": n_bad, "minimum_per_class": 5, "curve": curve,
     }
 
 

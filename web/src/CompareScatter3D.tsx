@@ -1,54 +1,76 @@
 import createPlotlyComponent from "react-plotly.js/factory";
 import Plotly from "plotly.js-dist-min";
 import type { Data, Layout, PlotMouseEvent } from "plotly.js";
-import type { ComparisonPoint } from "./api";
+import type { ComparisonBlockCenter, ComparisonPoint } from "./api";
+import type { ComparisonGroups } from "./CompareDistributions";
+import PlotCameraControls, { usePlotCamera } from "./PlotCameraControls";
+import { ChartPointList } from "./ChartPointControls";
 
 const Plot = createPlotlyComponent(Plotly);
+const defaultEye = { x: 1.8, y: 1.9, z: 1.4 };
+const axisTitles = ["Component 1", "Component 2", "Component 3"] as const;
 
 export default function CompareScatter3D({
   points,
+  groups,
+  blockCenters,
   selected,
   onSelect,
   viewKey,
 }: {
   points: ComparisonPoint[];
+  groups: ComparisonGroups;
+  blockCenters: ComparisonBlockCenter[];
   selected: string[];
   onSelect: (point: ComparisonPoint) => void;
   viewKey: string;
 }) {
+  const { plot, setPlot, camera, onRelayout } = usePlotCamera(viewKey, defaultEye);
+  const selectedKeys = new Set(selected);
   const data: Data[] = (["A", "B"] as const).map((group) => {
     const values = points.filter((point) => point.group === group);
+    const style = groups[group];
     return {
       type: "scatter3d",
       mode: "markers",
-      name: group === "A" ? "Folder A" : "Folder B",
+      name: style.name,
       x: values.map((point) => point.x),
       y: values.map((point) => point.y),
       z: values.map((point) => point.z),
-      text: values.map((point) => point.filename),
+      text: values.map((point) => `${style.name} · ${point.filename}`),
       customdata: values.map((point) => [point.group, point.index]),
       marker: {
-        color: group === "A" ? "#3498db" : "#e74c3c",
-        size: values.map((point) => selected.includes(point.group + ":" + point.index) ? 7 : 5),
-        opacity: 0.86,
+        color: style.color,
+        symbol: style.symbol,
+        size: values.map((point) => selectedKeys.has(`${point.group}:${point.index}`) ? 7 : 4),
+        opacity: 0.8,
         line: { color: "#ffffff", width: 0.5 },
       },
-      hovertemplate: "%{text}<br>Group: " + group + "<br>X: %{x:.3f}<br>Y: %{y:.3f}<br>Z: %{z:.3f}<extra></extra>",
+      hovertemplate: "%{text}<extra></extra>",
     } as Data;
   });
   const layout: Partial<Layout> = {
     autosize: true,
     height: 440,
-    margin: { l: 4, r: 4, t: 5, b: 4 },
+    margin: { l: 30, r: 30, t: 12, b: 32 },
     paper_bgcolor: "#ffffff",
-    legend: { orientation: "h" },
+    showlegend: false,
+    font: { color: "#44546a", size: 12 },
     uirevision: viewKey,
     scene: {
       dragmode: "orbit",
-      xaxis: { title: { text: "Component 1" }, backgroundcolor: "#ffffff", gridcolor: "#e5eaf1" },
-      yaxis: { title: { text: "Component 2" }, backgroundcolor: "#ffffff", gridcolor: "#e5eaf1" },
-      zaxis: { title: { text: "Component 3" }, backgroundcolor: "#ffffff", gridcolor: "#e5eaf1" },
+      aspectmode: "cube",
+      camera,
+      xaxis: { title: { text: axisTitles[0] }, backgroundcolor: "#ffffff", gridcolor: "#e5eaf1" },
+      yaxis: { title: { text: axisTitles[1] }, backgroundcolor: "#ffffff", gridcolor: "#e5eaf1" },
+      zaxis: { title: { text: axisTitles[2] }, backgroundcolor: "#ffffff", gridcolor: "#e5eaf1" },
       bgcolor: "#ffffff",
+      annotations: blockCenters.map((center) => ({
+        x: center.x, y: center.y, z: center.z,
+        text: String(center.block_id), showarrow: false,
+        bgcolor: "rgba(255,255,255,0.90)", borderpad: 2,
+        font: { size: 15, color: "#182840" },
+      })),
     },
   };
 
@@ -62,26 +84,23 @@ export default function CompareScatter3D({
 
   return (
     <div className="plot-frame plot-frame-3d" data-testid="comparison-plot-3d">
+      <PlotCameraControls plot={plot} defaultEye={defaultEye} axisTitles={axisTitles} />
       <Plot
         data={data}
         layout={layout}
         config={{ responsive: true, displaylogo: false, scrollZoom: true }}
         useResizeHandler
         style={{ width: "100%", height: "440px" }}
+        onInitialized={(_, graph) => setPlot(graph)}
+        onRelayout={onRelayout}
         onClick={selectPoint}
       />
-      <div className="screen-reader-points" role="group" aria-label="Accessible comparison points">
-        {points.map((point) => (
-          <button
-            key={point.group + ":" + point.index}
-            type="button"
-            data-testid="comparison-point"
-            aria-label={"Select " + point.filename + " from group " + point.group}
-            aria-pressed={selected.includes(point.group + ":" + point.index)}
-            onClick={() => onSelect(point)}
-          />
-        ))}
-      </div>
+      <ChartPointList entries={points.map((point) => ({
+        key: `${point.group}:${point.index}`, filename: point.filename,
+        metadata: [groups[point.group].name, point.label].filter(Boolean).join(" · "),
+        selected: selectedKeys.has(`${point.group}:${point.index}`), testId: "comparison-point",
+        toggle: () => onSelect(point),
+      }))} />
     </div>
   );
 }

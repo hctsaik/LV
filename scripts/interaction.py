@@ -13,6 +13,7 @@ import os
 import zipfile
 from collections.abc import Callable, Sequence
 from functools import lru_cache
+from heapq import nsmallest
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -621,24 +622,52 @@ def compute_label_disagreement(
     honest framing. ``k`` is clamped to N-1; with fewer than 2 rows (or a
     single class) every score is 0.
     """
+    scores, _ = _label_disagreement_neighbors(embeddings, labels, k, max_pairs=0)
+    return scores
+
+
+def compute_label_disagreement_with_pairs(
+    embeddings: np.ndarray,
+    labels: Sequence[str],
+    k: int = 5,
+    *,
+    max_pairs: int = 300,
+) -> tuple[np.ndarray, list[tuple[int, int]]]:
+    """Use the same exact cosine query for scores and closest cross-class links."""
+    return _label_disagreement_neighbors(embeddings, labels, k, max_pairs=max_pairs)
+
+
+def _label_disagreement_neighbors(
+    embeddings: np.ndarray,
+    labels: Sequence[str],
+    k: int,
+    *,
+    max_pairs: int,
+) -> tuple[np.ndarray, list[tuple[int, int]]]:
     embeddings = np.asarray(embeddings)
-    labels = list(labels)
-    n = len(labels)
+    arr = np.asarray(labels, dtype=object)
+    n = len(arr)
+    scores = np.zeros(n, dtype=float)
     if n < 2:
-        return np.zeros(n, dtype=float)
+        return scores, []
     k_eff = max(1, min(k, n - 1))
     nn = NearestNeighbors(metric="cosine")
     nn.fit(embeddings)
     # +1 so we can drop each row's own entry (byte-identical duplicates may
     # shuffle who comes first, so drop by index, not by position)
-    _, idx = nn.kneighbors(embeddings, n_neighbors=min(k_eff + 1, n))
-    arr = np.asarray(labels, dtype=object)
-    scores = np.zeros(n, dtype=float)
+    dist, idx = nn.kneighbors(embeddings, n_neighbors=min(k_eff + 1, n))
+    pairs: dict[tuple[int, int], float] = {}
     for i in range(n):
-        neigh = [j for j in idx[i] if j != i][:k_eff]
-        if neigh:
+        keep = np.flatnonzero(idx[i] != i)[:k_eff]
+        neigh = idx[i, keep]
+        if len(neigh):
             scores[i] = float(np.mean(arr[neigh] != arr[i]))
-    return scores
+            nearest = int(neigh[0])
+            if max_pairs > 0 and arr[nearest] != arr[i]:
+                key = (min(i, nearest), max(i, nearest))
+                distance = float(dist[i, keep[0]])
+                pairs[key] = min(distance, pairs.get(key, distance))
+    return scores, nsmallest(max_pairs, pairs, key=lambda key: (pairs[key], key))
 
 
 def hamming_distance_hex(a: str, b: str) -> int:

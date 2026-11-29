@@ -1,0 +1,93 @@
+import { useId, useRef, useState, type KeyboardEvent } from "react";
+import type { CoverageCandidatePoint, EmbeddingPoint } from "./api";
+import "./chartControls.css";
+
+type ChartPointControlsProps = {
+  points: EmbeddingPoint[];
+  selectedIndices: number[];
+  onToggleSelection: (index: number) => void;
+  testIdPrefix: string;
+  candidatePoints: CoverageCandidatePoint[];
+  selectedCandidateIndices: number[];
+  onToggleCandidateSelection?: (index: number) => void;
+};
+
+type ChartPointEntry = {
+  key: string;
+  filename: string;
+  metadata: string;
+  selected: boolean;
+  testId: string;
+  toggle: () => void;
+};
+
+function pointMetadata(point: EmbeddingPoint, source: string) {
+  const object = point.obj_index == null ? "" : ` · Object ${point.obj_index + 1}`;
+  return `${source} · ${point.label || "Unlabeled"} · ${point.split || "Unspecified split"}${object}`;
+}
+
+export default function ChartPointControls({
+  points, selectedIndices, onToggleSelection, testIdPrefix, candidatePoints, selectedCandidateIndices, onToggleCandidateSelection,
+}: ChartPointControlsProps) {
+  const selected = new Set(selectedIndices);
+  const selectedCandidates = new Set(selectedCandidateIndices);
+  const entries = [
+    ...points.map((point) => ({
+      key: `main-${point.index}`, filename: point.filename, metadata: pointMetadata(point, "Dataset"),
+      selected: selected.has(point.index), testId: `${testIdPrefix}-point`, toggle: () => onToggleSelection(point.index),
+    })),
+    ...candidatePoints.map((point) => ({
+      key: `candidate-${point.index}`, filename: point.filename,
+      metadata: pointMetadata(point, point.role === "pool" ? "Candidate" : "External reference"),
+      selected: selectedCandidates.has(point.index), testId: `${testIdPrefix}-candidate-point`,
+      toggle: () => onToggleCandidateSelection?.(point.index),
+    })),
+  ];
+  return <ChartPointList entries={entries} />;
+}
+
+export function ChartPointList({ entries }: { entries: ChartPointEntry[] }) {
+  const helpId = useId();
+  const [activeKey, setActiveKey] = useState("");
+  const buttons = useRef(new Map<string, HTMLButtonElement>());
+  const activePosition = Math.max(0, entries.findIndex((entry) => entry.key === activeKey));
+
+  function moveFocus(event: KeyboardEvent<HTMLButtonElement>, position: number) {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    let next: number;
+    switch (event.key) {
+      case "ArrowRight":
+      case "ArrowDown": next = (position + 1) % entries.length; break;
+      case "ArrowLeft":
+      case "ArrowUp": next = (position + entries.length - 1) % entries.length; break;
+      case "Home": next = 0; break;
+      case "End": next = entries.length - 1; break;
+      default: return;
+    }
+    event.preventDefault();
+    buttons.current.get(entries[next].key)?.focus({ preventScroll: true });
+  }
+
+  if (!entries.length) return null;
+  return (
+    <div className="chart-point-controls" role="group" aria-label="Keyboard point selection" aria-describedby={helpId}>
+      <p id={helpId}>Use arrow keys to browse points. Press Enter or Space to select.</p>
+      {entries.map(({ key, filename, selected, metadata, testId, toggle }, position) => {
+        const active = activePosition === position;
+        return (
+          <button type="button" className="chart-point-target" key={key}
+            ref={(button) => { if (button) buttons.current.set(key, button); else buttons.current.delete(key); }}
+            data-testid={testId} tabIndex={active ? 0 : -1} aria-pressed={selected}
+            aria-label={`Select ${filename}, ${metadata}, point ${position + 1} of ${entries.length}`}
+            onFocus={() => setActiveKey(key)} onKeyDown={(event) => moveFocus(event, position)}
+            onClick={toggle}>
+            {active && <>
+              <span className="chart-point-name"><strong title={filename}>{filename}</strong><small>{metadata}</small></span>
+              <span className="chart-point-state" aria-hidden="true">{selected ? "Selected · " : ""}{position + 1}/{entries.length}</span>
+            </>}
+          </button>
+        );
+      })}
+    </div>
+  );
+}

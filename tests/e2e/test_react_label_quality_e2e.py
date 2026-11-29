@@ -115,6 +115,10 @@ def test_lv_web_01_lq_01_visible_confusion_and_mislabel_review(
             expect(page.get_by_label("Label quality K")).to_have_value("10")
             page.get_by_test_id("label-quality-calculate").click()
             expect(page.get_by_test_id("label-quality-confusion-matrix")).to_be_visible()
+            expect(page.get_by_test_id("label-quality-scale")).to_contain_text("鄰居 %")
+            expect(page.get_by_test_id("label-quality-scale").get_by_text("0%", exact=True)).to_be_visible()
+            expect(page.get_by_test_id("label-quality-scale").get_by_text("100%", exact=True)).to_be_visible()
+            expect(page.get_by_text("對角線是分離度", exact=False)).to_be_visible()
             expect(page.get_by_test_id("label-quality-summary")).to_contain_text("1 suspected label issue")
             candidate = page.get_by_test_id("label-quality-candidate")
             expect(candidate).to_have_count(1)
@@ -259,6 +263,8 @@ def test_lv_web_01_lq_01_visible_streamlit_react_real_model_parity(
                 ".st-key-conf_hm_dinov2_vits14 .js-plotly-plot",
             )
             legacy_plot.wait_for(state="visible")
+            assert legacy_plot.evaluate("plot => plot.data[0].zmin === 0 && plot.data[0].zmax === 100")
+            expect(react_page.get_by_test_id("label-quality-scale")).to_contain_text("鄰居 %")
             streamlit_visible_confusion = legacy_plot.evaluate("plot => plot.data[0].z")
             if isinstance(streamlit_visible_confusion, dict) and "bdata" in streamlit_visible_confusion:
                 encoded = base64.b64decode(streamlit_visible_confusion["bdata"])
