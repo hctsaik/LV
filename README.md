@@ -1,6 +1,19 @@
 # VisualLatent — Local Image Analysis
 
-VisualLatent analyses image dataset distributions with local feature models. **M24 React Web migration is in progress.** The Streamlit interface is retained only as the behavioral reference until all existing use cases have matching React cases and evidence.
+VisualLatent analyses image datasets with local feature models. **React Web is the supported interface on `main`.** The legacy Streamlit interface is retained for parity comparisons.
+
+## Run the React app
+
+```bash
+python -m pip install -r requirements.txt
+npm ci --prefix web
+npm run build --prefix web
+python scripts/react_web_shell.py
+```
+
+Open [http://127.0.0.1:8765](http://127.0.0.1:8765). Use **Explore sample** to try the interface, or [set up your local model weights](#model-weights) to analyse your own images.
+
+The local worker serves the build in `web/dist`. Set `LV_MODELS_DIR` to use a different model directory and `LV_CACHE_DIR` to choose a writable cache location. NativeApp can serve the same static build through its integration host.
 
 ## React Web migration (M24)
 
@@ -48,16 +61,6 @@ python -m pytest -q tests/test_react_web_shell.py::test_case_lv_web_01_ic_02_rea
 ```
 
 The separate visible React journey covers both model selectors, all five projections, class/split filters, and selection identity through model, projection, and 2D/3D changes. Its fixture-backed UMAP uses real `umap-learn 0.5.12`.
-
-```powershell
-cd web
-npm install
-npm run build
-cd ..
-python scripts/react_web_shell.py
-```
-
-The API binds to `127.0.0.1:8765`. Set `LV_MODELS_DIR` to a local LV model directory and `LV_CACHE_DIR` to an app-owned writable cache location when needed. A built `web/dist` is served by the local worker for standalone development; NativeApp is expected to serve the same static build through its public integration host.
 
 Migration source of truth: [user need](1_user_needs/react_web_migration.md), [PRD](2_PO_PRD/react_web_migration_prd.md), [architecture](3_Architect_Design/31_react_web_shell.md), and [AC-to-test map](4_PM_Feedback/react_web_shell.md).
 

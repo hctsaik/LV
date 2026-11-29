@@ -432,4 +432,3 @@ def test_react_learning_curve_advice_uses_labeled_counts_and_never_auto_stops(
         assert payload["advice"]["status"] == "plateau"
         assert payload["advice"]["slope_per_100"] == pytest.approx(0.002)
         assert "報酬遞減" in payload["advice"]["reason"]
-
