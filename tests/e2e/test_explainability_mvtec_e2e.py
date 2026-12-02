@@ -466,6 +466,7 @@ def test_real_mvtec_capsule_gradcam_react_matches_streamlit(
             if record["label"] == _CAPSULE_TARGET and record["filename"] == selected_name
         )
         react_page.get_by_test_id("embedding-point").nth(record_index).click()
+        react_page.get_by_test_id("selection-thumbnail").click()
         expect(react_page.get_by_test_id("selected-image-name")).to_have_text(selected_name)
         react_page.get_by_test_id("open-diagnostics-reference").click()
         expect(react_page.get_by_test_id("diagnostic-reference-status")).to_contain_text(

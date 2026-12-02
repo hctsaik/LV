@@ -175,7 +175,8 @@ def get_explainer(model_id: str, checkpoint_path=None, *, head: str = "cls"):
     if not str(model_id).startswith("dinov2"):
         raise ExplainError(f"可解釋性只支援本機 DINOv2，目前是 {model_id}")
     pth = _resolve_checkpoint(model_id, checkpoint_path)
-    key = f"{model_id}|{pth.resolve()}|{head}"
+    stat = pth.stat()
+    key = f"{model_id}|{pth.resolve()}|{stat.st_size}|{stat.st_mtime_ns}|{head}"
     with _LOCK:
         ext = _EXPLAINER_CACHE.get(key)
         if ext is None:

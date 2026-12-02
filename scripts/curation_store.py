@@ -25,7 +25,7 @@ def default_curation_log_path() -> Path:
     return cache_root.expanduser().resolve() / "curation_log.jsonl"
 
 
-def _item_id(item: dict) -> str:
+def curation_item_id(item: dict) -> str:
     try:
         path = Path(item["path"]).expanduser().resolve(strict=False)
     except (KeyError, TypeError, OSError) as exc:
@@ -114,7 +114,7 @@ class CurationStore:
             added = skipped = 0
             for entry in entries:
                 item = dict(entry)
-                item_id = _item_id(item)
+                item_id = curation_item_id(item)
                 if item_id in current:
                     skipped += 1
                     continue

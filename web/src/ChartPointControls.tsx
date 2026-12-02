@@ -22,24 +22,29 @@ type ChartPointEntry = {
   toggle: () => void;
 };
 
-function pointMetadata(point: EmbeddingPoint, source: string) {
-  const object = point.obj_index == null ? "" : ` · Object ${point.obj_index + 1}`;
-  return `${source} · ${point.label || "Unlabeled"} · ${point.split || "Unspecified split"}${object}`;
-}
-
 export default function ChartPointControls({
   points, selectedIndices, onToggleSelection, testIdPrefix, candidatePoints, selectedCandidateIndices, onToggleCandidateSelection,
 }: ChartPointControlsProps) {
+  const { t } = useUiLanguage();
   const selected = new Set(selectedIndices);
   const selectedCandidates = new Set(selectedCandidateIndices);
+
+  function pointMetadata(point: EmbeddingPoint, source: string) {
+    const object = point.obj_index == null ? "" : t(` · Object ${point.obj_index + 1}`, ` · 物件 ${point.obj_index + 1}`);
+    return t(
+      `${source} · ${point.label || "Unlabeled"} · ${point.split || "Unspecified split"}${object}`,
+      `${source} · 類別 ${point.label || "未標註"} · 資料分割 ${point.split || "未指定"}${object}`,
+    );
+  }
+
   const entries = [
     ...points.map((point) => ({
-      key: `main-${point.index}`, filename: point.filename, metadata: pointMetadata(point, "Dataset"),
+      key: `main-${point.index}`, filename: point.filename, metadata: pointMetadata(point, t("Dataset", "資料集")),
       selected: selected.has(point.index), testId: `${testIdPrefix}-point`, toggle: () => onToggleSelection(point.index),
     })),
     ...candidatePoints.map((point) => ({
       key: `candidate-${point.index}`, filename: point.filename,
-      metadata: pointMetadata(point, point.role === "pool" ? "Candidate" : "External reference"),
+      metadata: pointMetadata(point, point.role === "pool" ? t("Candidate", "候選") : t("External reference", "外部參照")),
       selected: selectedCandidates.has(point.index), testId: `${testIdPrefix}-candidate-point`,
       toggle: () => onToggleCandidateSelection?.(point.index),
     })),

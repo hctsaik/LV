@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from io import BytesIO, StringIO
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -55,7 +55,7 @@ from interaction import (
     zip_selected_images,
     yolo_label_path_for,
 )
-from curation_store import CurationStore, CurationStoreError
+from curation_store import CurationStore, CurationStoreError, curation_item_id
 from fp_case_store import FalsePositiveCaseStore, public_case
 from fp_external_models import ExternalModelRegistry, MAX_MODEL_BYTES
 from fp_external_runtime import Runtime as ExternalOnnxRuntime, compare_reference as compare_external_reference
@@ -442,15 +442,19 @@ class CreateDiagnosticReferenceRequest(BaseModel):
     model_id: str = Field(min_length=1, max_length=128)
 
 
+DiagnosticResolution = Literal[168, 196, 224, 280, 336, 392, 448]
+
+
 class CreateDiagnosticHeadRequest(BaseModel):
     current_run_id: str = Field(min_length=1, max_length=128)
-    resolution: Literal[224, 336, 448]
+    resolution: DiagnosticResolution
 
 
 class CreateDiagnosticExplanationRequest(BaseModel):
     current_run_id: str = Field(min_length=1, max_length=128)
-    resolution: Literal[224, 336, 448]
+    resolution: DiagnosticResolution
     method: Literal["attention", "gradcam"]
+    scope: Literal["object_crop", "whole_image"] | None = None
     attention_method: Literal["last_layer_head_mean", "single_head", "rollout"] = "last_layer_head_mean"
     head_index: int | None = Field(default=None, ge=0, le=63)
     target_class: str | None = Field(default=None, min_length=1, max_length=256)
@@ -594,7 +598,7 @@ class ExportFewshotCandidatesRequest(BaseModel):
     accepted_item_ids: list[str] = Field(default_factory=list, max_length=500)
     theta: float = Field(default=0.3, ge=0.0, le=1.0, allow_inf_nan=False)
     class_overrides: dict[str, str] = Field(default_factory=dict, max_length=500)
-    output_dir: str = Field(min_length=1, max_length=4096)
+    output_dir: str | None = Field(default=None, max_length=4096)
     output_folder_grant_id: str | None = Field(default=None, min_length=1, max_length=256)
     copy_images: bool = True
 
@@ -603,7 +607,7 @@ class CreateFewshotMonitorWorkspaceRequest(BaseModel):
     sample_bank_id: str = Field(min_length=36, max_length=36)
     target_folders: list[str] = Field(min_length=1, max_length=32)
     folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
-    workspace_dir: str = Field(min_length=1, max_length=4096)
+    workspace_dir: str | None = Field(default=None, max_length=4096)
     workspace_folder_grant_id: str | None = Field(default=None, min_length=1, max_length=256)
     k: int = Field(default=100, ge=10, le=500, multiple_of=10)
 
@@ -680,9 +684,12 @@ class AnomalyQueueTransferRequest(BaseModel):
     new_round: bool = True
 
 
-class AnomalySelectionRequest(AnomalyReferenceRequest):
+class AnomalySelectionSources(BaseModel):
     target_folders: list[str] = Field(min_length=1, max_length=32)
     folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
+
+
+class AnomalySelectionRequest(AnomalyReferenceRequest, AnomalySelectionSources):
     objective: Literal["novelty", "uncertain", "confusion", "similar"] = "novelty"
     k: int = Field(default=100, ge=10, le=500, multiple_of=10)
 
@@ -691,9 +698,13 @@ class AnomalyBatchRequest(AnomalySelectionRequest):
     resume: bool = True
 
 
-class AnomalyMonitorRequest(AnomalySelectionRequest):
-    workspace_dir: str = Field(min_length=1, max_length=4096)
+class AnomalyMonitorLocation(AnomalySelectionSources):
+    workspace_dir: str = Field(default="", max_length=4096)
     workspace_grant_id: str | None = Field(default=None, max_length=256)
+
+
+class AnomalyMonitorRequest(AnomalySelectionRequest, AnomalyMonitorLocation):
+    pass
 
 
 class AnomalySelectionCurationRequest(BaseModel):
@@ -718,7 +729,7 @@ class AnomalyPrelabelPreviewRequest(AnomalyPrelabelRequest):
 
 
 class AnomalyPrelabelExportRequest(AnomalyPrelabelRequest):
-    output_dir: str = Field(min_length=1, max_length=4096)
+    output_dir: str | None = Field(default=None, min_length=1, max_length=4096)
     output_folder_grant_id: str | None = Field(default=None, min_length=1, max_length=256)
 
 
@@ -938,6 +949,9 @@ class KMeansBlocksRequest(BaseModel):
     k: int = Field(default=12, ge=4, le=30)
     label_filter: str | None = Field(default=None, max_length=256)
     split_filter: str | None = Field(default=None, max_length=128)
+    min_short_px: int = Field(default=0, ge=0, le=64)
+    confidence_min: float = Field(default=0.0, ge=0.0, le=1.0)
+    confidence_max: float = Field(default=1.0, ge=0.0, le=1.0)
     block_id: int | None = Field(default=None, ge=0, le=29)
 
 
@@ -977,7 +991,7 @@ class AddCurationRequest(BaseModel):
 
 class AddAnomalyCurationRequest(BaseModel):
     expected_revision: int = Field(ge=1)
-    indices: list[int] = Field(min_length=1, max_length=10000)
+    indices: Annotated[list[int], Field(min_length=1, max_length=10000)] | Literal["all_bad"]
 
 
 class SetCurationReasonRequest(BaseModel):
@@ -2704,15 +2718,31 @@ def create_app(
                 "sample_bank": fewshot_sample_bank_view(request.sample_bank_id, merged),
             }
 
+    def dataset_output_destination(folder: str | None, grant_id: str | None, sources: list[str] | list[Path], kind: str) -> Path:
+        if folder and folder.strip():
+            [location] = _resolve_nativeapp_folder_list([folder], [grant_id])
+            return Path(location).expanduser().resolve()
+        if grant_id:
+            raise HTTPException(status_code=422, detail="請選擇符合資料夾授權的輸出位置")
+        if not sources:
+            raise ValueError("no source dataset for the default output location")
+        from object_eval import dataset_cache_dir
+        from react_anomaly import cache_root
+
+        destination = dataset_cache_dir(sources[0], kind)
+        if destination.is_symlink() or destination.parent.is_symlink():
+            raise ValueError("invalid default output location")
+        destination = destination.resolve()
+        if not destination.is_relative_to(cache_root()):
+            raise ValueError("default output is outside application cache")
+        for source in sources:
+            source_path = Path(source).resolve()
+            if destination.is_relative_to(source_path) or source_path.is_relative_to(destination):
+                raise ValueError("default output overlaps a source dataset")
+        return destination
+
     @app.post("/api/v1/fewshot/scans/exports")
     def export_fewshot_scan(request: ExportFewshotCandidatesRequest) -> dict:
-        output_dir = _resolve_nativeapp_folder_list(
-            [request.output_dir], [request.output_folder_grant_id],
-        )[0]
-        request = request.model_copy(update={
-            "output_dir": output_dir,
-            "output_folder_grant_id": None,
-        })
         with app.state.fewshot_lock:
             scan = app.state.fewshot_scans.get(request.scan_id)
             if scan is None:
@@ -2771,7 +2801,13 @@ def create_app(
 
             try:
                 import retrieval_export
-                out_dir = Path(request.output_dir).expanduser().resolve()
+                out_dir = dataset_output_destination(request.output_dir, request.output_folder_grant_id, scan["target_folders"], "fewshot_out")
+                if any((out_dir / directory).is_symlink() for directory in ("labels", "images")):
+                    raise ValueError("linked export directory")
+                if request.copy_images and any(
+                        (out_dir / "images" / Path(records_by_id[item_id]["image_path"]).name).is_symlink()
+                        for item_id in accepted_ids):
+                    raise ValueError("linked export image destination")
                 result = retrieval_export.export_retrieval(
                     records,
                     decisions,
@@ -2843,7 +2879,6 @@ def create_app(
         except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
             raise HTTPException(status_code=404, detail="找不到此樣本集或樣本集格式不相容") from exc
         target_folders = _resolve_nativeapp_folder_list(request.target_folders, request.folder_grant_ids)
-        [destination] = _resolve_nativeapp_folder_list([request.workspace_dir], [request.workspace_folder_grant_id])
         roots: list[Path] = []
         for value in target_folders:
             try:
@@ -2854,11 +2889,14 @@ def create_app(
                 raise HTTPException(status_code=422, detail="目標資料夾不存在或無法讀取")
             roots.append(root)
         try:
-            workspace_path = Path(destination).expanduser().resolve()
+            workspace_path = dataset_output_destination(request.workspace_dir, request.workspace_folder_grant_id, roots, "fewshot_watch")
             bank_path = Path(bank_dir).resolve()
             if (workspace_path == bank_path or workspace_path in bank_path.parents
                     or bank_path in workspace_path.parents):
                 raise ValueError("monitor workspace overlaps sample bank storage")
+            if any((workspace_path / filename).is_symlink()
+                   for filename in ("profile.yaml", "state.json", "queue.jsonl", "labels.jsonl", "runs", "lock")):
+                raise ValueError("linked monitor workspace artifact")
             with app.state.fewshot_lock:
                 prior_ids = [key for key, prior in app.state.fewshot_monitor_workspaces.items()
                              if prior["path"] == workspace_path]
@@ -3544,6 +3582,8 @@ def create_app(
         return {"name": name, "policy": result["best_policy"]}
 
     def execute_anomaly_model_job(job: _AnomalyModelJob, confirmed_objects: dict | None) -> None:
+        from react_anomaly import MissingYoloTrainingObjects
+
         try:
             with app.state.lock:
                 job.state, job.phase, job.message = "running", "building", "Preparing anomaly model"
@@ -3597,7 +3637,7 @@ def create_app(
             with app.state.lock:
                 job.state, job.phase, job.message = "failed", "failed", "模型建立失敗"
                 job.error = {
-                    "code": "ANOMALY_MODEL_INVALID",
+                    "code": "ANOMALY_MISSING_YOLO" if isinstance(exc, MissingYoloTrainingObjects) else "ANOMALY_MODEL_INVALID",
                     "message": message[:500],
                     "request_id": job.job_id,
                 }
@@ -3935,7 +3975,7 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail="A、B 和目前人工確認結果必須來自相同的目標資料夾。") from exc
 
-    def anomaly_selection_targets(request: AnomalySelectionRequest) -> list[Path]:
+    def anomaly_selection_targets(request: AnomalySelectionSources) -> list[Path]:
         folders = _resolve_nativeapp_folder_list(request.target_folders, request.folder_grant_ids)
         targets = list(dict.fromkeys(Path(folder).expanduser().resolve() for folder in folders))
         if any(not path.is_dir() for path in targets):
@@ -4191,6 +4231,7 @@ def create_app(
                 "batch_id": job.job_id, "objective": result["objective"], "done": bool(result["done"]),
                 "images_processed": result["images_processed"], "images_total": result["images_total"],
                 "objects_scored": result["objects_scored"], "candidates": public_anomaly_selection(records),
+                "diversity_applied": bool(result.get("diversity_applied")),
                 "skipped_count": len(result.get("skipped") or []),
             }
 
@@ -4247,8 +4288,7 @@ def create_app(
                 "index": index, "filename": path.name, "path": str(path), "image_path": str(path),
                 "sha256": digest, "source": "anomaly", "source_run_id": batch_id,
                 "label": row.get("label") or "", "split": "", "score": float(row.get("score") or 0.0),
-                "reason": str(row.get("reason") or "分批掃描候選，待人工覆核"), "level": "object",
-                "bbox": [float(value) for value in row["bbox"]], "obj_index": int(row["obj_index"]),
+                "reason": str(row.get("reason") or "分批掃描候選，待人工覆核"), "level": "image",
             })
         try:
             added, skipped = app.state.curation_store.add(items)
@@ -4262,37 +4302,125 @@ def create_app(
             raise HTTPException(status_code=404, detail="找不到已開啟的監看工作區。")
         return workspace
 
-    def anomaly_monitor_status(workspace: dict) -> dict:
+    def anomaly_monitor_path(request: AnomalyMonitorLocation, targets: list[Path]) -> Path:
+        from object_eval import dataset_cache_dir
+        from react_anomaly import cache_root
+
+        folder = request.workspace_dir.strip()
+        if folder:
+            [location] = _resolve_nativeapp_folder_list([folder], [request.workspace_grant_id])
+            return Path(location).expanduser().resolve()
+        if request.workspace_grant_id:
+            raise HTTPException(status_code=422, detail="請選擇符合授權的監看工作區。")
+        destination = dataset_cache_dir(targets[0], "al_watch")
+        if destination.is_symlink() or destination.parent.is_symlink() or not destination.resolve().is_relative_to(cache_root()):
+            raise HTTPException(status_code=422, detail="本機快取的監看工作區位置無效。")
+        return destination.resolve()
+
+    def assert_anomaly_monitor_location(path: Path, targets: list[Path], model_dir: Path) -> None:
         import al_workspace
 
-        records = al_workspace.read_queue(workspace["path"])
-        labels = {str(label.get("id")): label for label in al_workspace.read_labels(workspace["path"])}
+        sources = [*targets, model_dir.resolve()]
+        if any(path.is_relative_to(source) or source.is_relative_to(path) for source in sources):
+            raise ValueError("monitor workspace overlaps a selected source")
+        al_workspace.assert_safe_workspace(path, sources)
+        for filename in ("profile.yaml", "reference.npy", "queue.jsonl", "labels.jsonl", "state.json", "runs", "al_batch_ck", "lock"):
+            if (path / filename).is_symlink():
+                raise ValueError("monitor workspace artifacts cannot be symbolic links")
+
+    def anomaly_monitor_profile(workspace: dict) -> dict:
+        import al_workspace
+
+        path = workspace["path"]
+        targets = workspace["targets"]
+        model_dir = workspace["model_dir"]
+        assert_anomaly_monitor_location(path, targets, model_dir)
+        profile_path = path / "profile.yaml"
+        if not profile_path.is_file():
+            raise FileNotFoundError("monitor profile does not exist")
+        profile = al_workspace.load_profile(path)
+        folders = profile["watch_folders"]
+        if not isinstance(folders, list) or len(folders) != len(targets) or {Path(folder).resolve() for folder in folders} != set(targets):
+            raise ValueError("monitor profile paths differ from the selected targets")
+        profile_model_path = Path(profile["model_dir"]).resolve()
+        profile_model_digest = hashlib.sha256(os.fsencode(profile_model_path)).hexdigest()
+        if profile_model_path != model_dir.resolve() and profile_model_digest != workspace.get("legacy_model_path_sha256"):
+            raise ValueError("monitor profile model differs from the selected model")
+        objective = profile["objective"]
+        if objective not in ("novelty", "uncertain", "confusion", "similar"):
+            raise ValueError("unsupported anomaly monitor objective")
+        if type(profile["k"]) is not int or not 1 <= profile["k"] <= 500:
+            raise ValueError("unsupported anomaly monitor queue size")
+        if objective == "similar" and (profile["reference_vector_file"] != "reference.npy" or not (path / "reference.npy").is_file()):
+            raise ValueError("reference vector must be stored inside the selected workspace")
+        return profile
+
+    def anomaly_monitor_status(workspace: dict) -> dict:
+        import al_service
+        import al_workspace
+
+        path = workspace["path"]
+        records = al_workspace.read_queue(path)
+        labels = {str(label.get("id")): label for label in al_workspace.read_labels(path)}
         items = [{**item, "human_decision": labels.get(item["item_id"], {}).get("decision")}
                  for item in public_anomaly_selection(records)]
-        return {"workspace_id": workspace["id"], "objective": workspace["objective"], "items": items}
+        status = al_service.status(path)
+        last_run = status["last_run"]
+        return {
+            "workspace_id": workspace["id"], "objective": workspace["objective"], "k": workspace["k"],
+            "locked": status["locked"], "items": items,
+            "last_run": {key: last_run.get(key) for key in ("run_id", "new", "changed", "deleted", "objects_scored", "queue_len")}
+            if isinstance(last_run, dict) else None,
+        }
+
+    def register_anomaly_monitor(workspace: dict, profile: dict) -> dict:
+        path = workspace["path"]
+        workspace_id = next((key for key, item in app.state.anomaly_monitor_workspaces.items() if item["path"] == path), uuid.uuid4().hex)
+        workspace.update(id=workspace_id, objective=profile["objective"], k=profile["k"])
+        app.state.anomaly_monitor_workspaces[workspace_id] = workspace
+        return anomaly_monitor_status(workspace)
+
+    @app.post("/api/v1/anomaly/monitors/open")
+    def open_anomaly_monitor(request: AnomalyMonitorLocation) -> dict:
+        from react_anomaly import saved_anomaly_model_dir
+        import yaml
+
+        targets = anomaly_selection_targets(request)
+        path = anomaly_monitor_path(request, targets)
+        with app.state.lock:
+            model_id = app.state.current_anomaly_model_id
+            if not model_id:
+                raise HTTPException(status_code=409, detail="請先建立或載入瑕疵偵測模型。")
+            bundle = app.state.anomaly_models[model_id]
+            workspace = {
+                "path": path, "targets": targets, "model_dir": saved_anomaly_model_dir(model_id),
+                "legacy_model_path_sha256": bundle.get("_legacy_model_path_sha256"),
+            }
+            try:
+                profile = anomaly_monitor_profile(workspace)
+            except FileNotFoundError:
+                return {"monitor": None}
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError) as exc:
+                raise HTTPException(status_code=422, detail="無法讀回監看設定，請確認資料夾與目前來源及模型相符。") from exc
+            return {"monitor": register_anomaly_monitor(workspace, profile)}
 
     @app.post("/api/v1/anomaly/monitors", status_code=201)
     def initialize_anomaly_monitor(request: AnomalyMonitorRequest) -> dict:
         import al_service
-        import al_workspace
 
         targets = anomaly_selection_targets(request)
-        [location] = _resolve_nativeapp_folder_list([request.workspace_dir], [request.workspace_grant_id])
-        path = Path(location).expanduser().resolve()
+        path = anomaly_monitor_path(request, targets)
         with app.state.lock:
             if has_active_job():
                 raise HTTPException(status_code=409, detail="請先完成目前的分析工作。")
             model_dir, reference = anomaly_selection_setup(request, targets)
             try:
-                al_workspace.assert_safe_workspace(path, [*targets, model_dir])
-                al_service.init_workspace(path, name=targets[0].name, watch_folders=targets, model_dir=model_dir,
-                                          objective=request.objective, k=request.k, reference_vector=reference)
+                assert_anomaly_monitor_location(path, targets, model_dir)
+                profile = al_service.init_workspace(path, name=targets[0].name, watch_folders=targets, model_dir=model_dir,
+                                                    objective=request.objective, k=request.k, reference_vector=reference)
             except (OSError, ValueError) as exc:
                 raise HTTPException(status_code=422, detail="無法初始化監看工作區，請選擇來源以外的可寫入位置。") from exc
-            workspace_id = next((key for key, item in app.state.anomaly_monitor_workspaces.items() if item["path"] == path), uuid.uuid4().hex)
-            workspace = {"id": workspace_id, "path": path, "targets": targets, "objective": request.objective, "model_dir": model_dir}
-            app.state.anomaly_monitor_workspaces[workspace_id] = workspace
-        return anomaly_monitor_status(workspace)
+            return register_anomaly_monitor({"path": path, "targets": targets, "model_dir": model_dir}, profile)
 
     @app.get("/api/v1/anomaly/monitors/{workspace_id}")
     def get_anomaly_monitor(workspace_id: str) -> dict:
@@ -4301,24 +4429,15 @@ def create_app(
     @app.post("/api/v1/anomaly/monitors/{workspace_id}/scan", status_code=202)
     def scan_anomaly_monitor(workspace_id: str) -> dict:
         import al_service
-        import al_workspace
-
         workspace = anomaly_monitor(workspace_id)
         with app.state.lock:
             job = reserve_anomaly_selection()
 
         def operation(progress: Callable) -> dict:
-            if (workspace["path"] / "profile.yaml").is_symlink():
-                raise ValueError("monitor profile must be stored inside the selected workspace")
-            profile = al_workspace.load_profile(workspace["path"])
-            if ([Path(path).resolve() for path in profile["watch_folders"]] != workspace["targets"]
-                    or Path(profile["model_dir"]).resolve() != workspace["model_dir"].resolve()
-                    or profile.get("objective") != workspace["objective"]):
-                raise ValueError("monitor profile paths differ from the selected workspace")
-            if profile.get("objective") == "similar" and (profile.get("reference_vector_file") != "reference.npy"
-                    or (workspace["path"] / "reference.npy").is_symlink()):
-                raise ValueError("reference vector must be stored inside the selected workspace")
-            result = al_service.run_once(workspace["path"], progress=progress)
+            profile = anomaly_monitor_profile(workspace)
+            if profile["objective"] != workspace["objective"] or profile["k"] != workspace["k"]:
+                raise ValueError("monitor profile settings were updated; reopen the workspace")
+            result = al_service.run_once(workspace["path"], progress=progress, profile={**profile, "model_dir": str(workspace["model_dir"])})
             if result.get("status") != "ok":
                 raise ValueError("monitor scan did not complete")
             return anomaly_monitor_status(workspace)
@@ -4350,8 +4469,9 @@ def create_app(
         profile = anomaly_monitor(workspace_id)["path"] / "profile.yaml"
         if not profile.is_file() or profile.is_symlink():
             raise HTTPException(status_code=404, detail="找不到監看設定。")
-        return Response(content=profile.read_bytes(), media_type="application/yaml", headers={
-            "Content-Disposition": 'attachment; filename="anomaly-monitor-profile.yaml"', "Cache-Control": "no-store",
+        filename = urllib.parse.quote(f"al_profile_{profile.parent.name}.yaml", safe="")
+        return Response(content=profile.read_bytes(), media_type="text/yaml", headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{filename}", "Cache-Control": "no-store",
         })
 
     def anomaly_prelabel_state(run_id: str, expected_revision: int) -> dict:
@@ -4479,10 +4599,6 @@ def create_app(
     def export_anomaly_prelabels(
         run_id: str, request: AnomalyPrelabelExportRequest,
     ) -> dict:
-        output_dir = _resolve_nativeapp_folder_list(
-            [request.output_dir], [request.output_folder_grant_id],
-        )[0]
-        request = request.model_copy(update={"output_dir": output_dir})
         state = anomaly_prelabel_state(run_id, request.expected_revision)
         decisions = anomaly_prelabel_decisions(state, request)
         try:
@@ -4509,8 +4625,11 @@ def create_app(
                     "request_id": uuid.uuid4().hex,
                 })
             try:
+                output_dir = dataset_output_destination(
+                    request.output_dir, request.output_folder_grant_id, state["source_dirs"], "prelabel_out",
+                )
                 result = _prelabel.export_prelabels(
-                    lines, request.output_dir, class_names=state["class_names"],
+                    lines, output_dir, class_names=state["class_names"],
                     source_dirs=state["source_dirs"],
                 )
             except ValueError as exc:
@@ -4573,14 +4692,15 @@ def create_app(
             records = run["records"]
             labels = np.asarray(run["labels"], dtype=object)
             scores = np.asarray(run["scores"], dtype=float)
+            indices = np.flatnonzero(labels == "bad").tolist() if request.indices == "all_bad" else request.indices
             if any(index < 0 or index >= len(records) or index >= len(labels) or index >= len(scores)
-                   for index in request.indices):
+                   for index in indices):
                 raise HTTPException(status_code=422, detail={
                     "code": "INVALID_ANOMALY_RECORD_INDEX",
                     "message": "選取的異常候選不屬於目前這次評分結果。",
                     "request_id": uuid.uuid4().hex,
                 })
-            if any(labels[index] != "bad" for index in request.indices):
+            if any(labels[index] != "bad" for index in indices):
                 raise HTTPException(status_code=422, detail={
                     "code": "ANOMALY_CANDIDATE_NOT_BAD",
                     "message": "只能將目前判為異常候選的物件加入策展清單；請重新整理分數清單。",
@@ -4588,7 +4708,7 @@ def create_app(
                 })
 
             entries = []
-            for index in dict.fromkeys(request.indices):
+            for index in dict.fromkeys(indices):
                 record = records[index]
                 try:
                     path = Path(record["image_path"]).expanduser().resolve(strict=True)
@@ -4634,6 +4754,7 @@ def create_app(
             "skipped": skipped,
             "items": [public_curation_item(item) for item in items],
             "total": len(items),
+            "anomaly_originals": len({item["path"] for item in items if item.get("source") == "anomaly"}),
         }
 
     def crop_anomaly_record(run: dict, index: int):
@@ -4808,6 +4929,7 @@ def create_app(
             folder = Path(path).expanduser().resolve(strict=True)
             bundle = load_legacy_bundle(folder)
             bundle["_selected_folders"] = [str(folder)]
+            bundle["_legacy_model_path_sha256"] = hashlib.sha256(os.fsencode(folder)).hexdigest()
             model_id = "am_" + uuid.uuid4().hex[:16]
             with app.state.lock:
                 if has_active_job():
@@ -6573,7 +6695,7 @@ def create_app(
         return {"centers": centers, "drilldown_points": drilldown_points}
 
     @app.get("/api/v1/comparisons/{run_id}/images/{side}/{index}")
-    def get_comparison_image(run_id: str, side: str, index: int) -> Response:
+    def get_comparison_image(run_id: str, side: str, index: int, crop: bool = False) -> Response:
         if side not in {"a", "b"}:
             raise HTTPException(status_code=404, detail="Image not found")
         with app.state.lock:
@@ -6584,6 +6706,15 @@ def create_app(
             if index < 0 or index >= len(paths):
                 raise HTTPException(status_code=404, detail="Image not found")
             path = paths[index]
+            bbox = comparison[f"records_{side}"][index]["bbox"] if crop else None
+            policy = comparison.get("policy")
+        if crop:
+            if bbox is None or policy is None:
+                raise HTTPException(status_code=404, detail="Object crop not found")
+            content = legacy_object_crop_jpeg(safe_open_image(path), bbox, policy["pad"])
+            if content is None:
+                raise HTTPException(status_code=404, detail="Object crop is no longer available")
+            return Response(content=content, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
         try:
             content = path.read_bytes()
         except OSError as exc:
@@ -6619,10 +6750,10 @@ def create_app(
             run = app.state.runs.get(run_id)
             if run is None:
                 raise HTTPException(status_code=404, detail="Run not found")
-            if run.get("mode") != "detector" or run.get("unit") != "image":
+            if run.get("mode") != "detector":
                 raise HTTPException(
                     status_code=409,
-                    detail="Annotation overlay requires detector whole-image mode",
+                    detail="Annotation overlay requires a detector run",
                 )
             paths: list[Path] = run["image_paths"]
             if index < 0 or index >= len(paths):
@@ -6639,6 +6770,20 @@ def create_app(
             media_type="image/png",
             headers={"Cache-Control": "no-store"},
         )
+
+    @app.get("/api/v1/runs/{run_id}/images/{index}/crop")
+    def get_run_object_crop(run_id: str, index: int) -> Response:
+        with app.state.lock:
+            run = app.state.runs.get(run_id)
+            if run is None or run.get("unit") != "object" or not 0 <= index < len(run["records"]):
+                raise HTTPException(status_code=404, detail="找不到指定的裁切物件")
+            record = run["records"][index]
+            path = run["image_paths"][index]
+            pad = float((run.get("object_policy") or {}).get("pad", 0.12))
+        content = legacy_object_crop_jpeg(safe_open_image(path), record["bbox"], pad)
+        if content is None:
+            raise HTTPException(status_code=404, detail="原始影像已無法讀取")
+        return Response(content=content, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
     @app.get("/api/v1/jobs/{job_id}")
     def get_job(job_id: str) -> dict:
@@ -6668,7 +6813,7 @@ def create_app(
                 raise HTTPException(status_code=404, detail="Run not found")
             return {
                 key: value for key, value in run.items()
-                if key not in {"image_paths", "_raw_embeddings", "_phashes", "_source_sha256"}
+                if key not in {"image_paths", "_raw_embeddings", "_phashes", "_source_sha256", "_record_manifests"}
             }
 
     def class_similarity_job_view(job: _ClassSimilarityJob) -> dict:
@@ -7482,7 +7627,7 @@ def create_app(
             parsed_resolution = int(resolution)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail="Unsupported classifier head resolution") from exc
-        if parsed_resolution not in {224, 336, 448}:
+        if parsed_resolution not in {168, 196, 224, 280, 336, 392, 448}:
             raise HTTPException(status_code=422, detail="Unsupported classifier head resolution")
         return diagnostic_head_state(context_id, current_run_id, parsed_resolution)
 
@@ -7720,7 +7865,16 @@ def create_app(
             expected_hash = context.get("source_sha256")
             run_snapshot = dict(run)
 
-        if head_entry is None:
+        unit = str(context.get("unit") or "image")
+        embedding_scope = "object_crop" if unit == "object" else "whole_image"
+        scope = request.scope or embedding_scope
+        if (scope == "object_crop" and unit != "object") or (request.method == "gradcam" and scope != embedding_scope):
+            raise HTTPException(status_code=422, detail={
+                "code": "INCOMPATIBLE_DIAGNOSTIC_SCOPE",
+                "message": "This analysis scope does not match the selected record or classifier head.",
+                "request_id": uuid.uuid4().hex,
+            })
+        if request.method == "gradcam" and head_entry is None:
             raise HTTPException(status_code=409, detail={
                 "code": "DIAGNOSTIC_HEAD_NOT_READY",
                 "message": "Prepare the exact-resolution classifier head before running an explanation.",
@@ -7731,21 +7885,22 @@ def create_app(
             if image is None:
                 raise ValueError("The selected source image cannot be read.")
             original_size = image.size
-            unit = str(context.get("unit") or "image")
             policy = dict(run_snapshot.get("object_policy") or {})
-            scope = "whole_image"
+            compatible_head = head_entry if scope == embedding_scope else None
+            pooling = str(policy.get("head") or "cls") if scope == "object_crop" else "cls"
+            if compatible_head is not None:
+                pooling = str(compatible_head["pooling"])
             crop_bbox_px = None
             pad = None
             input_image = image
             keep_aspect = False
-            if unit == "object":
+            if scope == "object_crop":
                 bbox = context.get("bbox")
                 if not isinstance(bbox, (tuple, list)) or len(bbox) != 4:
                     raise ValueError("The selected object has no valid bounding box.")
                 from object_eval import _adaptive_pad_px
                 from interaction import bbox_to_pixels, crop_bbox
 
-                scope = "object_crop"
                 pad = float(policy.get("pad", 0.12))
                 pad_px = _adaptive_pad_px(bbox, *image.size, pad)
                 crop_bbox_px = bbox_to_pixels(*bbox, *image.size, pad_px=pad_px)
@@ -7757,13 +7912,14 @@ def create_app(
                 _resolve_checkpoint,
                 attention_map,
                 get_explainer,
-                max_norm,
+                checkpoint_identity,
             )
 
             checkpoint = _resolve_checkpoint(model_id, None)
             explainer, checkpoint = get_explainer(
-                model_id, checkpoint, head=str(head_entry["pooling"]),
+                model_id, checkpoint, head=pooling,
             )
+            checkpoint_id = checkpoint_identity(checkpoint)
             source_id = f"{expected_hash}:{record.get('obj_index', '')}"
             explain_request = ExplainRequest(
                 image=input_image,
@@ -7773,22 +7929,13 @@ def create_app(
                 checkpoint_path=checkpoint,
                 keep_aspect=keep_aspect,
                 target_res=resolution,
-                pooling=str(head_entry["pooling"]),
+                pooling=pooling,
                 method=request.attention_method,
                 head_index=request.head_index,
                 original_size=original_size,
                 crop_bbox_px=crop_bbox_px,
                 pad=pad,
             )
-            embeddings = np.asarray(head_entry["embeddings"], dtype=np.float32)
-            if record_index >= len(embeddings):
-                raise ValueError("The prepared head does not contain the selected record.")
-            from dino_head import predict_head
-
-            predicted, confidence, probabilities = predict_head(
-                head_entry["head"], embeddings[record_index:record_index + 1],
-            )
-            classes = [str(value) for value in head_entry["head"].get("classes", [])]
             payload = {
                 "status": "ready",
                 "run_id": context["run_id"],
@@ -7798,15 +7945,35 @@ def create_app(
                 "model_id": model_id,
                 "unit": unit,
                 "scope": scope,
-                "classes": classes,
-                "predicted_class": str(predicted[0]),
-                "predicted_probability": float(confidence[0]),
-                "class_probabilities": [
-                    {"class_name": name, "probability": float(probabilities[0][index])}
-                    for index, name in enumerate(classes)
-                ],
+                "embedding_scope": embedding_scope,
+                "preprocessing": {
+                    "original_size": list(original_size), "crop_bbox_px": crop_bbox_px,
+                    "keep_aspect": keep_aspect, "pad": pad, "pooling": pooling,
+                    "checkpoint_id": checkpoint_id,
+                },
+                "classes": [], "predicted_class": None, "predicted_probability": None,
+                "class_probabilities": [],
                 "warning": "Patch evidence is a coarse model explanation, not a defect mask or pixel-accurate localization.",
             }
+            if compatible_head is not None:
+                stored_head = compatible_head["head"]
+                provenance = stored_head.get("explain_provenance") or {}
+                if request.method == "gradcam" or provenance.get("checkpoint_id") == checkpoint_id:
+                    from dino_head import predict_head
+
+                    embeddings = np.asarray(compatible_head["embeddings"], dtype=np.float32)
+                    if record_index >= len(embeddings):
+                        raise ValueError("The prepared head does not contain the selected record.")
+                    predicted, confidence, probabilities = predict_head(stored_head, embeddings[record_index:record_index + 1])
+                    classes = [str(value) for value in stored_head.get("classes", [])]
+                    payload.update({
+                        "classes": classes, "predicted_class": str(predicted[0]),
+                        "predicted_probability": float(confidence[0]),
+                        "class_probabilities": [
+                            {"class_name": name, "probability": float(probabilities[0][index])}
+                            for index, name in enumerate(classes)
+                        ],
+                    })
             if request.method == "attention":
                 result = attention_map(
                     explain_request,
@@ -7828,7 +7995,7 @@ def create_app(
 
                 result = token_gradcam_map(
                     explain_request,
-                    head_entry["head"],
+                    compatible_head["head"],
                     target_class=request.target_class,
                     explainer=explainer,
                 )
@@ -7866,21 +8033,27 @@ def create_app(
             from explanation_render import export_png_bytes, render_overlay
 
             signed_view = request.method == "gradcam" and request.display_mode == "signed"
+            cmap = "blue_white_red" if request.method == "gradcam" else "viridis"
             overlay = render_overlay(
                 result.input_image,
                 display_scores,
                 alpha=0.45,
-                cmap="blue_white_red" if request.method == "gradcam" else "viridis",
+                cmap=cmap,
                 signed=signed_view,
             )
+            full_strength = render_overlay(result.input_image, display_scores, alpha=1.0, cmap=cmap, signed=signed_view)
             payload.update({
                 "source_sha256": expected_hash,
+                "input_size": list(result.input_image.size),
+                "timing_s": getattr(result, "timing_s", None),
+                "cls_mass": getattr(result, "cls_mass", None),
                 "model_input_png_base64": base64.b64encode(
                     export_png_bytes(result.input_image)
                 ).decode("ascii"),
                 "overlay_png_base64": base64.b64encode(
                     export_png_bytes(overlay)
                 ).decode("ascii"),
+                "overlay_full_strength_png_base64": base64.b64encode(export_png_bytes(full_strength)).decode("ascii"),
             })
             try:
                 source_is_current = (
@@ -7909,7 +8082,8 @@ def create_app(
         except Exception as exc:
             logger.exception("LV diagnostics explanation failed")
             code = "DIAGNOSTIC_EXPLANATION_FAILED"
-            message = "The explanation could not be generated. Check the exact-resolution head and local DINO model, then retry."
+            message = ("The explanation could not be generated. Check the exact-resolution head and local DINO model, then retry."
+                       if request.method == "gradcam" else "Attention could not be generated. Check the installed local DINO model, then retry.")
             if isinstance(exc, ValueError) and str(exc) and not any(
                 token in str(exc).lower() for token in ("path", "directory", "checkpoint")
             ):
@@ -7931,16 +8105,46 @@ def create_app(
     def public_curation_item(item: dict) -> dict:
         return {key: value for key, value in item.items() if key not in {"path", "image_path"}}
 
-    def curation_snapshot() -> list[dict]:
+    def curation_snapshot(source: str = "all", *, original_images: bool = False) -> list[dict]:
         try:
-            return app.state.curation_store.list_items()
+            items = app.state.curation_store.list_items()
         except CurationStoreError as exc:
             raise curation_store_error() from exc
+        if source != "all":
+            items = [item for item in items if (item.get("source") or "manual") == source]
+        if original_images:
+            by_path: dict[str, dict] = {}
+            for item in items:
+                path = item.get("image_path") or item["path"]
+                by_path.setdefault(path, {**item, "path": path})
+            return list(by_path.values())
+        return items
 
     @app.get("/api/v1/curation/items")
-    def get_curation_items() -> dict:
-        items = curation_snapshot()
+    def get_curation_items(source: str = "all", original_images: bool = False) -> dict:
+        items = curation_snapshot(source, original_images=original_images)
         return {"items": [public_curation_item(item) for item in items], "total": len(items)}
+
+    @app.get("/api/v1/runs/{run_id}/images/{index}/details")
+    def get_run_image_details(run_id: str, index: int) -> dict:
+        with app.state.lock:
+            run = app.state.runs.get(run_id)
+            if run is None or not 0 <= index < len(run["records"]):
+                raise HTTPException(status_code=404, detail="Image not found")
+            curation_id = curation_item_id({
+                "path": run["image_paths"][index],
+                "level": run.get("unit", "image"),
+                "obj_index": run["records"][index].get("obj_index"),
+            })
+            entries = run.get("_record_manifests", [])
+            entry = entries[index] if index < len(entries) else None
+        items = curation_snapshot()
+        return {
+            "curation_id": curation_id,
+            "in_curation": any(item["id"] == curation_id for item in items),
+            "manifest": {key: entry.get(key) for key in ("sha256", "phash", "size", "captured_at", "embedding_refs")}
+            if entry is not None else None,
+        }
 
     def current_journal_run(run_id: str) -> tuple[list[dict], list[str], list[Path]]:
         run = app.state.runs.get(run_id)
@@ -8387,22 +8591,48 @@ def create_app(
             "advice": _probe_eval.plateau_advice(xs, ys),
         }
 
+    def labeling_feedback_status(row: dict, rounds: list[dict]) -> str:
+        import labeling_handoff as _labeling_handoff
+
+        status = row.get("status") or _labeling_handoff.STATUS_SENT
+        # Annotation also marks its own export as read_back in the shared registry.
+        # LV's timestamp, applied identities and legacy round entries record actual read-back.
+        total = int(row.get("n_total") or 0)
+        applied = row.get("applied_shas") or []
+        if row.get("read_back_at") or (total > 0 and len(applied) >= total):
+            return _labeling_handoff.STATUS_READ
+        if "applied_shas" not in row and total > 0 and any(
+            entry.get("batch_id") == row["handoff_id"] and int(entry.get("n_labeled") or 0) >= total
+            for round_row in rounds for entry in round_row.get("readbacks", [])
+        ):
+            return _labeling_handoff.STATUS_READ
+        if status != _labeling_handoff.STATUS_READ:
+            return status
+        # Keep archived batches readable for round recovery when their source has been removed.
+        directory = row.get("dir")
+        if directory and (Path(directory) / _labeling_handoff.HANDOFF_SPEC_NAME).is_file():
+            return "exported"
+        return status
+
     @app.get("/api/v1/labeling/handoffs")
     def get_labeling_handoffs() -> dict:
         import labeling_handoff as _labeling_handoff
         import round_ledger as _round_ledger
 
         with app.state.lock:
-            rows = _labeling_handoff.list_pending()
-            bucket = {batch["batch_id"] for round_row in _round_ledger.load_rounds() for batch in round_row["batches"]}
-        return {"items": [
-            {
-                **{key: row.get(key) for key in ("handoff_id", "source", "task", "created_at", "status", "n_total", "n_annotated")},
-                "can_recover_round": row["handoff_id"] not in bucket and bool(
-                    row.get("orphan_readback") or row.get("status") == _labeling_handoff.STATUS_READ),
-            }
-            for row in rows
-        ]}
+            rounds = _round_ledger.load_rounds()
+            bucket = {batch["batch_id"] for round_row in rounds for batch in round_row["batches"]}
+            items = []
+            for row in _labeling_handoff.list_pending():
+                status = labeling_feedback_status(row, rounds)
+                items.append({
+                    **{key: row.get(key) for key in ("handoff_id", "source", "task", "created_at", "n_total", "n_annotated")},
+                    "status": status,
+                    "n_applied": len(row.get("applied_shas") or []),
+                    "can_recover_round": row["handoff_id"] not in bucket and bool(
+                        row.get("orphan_readback") or status == _labeling_handoff.STATUS_READ),
+                })
+        return {"items": items}
 
     @app.post("/api/v1/labeling/handoffs/{handoff_id}/recover-round")
     def recover_labeling_round(handoff_id: str) -> dict:
@@ -8412,7 +8642,8 @@ def create_app(
         import round_ledger as _round_ledger
 
         with app.state.lock:
-            existing = next((row["round_id"] for row in _round_ledger.load_rounds()
+            rounds = _round_ledger.load_rounds()
+            existing = next((row["round_id"] for row in rounds
                              if any(batch["batch_id"] == handoff_id for batch in row["batches"])), None)
             if existing is not None:
                 return {"round_id": existing, "created": False}
@@ -8421,7 +8652,7 @@ def create_app(
                 raise HTTPException(status_code=404, detail="找不到這個標註批次。")
             summary = row.get("orphan_readback")
             if not isinstance(summary, dict):
-                if row.get("status") != _labeling_handoff.STATUS_READ:
+                if labeling_feedback_status(row, rounds) != _labeling_handoff.STATUS_READ:
                     raise HTTPException(status_code=409, detail="請先套用此批次的標註回饋。")
                 changes = [event for event in _readback_store.load_changelog() if event.get("batch_id") == handoff_id]
                 summary = {
@@ -8459,7 +8690,8 @@ def create_app(
                     "message": "The selected Labeling handoff could not be found.",
                     "request_id": uuid.uuid4().hex,
                 })
-            if row.get("status") == _labeling_handoff.STATUS_READ:
+            rounds = _round_ledger.load_rounds()
+            if labeling_feedback_status(row, rounds) == _labeling_handoff.STATUS_READ:
                 raise HTTPException(status_code=409, detail={
                     "code": "LABELING_READBACK_ALREADY_APPLIED",
                     "message": "This Labeling handoff has already been fully applied.",
@@ -8556,11 +8788,9 @@ def create_app(
                 "n_changed": len(changes),
                 "changed_by_class": dict(Counter(change["new_label"] for change in changes)),
             }
-            matching_round = next((round_row["round_id"] for round_row in _round_ledger.load_rounds()
+            matching_round = next((round_row["round_id"] for round_row in rounds
                                    if any(batch.get("batch_id") == handoff_id
                                           for batch in round_row.get("batches", []))), None)
-            if matching_round:
-                _round_ledger.record_readback(matching_round, summary)
 
             annotator = next((result.get("annotator") for result in matched_results.values()
                               if result.get("annotator")), "")
@@ -8575,6 +8805,8 @@ def create_app(
                 round_id=matching_round or "",
                 annotator=annotator,
             )
+            if matching_round:
+                _round_ledger.record_readback(matching_round, summary)
 
             changes_by_index = {change["lv_index"]: change for change in changes}
             for index, change in changes_by_index.items():
@@ -8668,12 +8900,7 @@ def create_app(
         """Translate the saved cart into the framework-free subset contract."""
         import export_subset as _export_subset
 
-        selected = curation_snapshot()
-        if source != "all":
-            selected = [
-                item for item in selected
-                if (item.get("source") or "manual") == source
-            ]
+        selected = curation_snapshot(source)
         if not selected:
             raise HTTPException(status_code=422, detail={
                 "code": "CURATION_SUBSET_EMPTY",
@@ -9148,29 +9375,30 @@ def create_app(
         return Response(content=content, media_type=media_type, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/v1/curation.csv")
-    def export_curation_csv() -> Response:
-        items = curation_snapshot()
+    def export_curation_csv(source: str = "all") -> Response:
+        items = curation_snapshot(source)
         content = snapshots_to_csv(items).encode("utf-8")
         return Response(content=content, media_type="text/csv; charset=utf-8",
                         headers={"Content-Disposition": 'attachment; filename="curation_cart.csv"'})
 
     @app.get("/api/v1/curation.json")
-    def export_curation_json() -> Response:
-        items = curation_snapshot()
+    def export_curation_json(source: str = "all") -> Response:
+        items = curation_snapshot(source)
         content = json.dumps(items, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
         return Response(content=content, media_type="application/json; charset=utf-8",
                         headers={"Content-Disposition": 'attachment; filename="curation_cart.json"'})
 
     @app.get("/api/v1/curation.zip")
-    def export_curation_zip() -> Response:
-        items = curation_snapshot()
+    def export_curation_zip(source: str = "all", original_images: bool = False) -> Response:
+        items = curation_snapshot(source, original_images=original_images)
         records = [
             {"path": Path(item["path"]), "label": item.get("label", ""), "split": item.get("split", "")}
             for item in items
         ]
         content = zip_selected_images(records, list(range(len(records))))
+        filename = "anomaly_subset.zip" if source == "anomaly" and original_images else "curation_cart_images.zip"
         return Response(content=content, media_type="application/zip",
-                        headers={"Content-Disposition": 'attachment; filename="curation_cart_images.zip"'})
+                        headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
     def live_ranking_data(run_id: str, model_id: str) -> tuple[dict, dict]:
         with app.state.lock:
@@ -9987,18 +10215,23 @@ def create_app(
                      if item["model_id"] == request.model_id and item["method"] == request.method), None)
         if view is None:
             raise HTTPException(status_code=404, detail="The requested projection is unavailable")
+        if request.confidence_min > request.confidence_max:
+            raise HTTPException(status_code=422, detail="信心區間下限不可高於上限。")
 
         view_points = [
             point for point in view["points"]
             if (request.label_filter is None or point["label"] == request.label_filter)
             and (request.split_filter is None or point["split"] == request.split_filter)
+            and (point.get("short_px") is None or point["short_px"] >= request.min_short_px)
+            and (point.get("score") is None or request.confidence_min <= point["score"] <= request.confidence_max)
         ]
         if not view_points:
             raise HTTPException(status_code=422, detail="No images match the current filters")
 
         cache_key = (
             run_id, request.model_id, request.method, request.k,
-            request.label_filter, request.split_filter,
+            request.label_filter, request.split_filter, request.min_short_px,
+            request.confidence_min, request.confidence_max,
         )
         with app.state.lock:
             base = app.state.block_cache.get(cache_key)

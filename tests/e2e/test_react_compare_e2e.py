@@ -77,7 +77,7 @@ def test_lv_web_02_img_01_react_compare_flow_with_local_worker(tmp_path: Path, m
 
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True)
-            page = browser.new_page()
+            page = browser.new_page(viewport={"width": 1280, "height": 900})
             page.goto(base_url, wait_until="networkidle")
             page.get_by_role("button", name="Compare").click()
             page.get_by_label("Comparison unit").select_option("whole")
@@ -86,10 +86,18 @@ def test_lv_web_02_img_01_react_compare_flow_with_local_worker(tmp_path: Path, m
             page.get_by_label("Image folder", exact=True).nth(1).fill(str(tmp_path / "b"))
             page.get_by_role("button", name="Add Folder B").click()
             page.get_by_label("Feature model").select_option("fixture-model")
+            setup = page.locator("#compare-setup")
+            results = page.locator("main.compare-results")
+            expect(setup).to_be_visible()
+            initial_width = results.bounding_box()["width"]
             page.get_by_role("button", name="Run comparison").click()
             expect(page.get_by_test_id("compare-job-status")).to_contain_text("Completed", timeout=60_000)
+            expect(setup).to_be_hidden()
+            expect(page.get_by_role("button", name="Show comparison setup")).to_have_attribute("aria-expanded", "false")
+            assert results.bounding_box()["width"] > initial_width + 100
             expect(page.get_by_role("heading", name="Overall image drift")).to_be_visible()
             expect(page.get_by_role("button", name="(全部影像)", exact=True)).to_be_visible()
+            expect(page.get_by_label("Comparison class", exact=True)).to_have_count(0)
             page.get_by_label("Comparison projection", exact=True).select_option("pca")
             plot_2d = page.get_by_test_id("comparison-plot-2d")
             comparison_points = plot_2d.get_by_test_id("comparison-point")
@@ -113,6 +121,31 @@ def test_lv_web_02_img_01_react_compare_flow_with_local_worker(tmp_path: Path, m
             expect(page.get_by_test_id("comparison-point")).to_have_count(8, timeout=60_000)
             expect(page.locator(".compare-gallery-grid img").first).to_be_visible()
 
+            page.get_by_role("button", name="Lasso", exact=True).click()
+            svg = plot_2d.locator("svg")
+            corners = svg.evaluate("""svg => {
+                svg.scrollIntoView({ block: 'center' });
+                const { width, height } = svg.viewBox.baseVal;
+                const transform = svg.getScreenCTM();
+                return [[5, 5], [width-5, 5], [width-5, height-5], [5, height-5], [5, 6]]
+                    .map(([x, y]) => { const p = new DOMPoint(x, y).matrixTransform(transform); return [p.x, p.y]; });
+            }""")
+            page.mouse.move(*corners[0])
+            page.mouse.down()
+            for corner in corners[1:]:
+                page.mouse.move(*corner, steps=4)
+            expect(svg.locator("polygon.selection-box")).to_be_visible()
+            page.mouse.up()
+            expect(page.get_by_role("heading", name="Selected records (8)")).to_be_visible()
+            legend = page.get_by_role("list", name="Comparison plot legend")
+            legend.get_by_role("button", name="Hide all groups").click()
+            expect(comparison_points).to_have_count(0)
+            expect(page.get_by_role("heading", name="Selected records (8)")).to_be_visible()
+            legend.get_by_role("button", name="a", exact=True).click()
+            expect(comparison_points).to_have_count(4)
+            legend.get_by_role("button", name="Show all groups").click()
+            expect(comparison_points).to_have_count(8)
+
             page.set_viewport_size({"width": 768, "height": 1000})
             page.wait_for_function("""() => {
                 const svg = document.querySelector('[data-testid="comparison-plot-2d"] svg');
@@ -125,6 +158,7 @@ def test_lv_web_02_img_01_react_compare_flow_with_local_worker(tmp_path: Path, m
             page.get_by_role("button", name="3D", exact=True).click()
             plot_3d = page.get_by_test_id("comparison-plot-3d")
             expect(plot_3d.get_by_test_id("comparison-point")).to_have_count(8, timeout=60_000)
+            expect(page.get_by_test_id("comparison-block-plot-2d")).to_be_visible()
             block_count = page.get_by_role("slider", name="Number of blocks")
             expect(block_count).to_have_attribute("max", "8")
             with page.expect_response(
@@ -135,7 +169,9 @@ def test_lv_web_02_img_01_react_compare_flow_with_local_worker(tmp_path: Path, m
                 block_count.press("Home")
             layout = layout_response.value.json()
             assert sum(center["count"] for center in layout["centers"]) == 8
-            block = max(layout["centers"], key=lambda center: center["count"])
+            first_block = layout["centers"][0]["block_id"]
+            expect(page.get_by_label("Block to inspect")).to_have_value(str(first_block))
+            block = max(layout["centers"][1:], key=lambda center: center["count"])
             page.wait_for_function(
                 """expected => {
                     const plot = document.querySelector('[data-testid="comparison-plot-3d"] .js-plotly-plot');
@@ -166,9 +202,58 @@ def test_lv_web_02_img_01_react_compare_flow_with_local_worker(tmp_path: Path, m
             expect(block_points.first).to_have_attribute("aria-pressed", "true")
             expect(page.get_by_test_id("comparison-focused-record")).to_contain_text(members[0]["filename"])
 
+            page.get_by_role("button", name="2D", exact=True).click()
+            for side in ("a", "b"):
+                for index in range(4, 16):
+                    Image.new("RGB", (48, 48), (index * 8, 140 if side == "a" else 60, 80)).save(
+                        tmp_path / side / f"{side}-{index}.png",
+                    )
+            page.get_by_role("button", name="Show comparison setup").click()
+            page.get_by_role("button", name="Run comparison").click()
+            expect(page.locator(".compare-gallery.a img")).to_have_count(12)
+            expect(page.locator(".compare-gallery.b img")).to_have_count(12)
+            expect(page.get_by_test_id("comparison-point")).to_have_count(32)
+            expect(page.get_by_label("Comparison projection", exact=True)).to_have_value("pca")
+            navigation = page.get_by_role("navigation", name="LV tools")
+            navigation.get_by_role("button", name="Visualize", exact=True).click()
+            navigation.get_by_role("button", name="Compare", exact=True).click()
+            expect(setup).to_be_visible()
+            expect(page.get_by_test_id("comparison-point")).to_have_count(32)
             page.get_by_label("Comparison unit").select_option("object")
             expect(page.get_by_role("heading", name="Your comparison workspace is ready")).to_be_visible()
             expect(page.get_by_role("heading", name="Overall image drift")).to_have_count(0)
+
+            job_id = "staged-compare"
+            creation_url = "**/api/v1/compare/jobs"
+            status_url = f"{creation_url}/{job_id}"
+            pending_creation = []
+            pending_poll = []
+
+            def handle_job_status(route):
+                if route.request.method == "DELETE":
+                    route.fulfill(json={"job_id": job_id, "state": "cancelling"})
+                else:
+                    pending_poll.append(route)
+
+            page.route(creation_url, lambda route: pending_creation.append(route))
+            page.route(status_url, handle_job_status)
+            with page.expect_request(creation_url):
+                page.get_by_role("button", name="Run comparison").click()
+            expect(setup).to_be_visible()
+            with page.expect_request(status_url):
+                pending_creation.pop().fulfill(status=202, json={"job_id": job_id, "state": "queued"})
+            expect(setup).to_be_hidden()
+            status = page.get_by_test_id("compare-job-status")
+            expect(status).to_contain_text("Waiting to start")
+            page.get_by_role("button", name="Cancel comparison").click()
+            expect(status).to_contain_text("Cancellation requested")
+            pending_poll.pop().fulfill(json={
+                "job_id": job_id, "state": "cancelled", "phase": "cancelled", "message": "Cancelled",
+                "done": 0, "total": 0, "percent": 0, "run_id": None, "error": None, "can_cancel": False,
+            })
+            expect(status).to_contain_text("Cancelled")
+            expect(setup).to_be_visible()
+            expect(page.get_by_role("button", name="Run comparison")).to_be_enabled()
             browser.close()
     finally:
         server.should_exit = True
@@ -554,7 +639,6 @@ def test_lv_web_02_obj_01_real_dinov2_visible_streamlit_parity(tmp_path: Path, m
             comparison_results: list[dict] = []
             projection_results: list[dict] = []
             comparison_requests: list[dict] = []
-            visible_image_bodies: dict[str, bytes] = {}
 
             def capture_response(response):
                 if not response.ok:
@@ -565,9 +649,6 @@ def test_lv_web_02_obj_01_real_dinov2_visible_streamlit_parity(tmp_path: Path, m
                     comparison_results.append(response.json())
                 elif response.request.method == "POST" and path.endswith("/projections"):
                     projection_results.append(response.json())
-                elif "/api/v1/comparisons/" in path and "/images/" in path:
-                    image_parts = path.rsplit("/", 2)
-                    visible_image_bodies[f"{image_parts[-2]}/{image_parts[-1]}"] = response.body()
 
             page.on("response", capture_response)
             page.on("request", lambda request: comparison_requests.append(json.loads(request.post_data or "{}"))
@@ -580,6 +661,7 @@ def test_lv_web_02_obj_01_real_dinov2_visible_streamlit_parity(tmp_path: Path, m
             page.get_by_label("Image folder", exact=True).nth(1).fill(str(roots[1]))
             page.get_by_role("button", name="Add Folder B").click()
             page.get_by_label("Feature model").select_option("dinov2_vits14")
+            page.get_by_test_id("compare-object-settings").locator("summary").click()
             page.get_by_label("Object padding").fill("0.2")
             page.get_by_label("Object resolution").select_option("280")
             page.get_by_label("Object embedding head").select_option("meanpool")
@@ -644,8 +726,23 @@ def test_lv_web_02_obj_01_real_dinov2_visible_streamlit_parity(tmp_path: Path, m
                        for index, record in enumerate(result["records_a"]))
             public_payload = json.dumps({"comparison": result, "projection": projection})
             assert str(tmp_path) not in public_payload
-            assert "a/0" in visible_image_bodies
-            assert visible_image_bodies["a/0"] == sorted((roots[0] / "images").glob("*.png"))[0].read_bytes()
+            crop_gallery = page.get_by_role("group", name="Image previews")
+            expect(crop_gallery.get_by_role("button", name="Object crops")).to_have_attribute("aria-pressed", "true")
+            crop_image = page.locator(".compare-gallery.a .compare-gallery-grid img").first
+            crop_src = crop_image.get_attribute("src")
+            assert crop_src.startswith("/api/v1/comparisons/") and crop_src.endswith("/images/a/0?crop=1")
+            source_path = sorted((roots[0] / "images").glob("*.png"))[0]
+            with Image.open(source_path) as original, BytesIO() as expected_crop:
+                bbox = result["records_a"][0]["bbox"]
+                pad = _adaptive_pad_px(bbox, original.width, original.height, policy["pad"])
+                crop_bbox(original.convert("RGB"), *bbox, pad_px=pad).save(expected_crop, format="JPEG", quality=88)
+                response = page.request.get(base_url + crop_src)
+                assert response.headers["content-type"] == "image/jpeg"
+                assert response.body() == expected_crop.getvalue()
+            with page.expect_response(lambda response: response.ok and response.url.endswith("/images/a/0")) as original_image:
+                crop_gallery.get_by_role("button", name="Source images").click()
+                crop_image.scroll_into_view_if_needed()
+            assert original_image.value.body() == source_path.read_bytes()
             assert {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in source_files} == source_hashes
             browser.close()
     finally:
@@ -703,8 +800,16 @@ def test_lv_web_02_obj_01_react_object_compare_flow_with_local_worker(tmp_path: 
             page.get_by_label("Image folder", exact=True).nth(1).fill(str(roots[1]))
             page.get_by_role("button", name="Add Folder B").click()
             page.get_by_label("Feature model").select_option("fixture-model")
+            settings = page.get_by_test_id("compare-object-settings")
+            class_source = page.get_by_test_id("compare-class-source")
+            expect(settings.locator("summary")).to_be_visible()
+            expect(class_source.locator("summary")).to_be_visible()
+            expect(page.get_by_label("Object padding")).to_be_hidden()
+            expect(page.get_by_label("Class names override (optional)")).to_be_hidden()
+            settings.locator("summary").click()
             page.get_by_test_id("compare-retune").click()
             expect(page.get_by_test_id("compare-job-status")).to_contain_text("Tuning complete", timeout=20_000)
+            expect(page.locator("#compare-setup")).to_be_visible()
             expect(page.get_by_role("region", name="Object tuning results")).to_contain_text("smaller group (A)")
             expect(page.get_by_test_id("autotune-results").locator("tbody tr")).to_have_count(6)
             expect(page.get_by_role("heading", name="Drift by shared class")).to_have_count(0)
@@ -723,6 +828,7 @@ def test_lv_web_02_obj_01_react_object_compare_flow_with_local_worker(tmp_path: 
             first_point.focus()
             first_point.press("Enter")
             expect(page.get_by_test_id("comparison-focused-record")).to_be_visible()
+            page.get_by_role("button", name="Show comparison setup").click()
             page.get_by_label("Object padding").fill("0.2")
             page.get_by_label("Object resolution").select_option("280")
             page.get_by_label("Object embedding head").select_option("meanpool")
@@ -736,6 +842,7 @@ def test_lv_web_02_obj_01_react_object_compare_flow_with_local_worker(tmp_path: 
             page.get_by_label("Comparison projection", exact=True).select_option("pca")
             expect(page.get_by_test_id("comparison-point")).to_have_count(2, timeout=60_000)
             expect(page.locator(".compare-gallery-grid img")).to_have_count(2)
+            page.get_by_role("button", name="Source images", exact=True).click()
             expect(page.locator(".compare-image-canvas i")).to_have_count(2)
             first_point = page.get_by_test_id("comparison-point").nth(0)
             first_point.focus()
@@ -798,6 +905,8 @@ def test_lv_web_02_obj_01_no_shared_classes_shows_visible_error(tmp_path: Path, 
             expect(alert).to_contain_text("Groups A and B have no shared detection classes", timeout=60_000)
             expect(alert).to_contain_text("same classes.txt")
             expect(alert).not_to_contain_text(str(tmp_path))
+            expect(page.locator("#compare-setup")).to_be_visible()
+            expect(page.get_by_role("button", name="Run comparison")).to_be_enabled()
             expect(page.get_by_test_id("comparison-point")).to_have_count(0)
             expect(page.get_by_test_id("compare-policy")).to_have_count(0)
             browser.close()
@@ -906,8 +1015,8 @@ def test_lv_web_02_state_01_filters_reset_selection_and_compare_images_handoff_v
 
             expect(page.get_by_role("slider", name="Number of blocks")).to_have_count(0)
             block_to_inspect = page.get_by_label("Block to inspect")
-            expect(block_to_inspect.locator("option")).to_have_count(2)
-            block_to_inspect.select_option("0")
+            expect(block_to_inspect.locator("option")).to_have_count(1)
+            expect(block_to_inspect).to_have_value("0")
             expect(page.get_by_test_id("comparison-block-point")).to_have_count(3)
 
             page.get_by_role("button", name="2D", exact=True).click()
@@ -927,6 +1036,10 @@ def test_lv_web_02_state_01_filters_reset_selection_and_compare_images_handoff_v
             page.mouse.move(x1, y1, steps=10)
             page.mouse.up()
             expect(page.get_by_role("heading", name="Selected records (3)")).to_be_visible()
+            expect(page.locator(".compare-gallery.a img[src$='?crop=1']")).to_have_count(2)
+            crop_urls = page.locator(".compare-gallery.a img").evaluate_all("images => images.map(image => image.src)")
+            assert len(crop_urls) == len(set(crop_urls)) == 2
+            expect(page.get_by_test_id("add-comparison-selection-to-curation")).to_have_text("Add to Curation (2)")
             page.get_by_test_id("add-comparison-selection-to-curation").click()
             expect(page.locator(".alert-info")).to_contain_text(
                 "Added 2 image(s) to curation; skipped 0 duplicate(s)."

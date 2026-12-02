@@ -1935,7 +1935,7 @@ def test_case_lv_web_04_head_01_exact_resolution_head_build_and_reuse(
 def test_case_lv_web_04_expl_01_explicit_attention_and_signed_gradcam_evidence(
     classifier_fixture, monkeypatch, tmp_path
 ):
-    """Explanation is explicit, tied to the exact head, and never exposes paths or masks."""
+    """Attention is head-free, while Grad-CAM requires an exact compatible head."""
     import dino_explain
     import gradcam_explain
 
@@ -2004,10 +2004,14 @@ def test_case_lv_web_04_expl_01_explicit_attention_and_signed_gradcam_evidence(
             return vector
         return embed
 
+    def object_loader(_model, **_policy):
+        return lambda image: np.asarray(image).mean(axis=(0, 1)).astype(np.float32) / 255.0
+
     with _client(
         monkeypatch,
         tmp_path,
         diagnostic_model_loader=diagnostic_loader,
+        object_model_loader=object_loader,
     ) as client:
         job = _run(client, classifier_fixture["folders"])
         run_id = job["run_id"]
@@ -2020,9 +2024,16 @@ def test_case_lv_web_04_expl_01_explicit_attention_and_signed_gradcam_evidence(
             f"/api/v1/diagnostic-references/{context_id}/explanations",
             json={
                 "current_run_id": run_id, "resolution": 224,
-                "method": "attention",
+                "method": "gradcam",
             },
         )
+        headless = client.post(f"/api/v1/diagnostic-references/{context_id}/explanations", json={
+            "current_run_id": run_id, "resolution": 224, "method": "attention",
+        })
+        assert headless.status_code == 200, headless.text
+        assert headless.json()["predicted_class"] is None
+        assert headless.json()["class_probabilities"] == []
+        assert headless.json()["scope"] == "whole_image"
         head = client.post(
             f"/api/v1/diagnostic-references/{context_id}/heads",
             json={"current_run_id": run_id, "resolution": 224},
@@ -2058,6 +2069,45 @@ def test_case_lv_web_04_expl_01_explicit_attention_and_signed_gradcam_evidence(
         )
         source_after = hashlib.sha256(source_path.read_bytes()).hexdigest()
 
+        object_folder = tmp_path / "one-class-objects"
+        (object_folder / "images").mkdir(parents=True)
+        (object_folder / "labels").mkdir()
+        source = object_folder / "images" / "part.png"
+        Image.new("RGB", (80, 48), (40, 60, 80)).save(source)
+        source_bytes = source.read_bytes()
+        (object_folder / "labels" / "part.txt").write_text("0 0.3 0.5 0.25 0.5\n", encoding="utf-8")
+        object_run = _run_custom(client, {
+            "folders": [str(object_folder)], "mode": "detector", "unit": "object",
+            "model_ids": ["dinov2_vits14"], "methods": ["pca"], "class_names": ["part"],
+            "object_policy": {"pad": 0.2, "target_res": 280, "head": "meanpool"},
+        })
+        assert object_run["state"] == "completed", object_run
+        object_run_id = object_run["run_id"]
+        object_context = client.post("/api/v1/diagnostic-references", json={
+            "run_id": object_run_id, "record_index": 0, "model_id": "dinov2_vits14",
+        }).json()
+        object_url = f"/api/v1/diagnostic-references/{object_context['context_id']}/explanations"
+        request = {"current_run_id": object_run_id, "resolution": 280, "method": "attention"}
+        crop = client.post(object_url, json=request)
+        full = client.post(object_url, json={**request, "scope": "whole_image"})
+        wrong_head = client.post(object_url, json={**request, "scope": "whole_image", "method": "gradcam"})
+        assert crop.status_code == full.status_code == 200, (crop.text, full.text)
+        assert crop.json()["scope"] == "object_crop"
+        assert crop.json()["resolution"] == attention_calls[-2].target_res == 280
+        assert crop.json()["preprocessing"]["crop_bbox_px"] == [6, 4, 42, 44]
+        assert crop.json()["preprocessing"]["pooling"] == "meanpool"
+        assert crop.json()["input_size"] == [36, 40]
+        assert full.json()["scope"] == "whole_image"
+        assert full.json()["embedding_scope"] == "object_crop"
+        assert full.json()["preprocessing"]["crop_bbox_px"] is None
+        assert full.json()["preprocessing"]["pooling"] == "cls"
+        assert full.json()["input_size"] == [80, 48]
+        assert full.json()["source_sha256"] == crop.json()["source_sha256"]
+        assert crop.json()["predicted_class"] is None and full.json()["predicted_class"] is None
+        assert wrong_head.status_code == 422
+        assert wrong_head.json()["code"] == "INCOMPATIBLE_DIAGNOSTIC_SCOPE"
+        assert source.read_bytes() == source_bytes
+
     assert unavailable.status_code == 409
     assert unavailable.json()["code"] == "DIAGNOSTIC_HEAD_NOT_READY"
     assert head.status_code == 200, head.text
@@ -2068,8 +2118,8 @@ def test_case_lv_web_04_expl_01_explicit_attention_and_signed_gradcam_evidence(
     assert attention.json()["method"] == "attention"
     assert attention.json()["attention_method"] == "single_head"
     assert attention.json()["grid"] == [2, 2]
-    assert attention_calls[0].head_index == 2
-    assert attention_calls[0].method == "single_head"
+    assert attention_calls[1].head_index == 2
+    assert attention_calls[1].method == "single_head"
     assert "mask" in attention.json()["warning"]
     gradcam_payload = gradcam.json()
     assert gradcam_payload["target_class"] == "apple"

@@ -90,6 +90,24 @@ def wait_for_selection_job(client: TestClient, response) -> dict:
     raise AssertionError("selection job did not finish")
 
 
+def test_anomaly_missing_yolo_has_retryable_source_error(monkeypatch, tmp_path: Path):
+    from PIL import Image
+
+    train = tmp_path / "training"
+    train.mkdir()
+    Image.new("RGB", (24, 24), "green").save(train / "unlabeled.png")
+    with make_app(monkeypatch, tmp_path, anomaly_model_builder=None) as worker:
+        created = worker.post("/api/v1/anomaly/models/jobs", json={
+            "train_folders": [str(train)], "model_id": "fixture-model", "object_source": "yolo",
+        })
+        assert created.status_code == 202, created.text
+        job = wait_for_job(worker, created.json()["job_id"])
+        assert job["state"] == "failed"
+        assert job["error"]["code"] == "ANOMALY_MISSING_YOLO"
+        assert "改用整張影像" in job["error"]["message"]
+        assert str(train) not in job["error"]["message"]
+
+
 def test_anomaly_bank_build_save_and_fresh_worker_load(monkeypatch, tmp_path: Path):
     train = tmp_path / "training"
     train.mkdir()
@@ -292,6 +310,80 @@ def test_anomaly_batch_resumes_checkpoints_and_monitor_preserves_reviews(monkeyp
         assert item not in {row["item_id"] for row in queue["items"]}
         assert client.get(f"{monitor_root}/profile.yaml").status_code == 200
     assert before == {path.name: path.read_bytes() for path in targets.iterdir()}
+
+
+def test_anomaly_reopens_legacy_monitor_with_grants_and_preserves_its_profile(monkeypatch, tmp_path: Path):
+    from PIL import Image
+    import al_batch
+    import al_service
+    import al_workspace
+    import react_web_shell
+    from anomaly_bank_store import save_bank
+    from object_eval import dataset_cache_dir
+
+    targets, legacy, watch = (tmp_path / name for name in ("targets", "legacy-bank", "legacy-watch"))
+    targets.mkdir()
+    for index in range(12):
+        Image.new("RGB", (24, 24), (index, 45, 110)).save(targets / f"{index:02d}.png")
+    original = {path.name: path.read_bytes() for path in targets.iterdir()}
+    bundle = fixture_builder({"model_id": "fixture-model"})
+    meta = {**bundle["meta"], "object_source": "whole_image"}
+    save_bank(legacy, vectors=bundle["bank_vectors"], projection=bundle["projection"], meta=meta, fewshot=bundle["fewshot"])
+    al_service.init_workspace(watch, name="Old monitor", watch_folders=[str(targets)], model_dir=legacy, k=10)
+    profile = watch / "profile.yaml"
+    original_profile = profile.read_bytes()
+    monkeypatch.setenv("NATIVEAPP_APP_ID", "lv-monitor-test")
+    grants = {"target": targets, "bank": legacy, "watch": watch}
+
+    def resolve(grant_id, app_id):
+        assert app_id == "lv-monitor-test"
+        return grants[grant_id]
+
+    monkeypatch.setattr(react_web_shell, "_resolve_nativeapp_folder_grant", resolve)
+    monkeypatch.setattr(al_batch, "_score_batch", lambda rows, *_: (
+        np.asarray([int(Path(row["image_path"]).stem) / 20 for row in rows]), None, {},
+    ))
+    selected = {"target_folders": ["@nativeapp-folder:target"], "folder_grant_ids": ["target"]}
+    existing = {**selected, "workspace_dir": "@nativeapp-folder:watch", "workspace_grant_id": "watch"}
+    with make_app(monkeypatch, tmp_path) as client:
+        imported = client.post("/api/v1/anomaly/models/import", json={
+            "folder": "@nativeapp-folder:bank", "folder_grant_id": "bank",
+        })
+        assert imported.status_code == 201, imported.text
+        model_id = imported.json()["model"]["model_id"]
+        ungranted = client.post("/api/v1/anomaly/monitors/open", json={**selected, "workspace_dir": str(watch)})
+        assert ungranted.status_code == 403
+        assert client.post("/api/v1/anomaly/monitors/open", json=selected).json() == {"monitor": None}
+        default = client.post("/api/v1/anomaly/monitors", json={**selected, "k": 10})
+        assert default.status_code == 201, default.text
+        assert (dataset_cache_dir(targets, "al_watch") / "profile.yaml").is_file()
+        overlapping = client.post("/api/v1/anomaly/monitors", json={
+            **selected, "workspace_dir": "@nativeapp-folder:target", "workspace_grant_id": "target",
+        })
+        assert overlapping.status_code == 422
+
+    with make_app(monkeypatch, tmp_path) as client:
+        assert client.post("/api/v1/anomaly/models/load", json={"model_id": model_id}).status_code == 200
+        wrong = al_workspace.load_profile(watch)
+        al_workspace.save_profile(watch, {**wrong, "model_dir": str(tmp_path / "unselected-bank")})
+        assert client.post("/api/v1/anomaly/monitors/open", json=existing).status_code == 422
+        profile.write_bytes(original_profile)
+        opened = client.post("/api/v1/anomaly/monitors/open", json=existing)
+        assert opened.status_code == 200, opened.text
+        assert str(targets) not in opened.text
+        monitor = opened.json()["monitor"]
+        assert monitor["k"] == 10 and monitor["last_run"] is None
+        monitor_route = f"/api/v1/anomaly/monitors/{monitor['workspace_id']}"
+        scanned = wait_for_selection_job(client, client.post(f"{monitor_route}/scan"))
+        assert scanned["last_run"]["new"] == len(original)
+        assert scanned["last_run"]["objects_scored"] == len(original)
+        assert len(scanned["items"]) == 10
+        profile_download = client.get(f"{monitor_route}/profile.yaml")
+        assert profile_download.status_code == 200
+        assert profile_download.content == original_profile
+        assert "al_profile_legacy-watch.yaml" in profile_download.headers["Content-Disposition"]
+    assert profile.read_bytes() == original_profile
+    assert original == {path.name: path.read_bytes() for path in targets.iterdir()}
 
 
 def test_anomaly_score_rank_confirm_reapply_and_heatmap(monkeypatch, tmp_path: Path):

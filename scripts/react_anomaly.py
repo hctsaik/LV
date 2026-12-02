@@ -14,6 +14,10 @@ from pathlib import Path
 import numpy as np
 
 
+class MissingYoloTrainingObjects(ValueError):
+    """Training images exist but yielded no YOLO objects."""
+
+
 def cache_root() -> Path:
     repo = Path(__file__).resolve().parent.parent
     return Path(os.environ.get("LV_CACHE_DIR") or (repo / ".lv_cache")).resolve()
@@ -92,6 +96,8 @@ def build_model(request: dict, *, progress=None, confirmed_objects=None) -> dict
         progress=report,
     )
     if not result.get("records") or result.get("obj_emb") is None:
+        if request["object_source"] == "yolo":
+            raise MissingYoloTrainingObjects("找不到可用的 YOLO 標註框。可改用整張影像建立模型。")
         raise ValueError("找不到可用的 YOLO 物件或影像；請檢查資料集與物件來源設定")
 
     obj_emb = np.asarray(result["obj_emb"], dtype=np.float32)
@@ -109,7 +115,7 @@ def build_model(request: dict, *, progress=None, confirmed_objects=None) -> dict
     confirmed = result.get("confirmed", request.get("confirmed")) or {}
     fewshot = confirmed_to_fewshot(confirmed, result["records"]) if confirmed else None
 
-    semantic = request["label_semantic"]
+    semantic = "object" if request["object_source"] == "whole_image" else request["label_semantic"]
     labels = [row.get("label", "") for row in result["records"]]
     unlock = head_unlock_state(label_semantic=semantic, labels=labels, n_min=int(request["n_min"]))
     checkpoint = _DEFAULT_MODELS_DIR / model_name / f"{model_name}.pth"
@@ -766,6 +772,8 @@ def save_bundle(model_id: str, bundle: dict, selected_folders=(), *, destination
             "built_at": bundle.get("built_at"),
             "saved_at": saved_at,
         }
+        if bundle.get("_legacy_model_path_sha256"):
+            manifest["legacy_model_path_sha256"] = bundle["_legacy_model_path_sha256"]
         (staged / "manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8"
         )
@@ -909,4 +917,7 @@ def _read_bundle(folder: Path, *, model_id: str | None) -> tuple[dict, dict]:
             "eligible_classes": (head or {}).get("_eligible") or [],
         },
     }
+    original_path_digest = manifest.get("legacy_model_path_sha256")
+    if model_id is not None and isinstance(original_path_digest, str) and re.fullmatch(r"[0-9a-f]{64}", original_path_digest):
+        bundle["_legacy_model_path_sha256"] = original_path_digest
     return bundle, manifest

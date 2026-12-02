@@ -116,7 +116,8 @@ export default function GroupDiffWorkspace({
   const [run, setRun] = useState<GroupDiffRun | null>(null);
   const [runSignature, setRunSignature] = useState("");
   const [regionRank, setRegionRank] = useState(1);
-  const [baseChoice, setBaseChoice] = useState("auto-bad");
+  const [baseSide, setBaseSide] = useState<Side>("bad");
+  const [specificBase, setSpecificBase] = useState("");
   const [overlayAlpha, setOverlayAlpha] = useState(0.55);
   const [displayWidth, setDisplayWidth] = useState(640);
   const [outputDir, setOutputDir] = useState("");
@@ -143,17 +144,14 @@ export default function GroupDiffWorkspace({
   const currentSignature = JSON.stringify({ goodFolders: effectiveGoodFolders, badFolders: effectiveBadFolders, goodDraft: "", badDraft: "", modelId, nPerm, alpha, topK, seed });
   const stale = Boolean(run && runSignature !== currentSignature);
   const selectedRegion = run?.regions.find((region) => region.rank === regionRank) ?? run?.regions[0] ?? null;
-  const base = useMemo(() => {
+  const base = useMemo<{ side: Side; index: number } | null>(() => {
     if (!run) return null;
-    if (baseChoice === "auto-good") return { side: "good" as const, index: run.base_good_index };
-    if (baseChoice === "auto-bad") return { side: "bad" as const, index: run.base_bad_index };
-    const [side, index] = baseChoice.split(":");
-    const parsed = Number(index);
-    if (!Number.isInteger(parsed)) return null;
-    if (side === "good") return { side: "good" as const, index: parsed };
-    if (side === "bad") return { side: "bad" as const, index: parsed };
-    return null;
-  }, [baseChoice, run]);
+    if (specificBase) {
+      const [side, index] = specificBase.split(":");
+      if (side === "good" || side === "bad") return { side, index: Number(index) };
+    }
+    return { side: baseSide, index: baseSide === "good" ? run.base_good_index : run.base_bad_index };
+  }, [baseSide, run, specificBase]);
 
   useEffect(() => {
     if (!run) { setPca(null); setLoadingPca(false); return; }
@@ -205,7 +203,7 @@ export default function GroupDiffWorkspace({
     if (badDraft.trim() && !bad.includes(badDraft.trim())) bad.push(badDraft.trim());
     if (!good.length || !bad.length) { setError("良品與不良品各需至少一個資料夾。"); return; }
     if (!modelId) { setError("請安裝可用的 DINOv2 模型後再分析。"); return; }
-    setError(""); setExportFeedback(null); setRun(null); setPca(null); setBusy(true); setJob(null);
+    setError(""); setExportFeedback(null); setBusy(true); setJob(null);
     const signature = JSON.stringify({ goodFolders: good, badFolders: bad, goodDraft: "", badDraft: "", modelId, nPerm, alpha, topK, seed });
     try {
       const created = await api.createGroupDiffJob({ good_dirs: good, bad_dirs: bad,
@@ -222,8 +220,9 @@ export default function GroupDiffWorkspace({
       if (latest.state === "failed") throw new Error(latest.error?.message || "群組差異分析失敗。");
       if (latest.state !== "completed" || !latest.run_id) throw new Error("分析工作未回傳有效結果。");
       const result = await api.groupDiffRun(latest.run_id);
+      setPca(null);
       setRun(result); setRunSignature(signature); setRegionRank(result.regions[0]?.rank ?? 1);
-      setBaseChoice("auto-bad");
+      setSpecificBase("");
     } catch (reason) { setError(reason instanceof Error ? reason.message : "群組差異分析失敗。"); }
     finally { setBusy(false); }
   }
@@ -305,11 +304,14 @@ export default function GroupDiffWorkspace({
             </dl>
           </section>
           {run.warn_msgs.map((warning) => <div className="alert alert-warning" role="status" key={warning}>⚠ {warning}</div>)}
-          <details className="groupdiff-heat-card" data-testid="groupdiff-heatmap-details" open={run.verdict}>
+          <details key={run.run_id} className="groupdiff-heat-card" data-testid="groupdiff-heatmap-details" open={run.verdict}>
             <summary>{run.verdict ? "差異熱圖" : "仍要看熱圖（統計未達顯著，僅供參考）"}</summary>
             <div className="groupdiff-heat-controls">
-              <label>熱圖底圖<select aria-label="熱圖底圖" value={baseChoice} onChange={(event) => setBaseChoice(event.target.value)}>
-                <option value="auto-bad">{badLabel}代表圖（自動）</option><option value="auto-good">{goodLabel}代表圖（自動）</option>
+              <label>熱圖自動底圖<select value={baseSide} onChange={(event) => setBaseSide(event.target.value as Side)}>
+                <option value="bad">{badLabel}代表圖</option><option value="good">{goodLabel}代表圖</option>
+              </select></label>
+              <label>指定熱圖底圖<select value={specificBase} onChange={(event) => setSpecificBase(event.target.value)}>
+                <option value="">使用自動代表圖</option>
                 {run.bases_bad.map((name, index) => <option key={`b-${index}`} value={`bad:${index}`}>{badLabel}｜{name}</option>)}
                 {run.bases_good.map((name, index) => <option key={`g-${index}`} value={`good:${index}`}>{goodLabel}｜{name}</option>)}
               </select></label>

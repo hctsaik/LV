@@ -428,6 +428,7 @@ export type AnomalyBatch = {
   images_processed: number;
   images_total: number;
   objects_scored: number;
+  diversity_applied?: boolean;
   skipped_count: number;
   candidates: AnomalySelectionCandidate[];
 };
@@ -454,7 +455,15 @@ export type AnomalyMonitorDecision = "good" | "defect" | "skip";
 export type AnomalyMonitor = {
   workspace_id: string;
   objective: AnomalySelectionObjective;
+  k: number;
+  locked: boolean;
+  last_run: { run_id: string; new: number; changed: number; deleted: number; objects_scored: number; queue_len: number } | null;
   items: Array<AnomalySelectionCandidate & { human_decision: AnomalyMonitorDecision | null }>;
+};
+
+export type AnomalyMonitorLocation = Pick<AnomalySelectionOptions, "target_folders" | "folder_grant_ids"> & {
+  workspace_dir: string;
+  workspace_grant_id?: string | null;
 };
 
 export type AnomalyPrelabelItem = {
@@ -525,9 +534,11 @@ export type UmapReferenceStatus = {
   new_points: number;
 };
 
+export type DiagnosticResolution = 168 | 196 | 224 | 280 | 336 | 392 | 448;
+
 export type DiagnosticHeadStatus = {
   status: "ready" | "not_ready" | "stale" | "incompatible";
-  resolution: 224 | 336 | 448;
+  resolution: DiagnosticResolution;
   reason?: string;
   model_id?: string;
   unit?: VisualizeUnit;
@@ -540,15 +551,26 @@ export type DiagnosticHeadStatus = {
   reused?: boolean;
 };
 
+export type DiagnosticScope = "object_crop" | "whole_image";
+
 export type DiagnosticExplanationResult = {
   status: "ready";
   run_id: string;
   context_id: string;
   record_index: number;
-  resolution: 224 | 336 | 448;
+  resolution: DiagnosticResolution;
   model_id: string;
   unit: VisualizeUnit;
-  scope: string;
+  scope: DiagnosticScope;
+  embedding_scope: DiagnosticScope;
+  preprocessing: {
+    original_size: [number, number];
+    crop_bbox_px: [number, number, number, number] | null;
+    keep_aspect: boolean;
+    pad: number | null;
+    pooling: string;
+    checkpoint_id: string;
+  };
   method: "attention" | "gradcam";
   attention_method: "last_layer_head_mean" | "single_head" | "rollout" | null;
   grid: [number, number];
@@ -557,12 +579,16 @@ export type DiagnosticExplanationResult = {
   display_scores: number[][];
   raw_scores: number[][];
   classes: string[];
-  predicted_class: string;
-  predicted_probability: number;
+  predicted_class: string | null;
+  predicted_probability: number | null;
   class_probabilities: { class_name: string; probability: number }[];
   source_sha256: string;
+  input_size: [number, number];
+  timing_s: number | null;
+  cls_mass: number | null;
   model_input_png_base64: string;
   overlay_png_base64: string;
+  overlay_full_strength_png_base64: string;
   target_class?: string;
   target_score?: number;
   reference_class?: string;
@@ -583,8 +609,9 @@ export type DiagnosticExplanationResult = {
 
 export type DiagnosticExplanationInput = {
   current_run_id: string;
-  resolution: 224 | 336 | 448;
+  resolution: DiagnosticResolution;
   method: "attention" | "gradcam";
+  scope?: DiagnosticScope;
   attention_method: "last_layer_head_mean" | "single_head" | "rollout";
   head_index: number | null;
   target_class: string | null;
@@ -1041,6 +1068,9 @@ export type KMeansBlocksInput = {
   k: number;
   label_filter?: string | null;
   split_filter?: string | null;
+  min_short_px?: number;
+  confidence_min?: number;
+  confidence_max?: number;
   block_id?: number | null;
 };
 
@@ -1204,6 +1234,17 @@ export type CurationItem = {
 };
 
 export type CurationItemsResponse = { items: CurationItem[]; total: number };
+export type RunImageDetails = {
+  curation_id: string;
+  in_curation: boolean;
+  manifest: {
+    sha256: string;
+    phash: string | null;
+    size: number;
+    captured_at: string;
+    embedding_refs: Record<string, number> | null;
+  } | null;
+};
 export type CurationJournalEntry = { id: string; ts: string; reason: string; n: number };
 export type CurationJournal = { entries: CurationJournalEntry[]; total: number };
 export type AddCurationResponse = CurationItemsResponse & { added: number; skipped: number };
@@ -1320,6 +1361,7 @@ export type LabelingHandoff = {
   status: string;
   n_total: number | null;
   n_annotated: number | null;
+  n_applied?: number;
   can_recover_round?: boolean;
 };
 export type LabelingHandoffsResponse = { items: LabelingHandoff[] };
@@ -1726,7 +1768,7 @@ export const api = {
     accepted_item_ids: string[];
     theta: number;
     class_overrides: Record<string, string>;
-    output_dir: string;
+    output_dir?: string;
     output_folder_grant_id?: string | null;
     copy_images: boolean;
   }) => request<{
@@ -1743,7 +1785,7 @@ export const api = {
     sample_bank_id: string;
     target_folders: string[];
     folder_grant_ids?: Array<string | null>;
-    workspace_dir: string;
+    workspace_dir?: string;
     workspace_folder_grant_id?: string | null;
     k: number;
   }) => request<FewshotMonitorStatus>("/api/v1/fewshot/monitors/workspaces", {
@@ -1894,8 +1936,11 @@ export const api = {
     "/api/v1/anomaly/batch/" + encodeURIComponent(batchId) + "/curation",
     { method: "POST", body: JSON.stringify({ indices }) },
   ),
-  initializeAnomalyMonitor: (input: AnomalySelectionOptions & { workspace_dir: string; workspace_grant_id?: string | null }) => request<AnomalyMonitor>(
+  initializeAnomalyMonitor: (input: AnomalySelectionOptions & AnomalyMonitorLocation) => request<AnomalyMonitor>(
     "/api/v1/anomaly/monitors", { method: "POST", body: JSON.stringify(input) },
+  ),
+  openAnomalyMonitor: (input: AnomalyMonitorLocation, signal?: AbortSignal) => request<{ monitor: AnomalyMonitor | null }>(
+    "/api/v1/anomaly/monitors/open", { method: "POST", body: JSON.stringify(input), signal },
   ),
   scanAnomalyMonitor: (workspaceId: string) => request<{ job_id: string }>(
     "/api/v1/anomaly/monitors/" + encodeURIComponent(workspaceId) + "/scan", { method: "POST" },
@@ -1914,7 +1959,7 @@ export const api = {
       { method: "POST", body: JSON.stringify(input) },
     ),
   exportAnomalyPrelabels: (runId: string, input: AnomalyPrelabelOptions & {
-    output_dir: string;
+    output_dir?: string;
     output_folder_grant_id?: string | null;
   }) =>
     request<AnomalyPrelabelExport>(
@@ -1929,8 +1974,8 @@ export const api = {
     "/api/v1/anomaly/runs/" + encodeURIComponent(runId) + "/reapply",
     { method: "POST", body: JSON.stringify(input) },
   ),
-  addAnomalyCuration: (runId: string, input: { expected_revision: number; indices: number[] }) =>
-    request<AddCurationResponse>(
+  addAnomalyCuration: (runId: string, input: { expected_revision: number; indices: number[] | "all_bad" }) =>
+    request<AddCurationResponse & { anomaly_originals: number }>(
       "/api/v1/anomaly/runs/" + encodeURIComponent(runId) + "/curation/items",
       { method: "POST", body: JSON.stringify(input) },
     ),
@@ -2121,14 +2166,14 @@ export const api = {
         "?current_run_id=" + encodeURIComponent(current),
     );
   },
-  diagnosticHeadStatus: (contextId: string, resolution: 224 | 336 | 448, currentRunId: string | null) => {
+  diagnosticHeadStatus: (contextId: string, resolution: DiagnosticResolution, currentRunId: string | null) => {
     const current = currentRunId === null ? "" : currentRunId;
     return request<DiagnosticHeadStatus>(
       "/api/v1/diagnostic-references/" + encodeURIComponent(contextId) +
         "/heads/" + resolution + "?current_run_id=" + encodeURIComponent(current),
     );
   },
-  buildDiagnosticHead: (contextId: string, resolution: 224 | 336 | 448, currentRunId: string) =>
+  buildDiagnosticHead: (contextId: string, resolution: DiagnosticResolution, currentRunId: string) =>
     request<DiagnosticHeadStatus>(
       "/api/v1/diagnostic-references/" + encodeURIComponent(contextId) + "/heads",
       {
@@ -2410,10 +2455,13 @@ export const api = {
     method: "POST",
     body: JSON.stringify(input),
   }),
-  comparisonImageUrl: (runId: string, side: "a" | "b", index: number) =>
+  comparisonImageUrl: (runId: string, side: "a" | "b", index: number, crop = false) =>
     (window.NATIVEAPP_LOCAL_API || "") + "/api/v1/comparisons/" + encodeURIComponent(runId)
-      + "/images/" + side + "/" + index,
+      + "/images/" + side + "/" + index + (crop ? "?crop=1" : ""),
   curationItems: () => request<CurationItemsResponse>("/api/v1/curation/items"),
+  runImageDetails: (runId: string, index: number, signal?: AbortSignal) =>
+    request<RunImageDetails>(`/api/v1/runs/${encodeURIComponent(runId)}/images/${index}/details`, { signal }),
+  anomalyCurationItems: () => request<CurationItemsResponse>("/api/v1/curation/items?source=anomaly&original_images=true"),
   curationJournal: () => request<CurationJournal>("/api/v1/curation/journal"),
   saveCurationJournal: (runId: string, indices: number[], reason: string) =>
     request<CurationJournalEntry>(`/api/v1/runs/${encodeURIComponent(runId)}/curation/journal`, {
@@ -2492,8 +2540,11 @@ export const api = {
   clearCuration: () => request<{ cleared: number; items: CurationItem[]; total: number }>(
     "/api/v1/curation/items", { method: "DELETE" },
   ),
-  curationExport: (format: "csv" | "json" | "zip") =>
-    requestGetBlob("/api/v1/curation." + format),
+  curationExport: (format: "csv" | "json" | "zip", source = "all") => {
+    const filter = source === "all" ? "" : "?" + new URLSearchParams({ source });
+    return requestGetBlob("/api/v1/curation." + format + filter);
+  },
+  exportAnomalyCuration: () => requestGetBlob("/api/v1/curation.zip?source=anomaly&original_images=true"),
   curationThumbnailUrl: (itemId: string) =>
     (window.NATIVEAPP_LOCAL_API || "") + "/api/v1/curation/items/" + encodeURIComponent(itemId) + "/thumbnail",
   falsePositiveCases: () => request<FalsePositiveCasesResponse>("/api/v1/fp-cases"),

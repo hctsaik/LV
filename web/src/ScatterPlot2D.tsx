@@ -2,10 +2,11 @@ import { useState } from "react";
 import createPlotlyComponent from "react-plotly.js/factory";
 import Plotly from "plotly.js-dist-min";
 import type { Data, Layout, PlotMouseEvent, PlotSelectionEvent } from "plotly.js";
-import type { CoverageCandidatePoint, EmbeddingPoint } from "./api";
+import type { CoverageCandidatePoint, EmbeddingPoint, LabelDisagreementView } from "./api";
 import ChartPointControls from "./ChartPointControls";
 import { coverageCandidateColor, coverageCandidateLabel, unknownCoverageClassColor, type CoveragePlotPresentation } from "./coverageChartPresentation";
-import { streamlitTurboColorscale } from "./visualizeChartPresentation";
+import { disagreementColorscale, streamlitTurboColorscale } from "./visualizeChartPresentation";
+import { useUiLanguage } from "./UiLanguage";
 
 const Plot = createPlotlyComponent(Plotly);
 const labelColors = ["#4976d0", "#e08144", "#38a27c", "#9a6cc3", "#c95567", "#718096"];
@@ -19,6 +20,7 @@ export default function ScatterPlot2D({
   points,
   selectedIndices,
   onToggleSelection,
+  onPointerSelect,
   onAddSelection,
   candidatePoints = [],
   selectedCandidateIndices = [],
@@ -30,10 +32,13 @@ export default function ScatterPlot2D({
   axisTitles = ["Component 1", "Component 2"],
   classColors,
   coveragePresentation,
+  visualizeMain = false,
+  visualizeDisagreement,
 }: {
   points: EmbeddingPoint[];
   selectedIndices: number[];
   onToggleSelection: (index: number) => void;
+  onPointerSelect?: (index: number, additive: boolean) => void;
   onAddSelection: (indices: number[]) => void;
   candidatePoints?: CoverageCandidatePoint[];
   selectedCandidateIndices?: number[];
@@ -45,13 +50,16 @@ export default function ScatterPlot2D({
   axisTitles?: readonly [string, string];
   classColors?: ReadonlyMap<string, string>;
   coveragePresentation?: CoveragePlotPresentation;
+  visualizeMain?: boolean;
+  visualizeDisagreement?: LabelDisagreementView;
 }) {
+  const { t } = useUiLanguage();
   const [selectionMode, setSelectionMode] = useState<false | "select" | "lasso">(coveragePresentation ? "select" : false);
   const colors = coveragePresentation?.colors ?? classColors ?? colorMap(points, labelColors);
-  const numericColor = colorValues !== undefined && colorValues.length === points.length;
+  const scores = visualizeDisagreement ? points.map((point) => visualizeDisagreement.scores[point.index]) : colorValues;
+  const numericColor = scores !== undefined && scores.length === points.length;
   const chartHeight = coveragePresentation?.height ?? 440;
-  // Use the same SVG-to-WebGL threshold as the Streamlit coverage chart.
-  const traceType = coveragePresentation && points.length > 2000 ? "scattergl" : "scatter";
+  const traceType = (coveragePresentation || visualizeMain) && points.length > 2000 ? "scattergl" : "scatter";
   const selected = new Set(selectedIndices);
   const selectedCandidates = new Set(selectedCandidateIndices);
   const pointPositions = new Map(points.map((point, position) => [point.index, position]));
@@ -68,7 +76,8 @@ export default function ScatterPlot2D({
     x: points.map((point) => point.x),
     y: points.map((point) => point.y),
     text: points.map((point, position) => coveragePresentation?.pointText(point, position)
-      ?? `${point.filename}<br>Class: ${point.label}<br>Split: ${point.split}`),
+      ?? (visualizeMain ? `${point.filename}<br>${t("Class", "類別")} ${point.label}<br>${t("Split", "資料分割")} ${point.split}<br>#${point.index}`
+        : `${point.filename}<br>Class: ${point.label}<br>Split: ${point.split}`)),
     customdata: points.map((point) => point.index),
     marker: {
       size: points.map((point, position) => {
@@ -76,9 +85,9 @@ export default function ScatterPlot2D({
         return selected.has(point.index) ? Math.max(11, baseSize) : baseSize;
       }),
       color: numericColor
-        ? colorValues
+        ? scores
         : points.map((point) => colors.get(point.label) ?? (coveragePresentation ? unknownCoverageClassColor : labelColors[0])),
-      ...(numericColor ? {
+      ...(visualizeDisagreement ? { colorscale: disagreementColorscale, cmin: 0, cmax: 1, showscale: false } : numericColor ? {
         colorscale: coveragePresentation ? streamlitTurboColorscale : "Turbo" as const,
         showscale: true,
         colorbar: { title: { text: coveragePresentation?.scoreLabel ?? "Score" }, thickness: 12 },
@@ -92,7 +101,8 @@ export default function ScatterPlot2D({
     ...(selectedPositions.length ? { selectedpoints: selectedPositions } : {}),
     selected: { marker: { opacity: 1 } },
     unselected: { marker: { opacity: 0.55 } },
-    hovertemplate: coveragePresentation ? "%{text}<extra></extra>" : "%{text}<br>X: %{x:.3f}<br>Y: %{y:.3f}<extra></extra>",
+    hovertemplate: visualizeDisagreement ? "%{text}<br>分歧：%{marker.color:.2f}<extra></extra>"
+      : coveragePresentation ? "%{text}<extra></extra>" : "%{text}<br>X: %{x:.3f}<br>Y: %{y:.3f}<extra></extra>",
   }];
   if (candidatePoints.length) {
     data.push({
@@ -121,6 +131,18 @@ export default function ScatterPlot2D({
       hovertemplate: coveragePresentation ? "%{text}<extra></extra>" : "%{text}<br>X: %{x:.3f}<br>Y: %{y:.3f}<extra></extra>",
     });
   }
+  if (visualizeDisagreement) {
+    const x: Array<number | null> = [];
+    const y: Array<number | null> = [];
+    for (const [leftIndex, rightIndex] of visualizeDisagreement.pairs) {
+      const left = points[pointPositions.get(leftIndex) ?? -1];
+      const right = points[pointPositions.get(rightIndex) ?? -1];
+      if (!left || !right) continue;
+      x.push(left.x, right.x, null);
+      y.push(left.y, right.y, null);
+    }
+    data.push({ type: traceType, mode: "lines", x, y, line: { color: "#c94747", width: 1 }, hoverinfo: "skip" });
+  }
   const layout: Partial<Layout> = {
     autosize: true,
     height: chartHeight,
@@ -143,7 +165,9 @@ export default function ScatterPlot2D({
     const custom = point?.customdata;
     if (typeof custom !== "number") return;
     if (point.curveNumber === 1) onToggleCandidateSelection?.(custom);
-    else onToggleSelection(custom);
+    else if (onPointerSelect) {
+      if (!selectionMode) onPointerSelect(custom, event.event?.shiftKey ?? false);
+    } else onToggleSelection(custom);
   }
 
   function selectPoints(event: Readonly<PlotSelectionEvent>) {
@@ -163,19 +187,19 @@ export default function ScatterPlot2D({
 
   return (
     <div className="plot-frame plot-frame-2d" data-testid={testIdPrefix === "embedding" ? "embedding-plot" : `${testIdPrefix}-plot`}>
-      <div className="selection-mode" role="group" aria-label="2D selection mode">
+      <div className="selection-mode" role="group" aria-label={t("2D selection mode", "2D 選取方式")}>
         <button
           type="button"
           data-testid={`${testIdPrefix}-selection-mode-box`}
           aria-pressed={selectionMode === "select"}
           onClick={() => setSelectionMode("select")}
-        >Box select</button>
+        >{t("Box select", "框選")}</button>
         <button
           type="button"
           data-testid={`${testIdPrefix}-selection-mode-lasso`}
           aria-pressed={selectionMode === "lasso"}
           onClick={() => setSelectionMode("lasso")}
-        >Lasso</button>
+        >{t("Lasso", "套索")}</button>
       </div>
       <Plot
         data={data}
@@ -189,16 +213,19 @@ export default function ScatterPlot2D({
         onClick={selectPoint}
         onSelected={selectPoints}
       />
-      {coveragePresentation ? (
+      {coveragePresentation || visualizeMain ? (
         <ChartPointControls points={points} selectedIndices={selectedIndices} onToggleSelection={onToggleSelection} testIdPrefix={testIdPrefix}
           candidatePoints={candidatePoints} selectedCandidateIndices={selectedCandidateIndices} onToggleCandidateSelection={onToggleCandidateSelection} />
-      ) : <div className="screen-reader-points" role="group" aria-label="Accessible 2D points">
+      ) : <div className="screen-reader-points" role="group" aria-label={t("Accessible 2D points", "可用鍵盤選取的 2D 資料點")}>
         {points.map((point) => (
           <button
             key={point.index}
             type="button"
             data-testid={`${testIdPrefix}-point`}
-            aria-label={`Select ${point.filename}, ${point.label}, ${point.split}`}
+            aria-label={t(
+              `Select ${point.filename}, ${point.label}, ${point.split}`,
+              `選取 ${point.filename}，類別 ${point.label || "未標註"}，資料分割 ${point.split || "未指定"}`,
+            )}
             aria-pressed={selectedIndices.includes(point.index)}
             onClick={() => onToggleSelection(point.index)}
           />
@@ -208,7 +235,10 @@ export default function ScatterPlot2D({
             key={`candidate-${point.index}`}
             type="button"
             data-testid={`${testIdPrefix}-candidate-point`}
-            aria-label={`Select candidate ${point.filename}, ${point.label}, ${point.split}`}
+            aria-label={t(
+              `Select candidate ${point.filename}, ${point.label}, ${point.split}`,
+              `選取${point.role === "pool" ? "候選" : "外部參照"} ${point.filename}，類別 ${point.label || "未標註"}，資料分割 ${point.split || "未指定"}`,
+            )}
             aria-pressed={selectedCandidateIndices.includes(point.index)}
             onClick={() => onToggleCandidateSelection?.(point.index)}
           />

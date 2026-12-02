@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import time
+from io import BytesIO
 from pathlib import Path
 
 import numpy as np
@@ -57,6 +58,46 @@ def _completed_run(client: TestClient, payload: dict) -> tuple[dict, dict]:
     result = client.get(f"/api/v1/comparisons/{job['run_id']}")
     assert result.status_code == 200, result.text
     return job, result.json()
+
+
+@pytest.mark.parametrize("dimension", [2, 3])
+@pytest.mark.parametrize("method", ["pca", "lda", "tsne", "umap", "sumap"])
+def test_comparison_projection_matches_pinned_streamlit_fit(method, dimension):
+    from sklearn.decomposition import PCA
+    from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
+    from sklearn.manifold import TSNE
+    from threadpoolctl import threadpool_limits
+
+    from react_compare import project_comparison
+
+    vectors = np.random.default_rng(42).normal(size=(12, 8)).astype(np.float32)
+    vectors[6:, :2] += 2
+    groups = [0] * 6 + [1] * 6
+    records = [{"label": "widget", "filename": f"image-{i}.png"} for i in range(12)]
+    actual = project_comparison({
+        "records_a": records[:6], "records_b": records[6:],
+        "_embeddings_a": vectors[:6], "_embeddings_b": vectors[6:],
+    }, label="widget", method=method, dimension=dimension)
+
+    # 7d714c5:scripts/app.py::_render_compare_by_class (6201–6228) fits at
+    # the requested dimension and fills LDA's missing axes with PCA.
+    if method == "pca":
+        expected = PCA(n_components=dimension, random_state=42).fit_transform(vectors)
+    elif method == "lda":
+        lda = LinearDiscriminantAnalysis(n_components=1).fit_transform(vectors, groups)
+        padding = PCA(n_components=dimension - 1, random_state=42).fit_transform(vectors)
+        expected = np.hstack([lda, padding])
+    elif method == "tsne":
+        with threadpool_limits(limits=1):
+            expected = TSNE(n_components=dimension, perplexity=11, random_state=42).fit_transform(vectors)
+    else:
+        umap = pytest.importorskip("umap")
+        estimator = umap.UMAP(n_components=dimension, n_neighbors=11, random_state=42)
+        expected = estimator.fit_transform(vectors, y=groups) if method == "sumap" else estimator.fit_transform(vectors)
+    axes = ("x", "y", "z")[:dimension]
+    assert actual["method"] == method
+    assert actual["warnings"] == []
+    np.testing.assert_allclose([[point[axis] for axis in axes] for point in actual["points"]], expected)
 
 
 def test_case_lv_web_02_img_01_whole_image_drift_projection_and_path_boundary(
@@ -195,7 +236,7 @@ def test_case_lv_web_02_obj_01_compares_shared_classes_and_keeps_boxes_private(
     assert "path" not in result["records_a"][0]
     from interaction import crop_bbox, discover_yolo_objects
 
-    def legacy_fixture_embedding(image_path: Path) -> np.ndarray:
+    def legacy_fixture_crop(image_path: Path) -> Image.Image:
         meta = discover_yolo_objects([image_path], ["widget"])[0]
         with Image.open(image_path) as source:
             original = source.convert("RGB")
@@ -203,11 +244,12 @@ def test_case_lv_web_02_obj_01_compares_shared_classes_and_keeps_boxes_private(
         pad_px = int(min(64, max(8, round(result["policy"]["pad"] * max(
             width * original.width, height * original.height,
         )))))
-        crop = crop_bbox(original, cx, cy, width, height, pad_px=pad_px)
-        return _object_embedder(crop)
+        return crop_bbox(original, cx, cy, width, height, pad_px=pad_px)
 
-    legacy_mean_a = legacy_fixture_embedding(roots[0] / "images" / "same-name.png")
-    legacy_mean_b = legacy_fixture_embedding(roots[1] / "images" / "same-name.png")
+    path_a = roots[0] / "images" / "same-name.png"
+    crop_a = legacy_fixture_crop(path_a)
+    legacy_mean_a = _object_embedder(crop_a)
+    legacy_mean_b = _object_embedder(legacy_fixture_crop(roots[1] / "images" / "same-name.png"))
     legacy_mean_a /= np.linalg.norm(legacy_mean_a) + 1e-9
     legacy_mean_b /= np.linalg.norm(legacy_mean_b) + 1e-9
     legacy_drift = round(max(0.0, 1.0 - float(legacy_mean_a @ legacy_mean_b)), 4)
@@ -226,7 +268,13 @@ def test_case_lv_web_02_obj_01_compares_shared_classes_and_keeps_boxes_private(
         [[point["x"], point["y"], point["z"]] for point in projection_3d.json()["points"]],
         np.zeros((2, 3)),
     )
-    assert client.get(f"/api/v1/comparisons/{job['run_id']}/images/a/0").status_code == 200
+    url = f"/api/v1/comparisons/{job['run_id']}/images/a/0"
+    assert client.get(url).content == path_a.read_bytes()
+    with BytesIO() as jpeg:
+        crop_a.save(jpeg, format="JPEG", quality=88)
+        response = client.get(url, params={"crop": True})
+        assert response.headers["content-type"] == "image/jpeg"
+        assert response.content == jpeg.getvalue()
 
 
 def test_case_lv_web_02_state_01_compare_selection_adds_unique_original_images_to_curation(

@@ -118,6 +118,15 @@ def _load_chinese_clip(model_dir: Path):
     return _CHINESE_CLIP_CACHE[key]
 
 
+def _chinese_clip_embedding(features: Any) -> np.ndarray:
+    # Transformers 4 returns the projected tensor directly. Transformers 5
+    # puts the same projection in pooler_output for both towers.
+    projected = getattr(features, "pooler_output", features)
+    if not isinstance(projected, torch.Tensor):
+        raise TypeError("Chinese-CLIP did not return a projected embedding tensor")
+    return projected.squeeze(0).cpu().numpy()
+
+
 class ChineseClipExtractor:
     """Chinese-CLIP image tower — embeddings live in the SAME space as the
     text tower, which is what makes text-to-image search (F7) possible.
@@ -131,7 +140,7 @@ class ChineseClipExtractor:
         inputs = self.processor(images=image, return_tensors="pt").to(self.device)
         with torch.no_grad():
             feat = self.model.get_image_features(**inputs)
-        return feat.squeeze(0).cpu().numpy()
+        return _chinese_clip_embedding(feat)
 
 
 class ChineseClipTextEncoder:
@@ -147,7 +156,7 @@ class ChineseClipTextEncoder:
                                 return_tensors="pt").to(self.device)
         with torch.no_grad():
             feat = self.model.get_text_features(**inputs)
-        return feat.squeeze(0).cpu().numpy()
+        return _chinese_clip_embedding(feat)
 
 
 _DINOV2_HUB_DIR = Path(__file__).parent / "dinov2_hub"

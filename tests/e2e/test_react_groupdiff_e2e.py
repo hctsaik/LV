@@ -215,7 +215,17 @@ def test_lv_web_08_diff_01_visible_signal_null_heatmap_regions_and_export(tmp_pa
             )
             expect(page.get_by_test_id("groupdiff-good-region-image").first).to_be_visible()
             expect(page.get_by_test_id("groupdiff-bad-region-image").first).to_be_visible()
-            page.get_by_label("熱圖底圖").select_option("good:0")
+            base_image = page.get_by_test_id("groupdiff-heatmap")
+            automatic_base = page.get_by_label("熱圖自動底圖")
+            specific_base = page.get_by_label("指定熱圖底圖")
+            expect(automatic_base).to_have_value("bad")
+            automatic_base.select_option("good")
+            expect(base_image).to_have_attribute("src", re.compile(r"/bases/good/\d+\?"))
+            specific_base.select_option("bad:0")
+            expect(base_image).to_have_attribute("src", re.compile(r"/bases/bad/0\?"))
+            expect(automatic_base).to_have_value("good")
+            specific_base.select_option("")
+            expect(base_image).to_have_attribute("src", re.compile(r"/bases/good/\d+\?"))
             alpha = page.get_by_label("熱力圖濃度")
             alpha.focus()
             alpha.press("ArrowRight")
@@ -235,11 +245,24 @@ def test_lv_web_08_diff_01_visible_signal_null_heatmap_regions_and_export(tmp_pa
             assert (report_dir / "regions.csv").is_file()
             assert (report_dir / "region_01.png").stat().st_size > 0
 
+            good_draft = page.get_by_label("資料夾路徑").first
+            good_draft.fill(str(tmp_path / "missing"))
+            page.get_by_test_id("groupdiff-run").click()
+            expect(page.get_by_role("alert")).to_contain_text("資料夾不存在或無法讀取")
+            expect(page.get_by_test_id("groupdiff-verdict")).to_contain_text("兩群存在穩定的局部差異")
+            good_draft.clear()
+
             for path in (good, bad):
                 page.get_by_role("button", name=f"Remove {path}").click()
             _run_visible(page, null_a, null_b, "未發現穩定差異")
             expect(page.get_by_test_id("groupdiff-verdict")).not_to_contain_text("兩群存在穩定的局部差異")
-            assert page.get_by_test_id("groupdiff-heatmap-details").evaluate("element => element.open") is False
+            fold = page.get_by_test_id("groupdiff-heatmap-details")
+            assert fold.evaluate("element => element.open") is False
+            fold.locator("summary").click()
+            expect(base_image).to_be_visible()
+            expect(automatic_base).to_have_value("good")
+            page.get_by_test_id("groupdiff-run").click()
+            expect(fold).to_have_js_property("open", False)
             browser.close()
     finally:
         server.should_exit = True

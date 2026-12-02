@@ -130,6 +130,12 @@ button:disabled, select:disabled { cursor: not-allowed; opacity: .56; }
 .metadata-list div { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .metadata-list span { color: #99a3b2; font-size: 9px; }
 .metadata-list strong { overflow: hidden; color: #5b6980; font-size: 9px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.selected-image-actions { display: grid; gap: 8px; margin: 12px 0; }
+.selected-image-manifest { padding: 8px; border: 1px solid #dce3ed; border-radius: 6px; }
+.selected-image-manifest summary { cursor: pointer; }
+.selected-image-manifest dl { margin-bottom: 0; }
+.selected-image-manifest dt { font-weight: 600; }
+.selected-image-manifest dd { margin: 0 0 6px; overflow-wrap: anywhere; }
 .similar-start-button, .similar-export-button { width: 100%; min-height: 31px; margin-top: 12px; border: 1px solid #dbe4f0; border-radius: 6px; background: #f7f9fc; color: #49658e; font-size: 10px; font-weight: 700; cursor: pointer; }
 .similar-start-button:hover, .similar-export-button:hover:not(:disabled) { border-color: #b8c9e0; background: #eef3fa; }
 .similar-panel { min-height: 0; max-height: 390px; margin-top: 12px; padding: 10px; overflow: auto; border: 1px solid #e3e9f1; border-radius: 7px; background: #fafbfd; }
@@ -456,10 +462,10 @@ button:disabled, select:disabled { cursor: not-allowed; opacity: .56; }
 .labeling-readback-audit { margin-top: 13px; padding-top: 11px; border-top: 1px solid #e7ebf1; }
 .labeling-readback-audit-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; color: #53627a; font-size: 10px; }
 .labeling-readback-audit-heading button { background: #fff; color: #49658e; }
-.labeling-readback-audit-table-wrap { overflow-x: auto; margin-top: 10px; }
+.labeling-readback-audit-table-wrap { max-height: min(52vh, 28rem); overflow: auto; margin-top: 10px; }
 .labeling-readback-audit-table { width: 100%; border-collapse: collapse; color: #596a82; font-size: 9px; text-align: left; }
 .labeling-readback-audit-table th, .labeling-readback-audit-table td { padding: 7px 8px; border-bottom: 1px solid #edf0f4; }
-.labeling-readback-audit-table th { color: #7b8798; font-weight: 700; }
+.labeling-readback-audit-table th { position: sticky; top: 0; background: #fff; color: #7b8798; font-weight: 700; }
 .labeling-readback-audit-table td:first-child { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .curation-clear-confirm { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; margin-left: auto; color: #8c6161; font-size: 9px; }
 .curation-clear-confirm button:first-of-type { border-color: #e2c1c1; color: #8a4b4b; }
@@ -984,6 +990,13 @@ button:disabled, select:disabled { cursor: not-allowed; opacity: .56; }
 .anomaly-review-actions, .anomaly-pagination { display: flex; justify-content: space-between; align-items: center; gap: 10px; color: #75839a; font-size: 10px; }
 .anomaly-review-buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .anomaly-object-list { display: grid; gap: 9px; }
+.anomaly-selection-grid { display: grid; grid-template-columns: repeat(var(--selection-cols, 3), minmax(0, 1fr)); gap: 9px; margin-block: 8px; }
+.anomaly-selection-grid .anomaly-object { display: grid; grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
+.anomaly-selection-grid .anomaly-object-preview { width: 100%; height: var(--selection-thumb-height, 150px); }
+.anomaly-batch-distribution { margin: 12px 0; }
+.anomaly-batch-distribution svg { display: block; width: 100%; height: 120px; margin-top: 6px; fill: #3876b7; }
+@media (max-width: 780px) { .anomaly-selection-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 560px) { .anomaly-selection-grid { grid-template-columns: minmax(0, 1fr); } }
 .anomaly-object { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 12px; padding: 10px; border: 1px solid #e2e8f0; border-radius: 8px; background: #fbfcfe; }
 .anomaly-object-preview { width: 120px; height: 110px; object-fit: contain; border-radius: 5px; background: #eef2f6; }
 .anomaly-object-details { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px 10px; min-width: 0; color: #718098; font-size: 10px; }

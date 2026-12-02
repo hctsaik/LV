@@ -364,6 +364,16 @@ def test_fewshot_export_respects_acceptance_theta_relabel_and_c6(monkeypatch, tm
         assert str(tmp_path) not in rejected.text
         assert not unsafe_dir.exists()
 
+        with monkeypatch.context() as unsafe_cache:
+            unsafe_cache.setenv("LV_CACHE_DIR", str(targets))
+            rejected_default = worker.post("/api/v1/fewshot/scans/exports", json={
+                "sample_bank_id": bank["sample_bank_id"],
+                "scan_id": scan["scan_id"],
+                "accepted_item_ids": accepted,
+            })
+        assert rejected_default.status_code == 422
+        assert not list(targets.glob("*/fewshot_out"))
+
     assert {path: path.read_bytes() for path in source_hashes} == source_hashes
 
 

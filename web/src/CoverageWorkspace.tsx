@@ -57,17 +57,20 @@ function CoverageClassBadge({ label, colors }: { label: string; colors: Readonly
 }
 
 export default function CoverageWorkspace({
+  active,
   models,
   connected,
   loadingModels,
   onCurationCountChange,
 }: {
+  active: boolean;
   models: ModelOption[];
   connected: boolean;
   loadingModels: boolean;
   onCurationCountChange?: (count: number) => void;
 }) {
   const { language, t } = useUiLanguage();
+  const [setupOpen, setSetupOpen] = useState(true);
   const [folders, setFolders] = useState<string[]>([]);
   const [folderDraft, setFolderDraft] = useState("");
   const [candidateFolders, setCandidateFolders] = useState<string[]>([]);
@@ -119,6 +122,8 @@ export default function CoverageWorkspace({
   const [sparsityBusy, setSparsityBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const setupPanel = useRef<HTMLElement>(null);
+  const setupToggle = useRef<HTMLButtonElement>(null);
   const folderInput = useRef<HTMLInputElement>(null);
   const candidateFolderInput = useRef<HTMLInputElement>(null);
   const modelInput = useRef<HTMLSelectElement>(null);
@@ -128,6 +133,10 @@ export default function CoverageWorkspace({
   const objectViewRequest = useRef(0);
   const candidateViewRequest = useRef(0);
   const rootCauseRequest = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (active) setSetupOpen(true);
+  }, [active]);
 
   useEffect(() => {
     if (models.some((model) => model.model_id === modelId && model.available)) return;
@@ -179,7 +188,7 @@ export default function CoverageWorkspace({
   const objectPolicyTuning = objectPolicySubmitting || (objectPolicyJob !== null
     && ["queued", "running", "cancelling"].includes(objectPolicyJob.state));
   const canChooseFolder = typeof window.cimHost?.chooseFile === "function";
-  const showsObjectSetup = unit === "object" || (unit === "auto" && run?.unit === "object");
+  const showsObjectSetup = viewMode === "embedding" && (unit === "object" || (unit === "auto" && run?.unit === "object"));
   const hasFolder = folders.length > 0 || folderDraft.trim().length > 0;
   const canRun = !busy && !candidateBusy && !objectPolicyTuning && connected && !loadingModels && !!modelId && hasFolder;
 
@@ -456,11 +465,15 @@ export default function CoverageWorkspace({
       modelInput.current?.focus();
       return;
     }
-    if (!demo && unit !== "image" && classNames.length > 256) {
+    const requestedView = demo ? "embedding" : viewMode;
+    const requestedUnit = requestedView === "attribute" ? "image" : unit;
+    if (!demo && requestedUnit !== "image" && classNames.length > 256) {
       setError(t("Provide no more than 256 class names.", "最多可提供 256 個類別名稱。"));
       return;
     }
 
+    const analysisTrigger = document.activeElement;
+    const focusSetupToggle = demo || setupPanel.current?.contains(analysisTrigger);
     setBusy(true);
     ++candidateViewRequest.current;
     setRun(null);
@@ -475,25 +488,38 @@ export default function CoverageWorkspace({
     setSelectedIndices([]);
     try {
       const created = demo ? await api.createCoverageDemoJob(modelId, "sumap", 2, 10)
-        : await api.createCoverageJob(analysisFolders, modelId, unit, method, dimension, k, {
+        : await api.createCoverageJob(analysisFolders, modelId, requestedUnit, method, dimension, k, {
           folderGrantIds: api.folderGrantIds(analysisFolders),
-          ...(unit !== "image" ? { objectPolicy, classNames } : {}),
+          ...(requestedUnit !== "image" ? { objectPolicy, classNames } : {}),
         });
       if (pendingFolder && !demo) {
         setFolders(analysisFolders);
         setFolderDraft("");
       }
       let status: JobStatus | null = null;
+      let setupCollapsed = false;
       const deadline = Date.now() + 10 * 60_000;
       while (Date.now() < deadline) {
         status = await api.coverageJob(created.job_id);
         setJob(status);
+        if (!setupCollapsed && (status.phase === "embedding" || status.state === "completed")
+          && status.state !== "failed" && status.state !== "cancelled") {
+          setupCollapsed = true;
+          const focus = document.activeElement;
+          if (focusSetupToggle && (focus === analysisTrigger || focus === document.body)) {
+            setupToggle.current?.focus();
+          }
+          setSetupOpen(false);
+        }
         if (["completed", "failed", "cancelled"].includes(status.state)) break;
         await pause(250);
       }
       if (!status || status.state !== "completed" || !status.run_id) {
         if (status?.error?.message) throw new Error(status.error.message);
-        if (status?.state === "cancelled") return;
+        if (status?.state === "cancelled") {
+          setSetupOpen(true);
+          return;
+        }
         throw new Error(t("Coverage analysis did not finish. Retry after checking the local worker.", "覆蓋分析未完成。請檢查本機服務後再試。"));
       }
       const coverageRun = await api.coverageRun(status.run_id);
@@ -527,7 +553,7 @@ export default function CoverageWorkspace({
         setObjectPolicy(coverageRun.object_policy);
         setObjectPolicyDraft(coverageRun.object_policy);
       }
-      setViewMode("embedding");
+      setViewMode(requestedView);
       setObjectView(initialObjectView);
       if (demo) {
         setUnit("auto");
@@ -550,6 +576,7 @@ export default function CoverageWorkspace({
       setNotice(t(`${coverageRun.records.length} ${coverageRun.unit === "object" ? "objects" : "images"} analyzed with ${coverageRun.model_id}.`,
         `已用 ${coverageRun.model_id} 分析 ${coverageRun.records.length} ${coverageRun.unit === "object" ? "個物件" : "張影像"}。`));
     } catch (reason) {
+      setSetupOpen(true);
       setError(reason instanceof Error ? reason.message : t("Coverage analysis failed.", "覆蓋分析失敗。"));
     } finally {
       setBusy(false);
@@ -821,9 +848,150 @@ export default function CoverageWorkspace({
     objectView,
   }), [plottedPoints, plottedScores, candidatePoints, classColors, effectiveColorMode, dimension, run?.unit, objectView]);
 
+  const projectionControls = (
+    <div className="coverage-projection-controls" data-testid="coverage-projection-controls">
+      <div className="coverage-method-control">
+        <label className="field-label field-label-spaced" htmlFor="coverage-method">{t("Projection method", "投影方法")}</label>
+        <select
+          id="coverage-method"
+          data-testid="coverage-method"
+          value={method}
+          onChange={(event) => void changeProjection(event.target.value as ProjectionMethod)}
+          disabled={projectionBusy || busy}
+        >
+          {projectionOptions.map((option) => <option value={option.value} key={option.value}>{t(option.label, option.zh)}</option>)}
+        </select>
+      </div>
+      <div className="coverage-inline-controls">
+        <div>
+          <span className="field-label">{t("Projection dimension", "投影維度")}</span>
+          <div className="dimension-toggle" role="group" aria-label={t("Coverage projection dimension", "投影維度")}>
+            <button type="button" data-testid="coverage-dimension-2d" aria-pressed={dimension === 2} onClick={() => void changeProjection(method, 2)} disabled={projectionBusy || busy}>2D</button>
+            <button type="button" data-testid="coverage-dimension-3d" aria-pressed={dimension === 3} onClick={() => void changeProjection(method, 3)} disabled={projectionBusy || busy}>3D</button>
+          </div>
+        </div>
+        <div>
+          <label className="field-label" htmlFor="coverage-k">{t("Sparsity k", "稀疏度 k")}</label>
+          <input
+            id="coverage-k"
+            data-testid="coverage-k"
+            type="number"
+            min={1}
+            max={run?.unit === "object" ? 50 : run ? Math.max(1, run.records.length - 1) : 1000}
+            value={k}
+            onChange={(event) => void changeK(event.target.valueAsNumber)}
+            disabled={sparsityBusy || projectionBusy || busy}
+          />
+        </div>
+      </div>
+      {run && labels.length > 1 && (
+        <fieldset className="coverage-color-mode">
+          <legend className="field-label">{t("Point color", "散點顏色")}</legend>
+          <label><input type="radio" name="coverage-color-mode" value="class" checked={colorMode === "class"} onChange={() => setColorMode("class")} /> {t("Class", "類別")}</label>
+          <label><input type="radio" name="coverage-color-mode" value="sparsity" checked={colorMode === "sparsity"} onChange={() => setColorMode("sparsity")} /> {t("Sparsity", "稀疏度")}</label>
+        </fieldset>
+      )}
+    </div>
+  );
+  const coverageViewControls = (
+    <section className="coverage-view-controls" aria-label={t("Coverage view", "檢視方式")}>
+      <div className="section-heading"><h3>{t("Coverage view", "檢視方式")}</h3></div>
+      <div className="coverage-view-switch" role="group" aria-label={t("Coverage view", "檢視方式")}>
+        <button type="button" data-testid="coverage-view-embedding" aria-pressed={viewMode === "embedding"}
+          onClick={() => setViewMode("embedding")} disabled={busy || candidateBusy || objectPolicyTuning}>{t("Embedding map", "嵌入覆蓋圖")}</button>
+        <button type="button" data-testid="coverage-view-attributes" aria-pressed={viewMode === "attribute"}
+          onClick={() => setViewMode("attribute")} disabled={busy || candidateBusy || objectPolicyTuning}>{t("Attribute grid", "屬性棋盤")}</button>
+      </div>
+      {viewMode === "attribute" && <div className="field-note">{t("The attribute grid analyzes whole images.", "屬性棋盤使用整張影像分析。")}</div>}
+    </section>
+  );
+  const candidateControls = (
+    <section className="control-section coverage-candidate-controls" aria-label={t("Candidate and reference folders", "候選與參照資料夾")}
+      data-testid="coverage-candidate-controls">
+      <div className="section-heading"><h3>{t("Candidate or reference folders", "候選或參照資料夾")}</h3></div>
+      {canChooseFolder && <button className="host-picker" type="button" onClick={() => void chooseCandidateFolder()} disabled={candidateBusy || objectPolicyTuning}>
+        <span className="folder-icon" aria-hidden="true">▱</span>
+        {t("Choose candidate folder", "選擇候選資料夾")}
+      </button>}
+      <label className="field-label" htmlFor="coverage-candidate-folder-path">{t("Candidate or reference folder", "候選或參照資料夾")}</label>
+      <div className="folder-input-row">
+        <input
+          id="coverage-candidate-folder-path"
+          ref={candidateFolderInput}
+          data-testid="coverage-candidate-folder-path"
+          value={candidateFolderDraft}
+          onChange={(event) => setCandidateFolderDraft(event.target.value)}
+          onKeyDown={(event) => event.key === "Enter" && (event.preventDefault(), addCandidateFolder())}
+          placeholder={t("Paste a local folder path", "貼上本機資料夾路徑")}
+          autoComplete="off"
+          disabled={candidateBusy || objectPolicyTuning}
+        />
+        <button type="button" className="add-folder" onClick={() => addCandidateFolder()} aria-label={t("Add candidate folder", "加入候選資料夾")} disabled={candidateBusy || objectPolicyTuning}>+</button>
+      </div>
+      {candidateFolders.length > 0 && (
+        <ul className="folder-list" aria-label={t("Candidate folders", "候選資料夾")}>
+          {candidateFolders.map((folder) => (
+            <li key={folder} title={api.folderTitle(folder)}>
+              <span className="folder-chip-dot" />
+              <span className="folder-chip-name">{api.folderName(folder)}</span>
+              <button type="button" aria-label={t(`Remove candidate folder ${api.folderTitle(folder)}`, `移除候選資料夾 ${api.folderName(folder)}`)} onClick={() => {
+                setCandidateFolders((current) => current.filter((item) => item !== folder));
+                invalidateCandidateView(true);
+                setCandidateReady(false);
+              }} disabled={candidateBusy || objectPolicyTuning}>×</button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="field-note">{run ? t("These folders use the same local model and crop policy as the main dataset.", "候選與主資料使用相同的本機模型及裁切策略。")
+        : t("After analyzing the main dataset, add candidates to fill gaps or a reference to measure recall.", "先分析主資料，再加入補洞候選或以外部參照衡量覆蓋。")}</div>
+      <label className="field-label field-label-spaced" htmlFor="coverage-candidate-role">{t("Candidate folder role", "B 的角色")}</label>
+      <select
+        id="coverage-candidate-role"
+        data-testid="coverage-candidate-role"
+        value={candidateRole}
+        onChange={(event) => {
+          const role = event.target.value as CoverageCandidateRole;
+          setCandidateRole(role);
+          invalidateCandidateView(true, role === "reference");
+        }}
+        disabled={candidateBusy}
+      >
+        <option value="pool">{t("Mining pool · find gap fillers", "採礦池：找補洞候選")}</option>
+        <option value="reference">{t("External reference · measure recall", "參照分佈：衡量覆蓋率")}</option>
+      </select>
+      <button
+        type="button"
+        data-testid="coverage-project-candidates"
+        className="run-button"
+        onClick={() => void startCandidateAnalysis()}
+        disabled={!run || !candidateFolders.length || !connected || busy || candidateBusy || objectPolicyTuning}
+      >
+        {candidateBusy ? t("Projecting candidates…", "正在投影候選…") : t("Project candidate folders", "投影候選進此空間")}
+      </button>
+      {candidateBusy && <button className="cancel-button" type="button" onClick={() => void cancelCandidateAnalysis()}>{t("Cancel candidate analysis", "取消候選分析")}</button>}
+      {candidateReady && !candidateBusy && (
+        <button
+          type="button"
+          data-testid="coverage-refresh-candidate-view"
+          className="apply-object-filters"
+          onClick={() => void refreshCandidateView()}
+          disabled={candidateViewBusy || confidenceMin > confidenceMax}
+        >{t("Refresh comparison", "更新對照結果")}</button>
+      )}
+    </section>
+  );
+
   return (
-    <div className="workspace coverage-workspace">
-      <aside className="control-panel" aria-labelledby="coverage-setup-title">
+    <div className={`workspace coverage-workspace${setupOpen ? " coverage-setup-open" : ""}`}>
+      <div className="coverage-setup-toolbar">
+        <button className="workspace-secondary" type="button" ref={setupToggle}
+          data-testid="coverage-toggle-setup" aria-expanded={setupOpen} aria-controls="coverage-setup"
+          onClick={() => setSetupOpen((open) => !open)}>
+          {setupOpen ? t("Hide coverage setup", "收合覆蓋分析設定") : t("Show coverage setup", "展開覆蓋分析設定")}
+        </button>
+      </div>
+      <aside className="control-panel" id="coverage-setup" ref={setupPanel} hidden={!setupOpen} aria-labelledby="coverage-setup-title">
         <h2 className="coverage-setup-title" id="coverage-setup-title">{t("Coverage setup", "覆蓋分析設定")}</h2>
         <p className="coverage-setup-intro">{t("Find uncommon examples and missing combinations in one image dataset.", "找出同一份影像資料裡樣本稀少的區域與缺少的組合。")}</p>
 
@@ -864,6 +1032,7 @@ export default function CoverageWorkspace({
             <div className="field-note" id="coverage-folder-help">{t("Use a flat image folder or a folder grouped by class. Press Enter to add another folder.", "可選平鋪影像或依類別分層的資料夾。按 Enter 加入。")}</div>
           </section>
 
+          {!run && coverageViewControls}
           <section className="control-section">
             <div className="section-heading"><h3>{t("Analysis settings", "分析設定")}</h3></div>
             <label className="field-label" htmlFor="coverage-model">{t("Feature model", "特徵模型")}</label>
@@ -884,14 +1053,14 @@ export default function CoverageWorkspace({
             <select
               id="coverage-unit"
               data-testid="coverage-unit"
-              value={unit}
+              value={viewMode === "attribute" ? "image" : unit}
               onChange={(event) => {
                 setUnit(event.target.value as CoverageUnit);
                 setCoverageObjectMode("scatter");
                 setMethod("sumap");
                 setK(10);
               }}
-              disabled={busy || objectPolicyTuning}
+              disabled={busy || objectPolicyTuning || viewMode === "attribute"}
             >
               <option value="auto">{t("Auto (based on annotations)", "依標註自動判斷")}</option>
               <option value="image">{t("Whole image", "整張影像")}</option>
@@ -1027,49 +1196,10 @@ export default function CoverageWorkspace({
                 </div>
               </div>
             )}
-            <label className="field-label field-label-spaced" htmlFor="coverage-method">{t("Projection method", "投影方法")}</label>
-            <select
-              id="coverage-method"
-              data-testid="coverage-method"
-              value={method}
-              onChange={(event) => void changeProjection(event.target.value as ProjectionMethod)}
-              disabled={projectionBusy || busy}
-            >
-              {projectionOptions.map((option) => <option value={option.value} key={option.value}>{t(option.label, option.zh)}</option>)}
-            </select>
-            <div className="coverage-inline-controls">
-              <div>
-                <span className="field-label">{t("Projection dimension", "投影維度")}</span>
-                <div className="dimension-toggle" role="group" aria-label={t("Coverage projection dimension", "投影維度")}>
-                  <button type="button" data-testid="coverage-dimension-2d" aria-pressed={dimension === 2} onClick={() => void changeProjection(method, 2)} disabled={projectionBusy || busy}>2D</button>
-                  <button type="button" data-testid="coverage-dimension-3d" aria-pressed={dimension === 3} onClick={() => void changeProjection(method, 3)} disabled={projectionBusy || busy}>3D</button>
-                </div>
-              </div>
-              <div>
-                <label className="field-label" htmlFor="coverage-k">{t("Sparsity k", "稀疏度 k")}</label>
-                <input
-                  id="coverage-k"
-                  data-testid="coverage-k"
-                  type="number"
-                  min={1}
-                  max={run?.unit === "object" ? 50 : run ? Math.max(1, run.records.length - 1) : 1000}
-                  value={k}
-                  onChange={(event) => void changeK(event.target.valueAsNumber)}
-                  disabled={sparsityBusy || projectionBusy || busy}
-                />
-              </div>
-            </div>
-            {run && labels.length > 1 && (
-              <fieldset className="coverage-color-mode">
-                <legend className="field-label">{t("Point color", "散點顏色")}</legend>
-                <label><input type="radio" name="coverage-color-mode" value="class" checked={colorMode === "class"} onChange={() => setColorMode("class")} /> {t("Class", "類別")}</label>
-                <label><input type="radio" name="coverage-color-mode" value="sparsity" checked={colorMode === "sparsity"} onChange={() => setColorMode("sparsity")} /> {t("Sparsity", "稀疏度")}</label>
-              </fieldset>
-            )}
+            {!run && viewMode === "embedding" && projectionControls}
             <button className="run-button" type="submit" ref={runButton} disabled={!canRun} aria-describedby="coverage-run-help">
               {busy ? t("Analyzing…", "分析中…") : t("Run coverage analysis", "開始分析")}
             </button>
-            {busy && <button className="cancel-button" type="button" onClick={() => void cancelAnalysis()}>{t("Cancel analysis", "取消分析")}</button>}
             <div className="field-note" id="coverage-run-help">{loadingModels
               ? t("Checking for local models…", "正在檢查本機模型…")
               : !connected ? t("Start the local worker, then retry the connection from the top bar.", "啟動本機服務後，從頂端重試連線。")
@@ -1079,90 +1209,7 @@ export default function CoverageWorkspace({
           </section>
         </form>
 
-        <section className="control-section" aria-label={t("Coverage view", "檢視方式")}>
-          <div className="section-heading"><h3>{t("Coverage view", "檢視方式")}</h3></div>
-          <div className="coverage-view-switch" role="group" aria-label={t("Coverage view", "檢視方式")}>
-            <button type="button" data-testid="coverage-view-embedding" aria-pressed={viewMode === "embedding"}
-              onClick={() => setViewMode("embedding")} disabled={!run}>{t("Embedding map", "嵌入覆蓋圖")}</button>
-            <button type="button" data-testid="coverage-view-attributes" aria-pressed={viewMode === "attribute"}
-              onClick={() => setViewMode("attribute")} disabled={!run || run.unit !== "image"}>{t("Attribute grid", "屬性棋盤")}</button>
-          </div>
-          {run?.unit === "object" && <div className="field-note">{t("Attribute completeness uses whole images. Start an image-level run to enable this view.", "屬性棋盤使用整張影像。請先執行整圖分析。")}</div>}
-        </section>
-
-        {viewMode === "embedding" && <section className="control-section coverage-candidate-controls" aria-label={t("Candidate and reference folders", "候選與參照資料夾")}>
-          <div className="section-heading"><h3>{t("Candidate or reference folders", "候選或參照資料夾")}</h3></div>
-          {canChooseFolder && <button className="host-picker" type="button" onClick={() => void chooseCandidateFolder()} disabled={candidateBusy || objectPolicyTuning}>
-            <span className="folder-icon" aria-hidden="true">▱</span>
-            {t("Choose candidate folder", "選擇候選資料夾")}
-          </button>}
-          <label className="field-label" htmlFor="coverage-candidate-folder-path">{t("Candidate or reference folder", "候選或參照資料夾")}</label>
-          <div className="folder-input-row">
-            <input
-              id="coverage-candidate-folder-path"
-              ref={candidateFolderInput}
-              data-testid="coverage-candidate-folder-path"
-              value={candidateFolderDraft}
-              onChange={(event) => setCandidateFolderDraft(event.target.value)}
-              onKeyDown={(event) => event.key === "Enter" && (event.preventDefault(), addCandidateFolder())}
-              placeholder={t("Paste a local folder path", "貼上本機資料夾路徑")}
-              autoComplete="off"
-              disabled={candidateBusy || objectPolicyTuning}
-            />
-            <button type="button" className="add-folder" onClick={() => addCandidateFolder()} aria-label={t("Add candidate folder", "加入候選資料夾")} disabled={candidateBusy || objectPolicyTuning}>+</button>
-          </div>
-          {candidateFolders.length > 0 && (
-            <ul className="folder-list" aria-label={t("Candidate folders", "候選資料夾")}>
-              {candidateFolders.map((folder) => (
-                <li key={folder} title={api.folderTitle(folder)}>
-                  <span className="folder-chip-dot" />
-                  <span className="folder-chip-name">{api.folderName(folder)}</span>
-                  <button type="button" aria-label={t(`Remove candidate folder ${api.folderTitle(folder)}`, `移除候選資料夾 ${api.folderName(folder)}`)} onClick={() => {
-                    setCandidateFolders((current) => current.filter((item) => item !== folder));
-                    invalidateCandidateView(true);
-                    setCandidateReady(false);
-                  }} disabled={candidateBusy || objectPolicyTuning}>×</button>
-                </li>
-              ))}
-            </ul>
-          )}
-          <div className="field-note">{run ? t("These folders use the same local model and crop policy as the main dataset.", "候選與主資料使用相同的本機模型及裁切策略。")
-            : t("After analyzing the main dataset, add candidates to fill gaps or a reference to measure recall.", "先分析主資料，再加入補洞候選或以外部參照衡量覆蓋。")}</div>
-          <label className="field-label field-label-spaced" htmlFor="coverage-candidate-role">{t("Candidate folder role", "B 的角色")}</label>
-          <select
-            id="coverage-candidate-role"
-            data-testid="coverage-candidate-role"
-            value={candidateRole}
-            onChange={(event) => {
-              const role = event.target.value as CoverageCandidateRole;
-              setCandidateRole(role);
-              invalidateCandidateView(true, role === "reference");
-            }}
-            disabled={candidateBusy}
-          >
-            <option value="pool">{t("Mining pool · find gap fillers", "採礦池：找補洞候選")}</option>
-            <option value="reference">{t("External reference · measure recall", "參照分佈：衡量覆蓋率")}</option>
-          </select>
-          <button
-            type="button"
-            data-testid="coverage-project-candidates"
-            className="run-button"
-            onClick={() => void startCandidateAnalysis()}
-            disabled={!run || !candidateFolders.length || !connected || busy || candidateBusy || objectPolicyTuning}
-          >
-            {candidateBusy ? t("Projecting candidates…", "正在投影候選…") : t("Project candidate folders", "投影候選進此空間")}
-          </button>
-          {candidateBusy && <button className="cancel-button" type="button" onClick={() => void cancelCandidateAnalysis()}>{t("Cancel candidate analysis", "取消候選分析")}</button>}
-          {candidateReady && !candidateBusy && (
-            <button
-              type="button"
-              data-testid="coverage-refresh-candidate-view"
-              className="apply-object-filters"
-              onClick={() => void refreshCandidateView()}
-              disabled={candidateViewBusy || confidenceMin > confidenceMax}
-            >{t("Refresh comparison", "更新對照結果")}</button>
-          )}
-        </section>}
+        {!run && viewMode === "embedding" && !busy && candidateControls}
       </aside>
 
       <main className="results-area coverage-results" aria-labelledby="coverage-title">
@@ -1179,13 +1226,24 @@ export default function CoverageWorkspace({
         {job && <div className="job-status" data-testid="coverage-job-status" role="status">
           <span>{jobMessage(job)}</span>
           {job.total > 0 && <span>{job.done}/{job.total} · {Math.round(job.percent)}%</span>}
+          {busy && ["queued", "running", "cancelling"].includes(job.state) && (
+            <button className="workspace-secondary" type="button" onClick={() => void cancelAnalysis()} disabled={job.state === "cancelling"}>
+              {t("Cancel analysis", "取消分析")}
+            </button>
+          )}
         </div>}
         {candidateJob && <div className="job-status" data-testid="coverage-candidate-job-status" role="status">
           <span>{jobMessage(candidateJob, true)}</span>
           {candidateJob.total > 0 && <span>{candidateJob.done}/{candidateJob.total} · {Math.round(candidateJob.percent)}%</span>}
         </div>}
-        {run && viewMode === "attribute" && run.unit === "image" ? (
-          <AttributeCompleteness run={run} />
+        {run && <div className="coverage-result-controls">
+          {coverageViewControls}
+          {viewMode === "embedding" && projectionControls}
+        </div>}
+        {viewMode === "attribute" ? (
+          run?.unit === "image" ? <AttributeCompleteness run={run} /> : !busy && <p className="field-note">
+            {t("Choose image folders and run coverage to build the attribute grid.", "選擇影像資料夾並開始分析，即可建立屬性棋盤。")}
+          </p>
         ) : run ? (
           <>
             {run.warnings.map((warning, index) => <div className="coverage-warning" role="status" key={`${warning}-${index}`}>{warningMessage(warning)}</div>)}
@@ -1367,6 +1425,110 @@ export default function CoverageWorkspace({
                 </div>
               </section>
             )}
+            <div className="coverage-metrics" aria-label={t("Coverage summary", "覆蓋摘要")}>
+              <article><strong data-testid="coverage-image-count">{plottedPoints.length}</strong><span>{run.unit === "object" ? t("Objects", "物件數") : t("Images", "影像數")}</span></article>
+              <article><strong data-testid="coverage-sparse-count">{candidateView?.main_sparse_count ?? (objectView?.sparse_count ?? run.sparse_count)}</strong>
+                <span>{t(`Top ${100 - (candidateView?.main_sparse_percentile ?? objectView?.sparse_percentile ?? run.sparse_percentile)}% sparsity candidates`,
+                  `稀疏點（前 ${100 - (candidateView?.main_sparse_percentile ?? objectView?.sparse_percentile ?? run.sparse_percentile)}%）`)}</span></article>
+              <article><strong title={run.model_id}>{run.model_id}</strong><span>{t("Feature model", "特徵模型")}</span></article>
+              <article><strong data-testid="coverage-k-summary">{run.unit === "object" ? objectView?.k || 1 : run.k}</strong><span>{t("Nearest neighbors (k)", "最近鄰（k）")}</span></article>
+            </div>
+            <p className="coverage-caveat">{t("Sparse means relatively few nearby examples in this dataset. It is a review clue, not a measured real-world coverage guarantee.", "稀疏表示附近樣本較少，只反映現有資料。整類缺失請用外部參照衡量。")}</p>
+            <div className="coverage-plot-toolbar">
+              <p>{dimension === 2
+                ? t("Drag across the 2D map to select images. Empty plot events keep the current selection; use Clear selection to clear it.", "在 2D 圖上框選或套索以檢視一群點。用「取消框選」清除。")
+                : t("3D supports point selection. Switch to 2D to box-select images; use Clear selection to clear the current selection.", "3D 可點選。若要拖曳框選，請切回 2D。")}</p>
+              <button type="button" data-testid="coverage-clear-selection" className="clear-selection" onClick={clearSelection} disabled={!selectedIndices.length}>
+                {t(`Clear selection (${selectedIndices.length})`, `取消框選（${selectedIndices.length}）`)}
+              </button>
+            </div>
+            <figure className="coverage-plot" data-testid="coverage-plot" aria-labelledby="coverage-plot-title">
+              <figcaption className="coverage-chart-caption">
+                <h3 id="coverage-plot-title" lang="zh-Hant">{coveragePresentation.title}</h3>
+                <div className="coverage-legend" role="group" aria-label={t("Coverage map legend", "覆蓋圖圖例")}>
+                  {candidatePoints.length > 0 && <span lang="zh-Hant"><i className="coverage-legend-swatch" aria-hidden="true" />資料集</span>}
+                  {effectiveColorMode === "class" ? labels.map((label) => (
+                    <span key={label} data-testid="coverage-class-legend-item" data-label={label}>
+                      <i className="coverage-legend-swatch" aria-hidden="true" style={{ background: classColors.get(label) || unknownCoverageClassColor }} />{label || "(unlabeled)"}
+                    </span>
+                  )) : <span lang="zh-Hant"><i className="coverage-legend-gradient" aria-hidden="true" />稀疏度由低到高</span>}
+                  {candidatePoints.length > 0 && <span lang="zh-Hant"><i className="coverage-legend-candidate" aria-hidden="true" />
+                    {coverageCandidateLabel(candidateRole)}
+                  </span>}
+                  {coveragePresentation.blockLabels.length > 0 && <span lang="zh-Hant">圖中數字＝主資料區塊號</span>}
+                </div>
+              </figcaption>
+              {dimension === 2 ? (
+                <ScatterPlot2D
+                  points={plottedPoints}
+                  selectedIndices={selectedIndices}
+                  onToggleSelection={toggleSelection}
+                  onAddSelection={addSelection}
+                  candidatePoints={candidatePoints}
+                  selectedCandidateIndices={selectedCandidateIndices}
+                  onToggleCandidateSelection={toggleCandidateSelection}
+                  onAddCandidateSelection={addCandidateSelection}
+                  viewKey={`${run.run_id}:${run.unit}:${objectView?.method || run.method}:2:${effectiveColorMode}:${classFilter}`}
+                  testIdPrefix="coverage"
+                  colorValues={colorValues}
+                  coveragePresentation={coveragePresentation}
+                />
+              ) : (
+                <ScatterPlot3D
+                  points={plottedPoints}
+                  selectedIndices={selectedIndices}
+                  onToggleSelection={toggleSelection}
+                  candidatePoints={candidatePoints}
+                  selectedCandidateIndices={selectedCandidateIndices}
+                  onToggleCandidateSelection={toggleCandidateSelection}
+                  viewKey={`${run.run_id}:${run.unit}:${objectView?.method || run.method}:3:${effectiveColorMode}:${classFilter}`}
+                  colorValues={colorValues}
+                  axisTitles={visualizeSceneTitles}
+                  coveragePresentation={coveragePresentation}
+                  testIdPrefix="coverage"
+                />
+              )}
+            </figure>
+            <section className="coverage-selection" aria-label={run.unit === "object" ? t("Selected objects", "已選物件") : t("Selected images", "已選影像")}>
+              <div className="coverage-selection-heading">
+              <div><h3>{run.unit === "object" ? t("Selected objects", "已選物件") : t("Selected images", "已選影像")}</h3>
+                <span data-testid="coverage-selected-count">{t(`${selectedRecords.length} selected`, `已選 ${selectedRecords.length} 筆`)}</span></div>
+              {run.unit === "object" && <label className="coverage-context-toggle">
+                <input type="checkbox" data-testid="coverage-full-context" checked={fullContext} onChange={(event) => setFullContext(event.target.checked)} />
+                {t("Original image with boxes", "原圖（含框）")}
+              </label>}
+              </div>
+              {selectedRecords.length ? (
+                <div className="coverage-gallery">
+                  {selectedRecords.map((record) => (
+                    <article className="coverage-image-card" key={record.index} data-testid="coverage-selected-image" data-index={record.index}>
+                      <img src={api.coverageThumbnailUrl(run.run_id, record.index, fullContext)} alt={record.filename} loading="lazy" />
+                      <strong>{record.filename}</strong>
+                      <CoverageClassBadge colors={classColors} label={record.label} />
+                      <small>{record.split}</small>
+                      {record.obj_index != null && <small>{t(`Object ${record.obj_index + 1} · short side ${record.short_px ?? "?"} px`,
+                        `物件 ${record.obj_index + 1} · 短邊 ${record.short_px ?? "?"} px`)}</small>}
+                    </article>
+                  ))}
+                </div>
+              ) : <p className="coverage-empty-selection">{t("Click a point or drag a box on the map to view its images.", "在散點圖點選或框選即可檢視影像。")}</p>}
+            </section>
+            {!selectedRecords.length && sparseExamples.length > 0 && <section className="coverage-selection" aria-labelledby="coverage-sparse-examples">
+              <div className="coverage-selection-heading">
+                <h3 id="coverage-sparse-examples">{t("Main dataset: sparsest examples", "主資料 · 最稀疏盲區（由稀到密）")}</h3>
+                <label className="coverage-block-add-count">{t("Images", "張數")}
+                  <input type="number" min={3} max={60} value={galleryLimit} onChange={(event) => setGalleryLimit(Math.max(3, Math.min(60, event.target.valueAsNumber || 3)))} />
+                </label>
+              </div>
+              <div className="coverage-gallery">
+                {sparseExamples.map(({ record, score }) => <article key={record.index} className="coverage-image-card" data-testid="coverage-sparse-image">
+                  <img src={api.coverageThumbnailUrl(run.run_id, record.index, fullContext)} alt={record.filename} loading="lazy" />
+                  <strong>{record.filename}</strong>
+                  <CoverageClassBadge colors={classColors} label={record.label} />
+                  <small>{t("Sparsity", "稀疏度")} {score.toFixed(3)}</small>
+                </article>)}
+              </div>
+            </section>}
             {coverageObjectMode !== "blocks" && <details className="coverage-details coverage-root-causes" data-testid="coverage-root-causes">
               <summary>{t("Root causes: Would collecting more data help? (H1–H5)", "根因：這些稀疏區補資料有沒有用？（H1–H5 誠實閘）")}</summary>
               <label className="field-label" htmlFor="coverage-s1-consistency">{t("S1 human consistency (quiz or gauge study)", "S1 此概念的人類一致性（來自組考卷／gauge study）")}</label>
@@ -1392,6 +1554,7 @@ export default function CoverageWorkspace({
                     </>}
               </div>}
             </details>}
+            {candidateControls}
             {candidateReady && (
               <section className="coverage-candidate-panel" aria-label={t("Candidate and reference comparison", "候選與參照比較")} data-testid="coverage-candidate-panel">
                 <div className="coverage-object-panel-heading">
@@ -1521,110 +1684,6 @@ export default function CoverageWorkspace({
                 )}
               </section>
             )}
-            <div className="coverage-metrics" aria-label={t("Coverage summary", "覆蓋摘要")}>
-              <article><strong data-testid="coverage-image-count">{plottedPoints.length}</strong><span>{run.unit === "object" ? t("Objects", "物件數") : t("Images", "影像數")}</span></article>
-              <article><strong data-testid="coverage-sparse-count">{candidateView?.main_sparse_count ?? (objectView?.sparse_count ?? run.sparse_count)}</strong>
-                <span>{t(`Top ${100 - (candidateView?.main_sparse_percentile ?? objectView?.sparse_percentile ?? run.sparse_percentile)}% sparsity candidates`,
-                  `稀疏點（前 ${100 - (candidateView?.main_sparse_percentile ?? objectView?.sparse_percentile ?? run.sparse_percentile)}%）`)}</span></article>
-              <article><strong title={run.model_id}>{run.model_id}</strong><span>{t("Feature model", "特徵模型")}</span></article>
-              <article><strong data-testid="coverage-k-summary">{run.unit === "object" ? objectView?.k || 1 : run.k}</strong><span>{t("Nearest neighbors (k)", "最近鄰（k）")}</span></article>
-            </div>
-            <p className="coverage-caveat">{t("Sparse means relatively few nearby examples in this dataset. It is a review clue, not a measured real-world coverage guarantee.", "稀疏表示附近樣本較少，只反映現有資料。整類缺失請用外部參照衡量。")}</p>
-            <div className="coverage-plot-toolbar">
-              <p>{dimension === 2
-                ? t("Drag across the 2D map to select images. Empty plot events keep the current selection; use Clear selection to clear it.", "在 2D 圖上框選或套索以檢視一群點。用「取消框選」清除。")
-                : t("3D supports point selection. Switch to 2D to box-select images; use Clear selection to clear the current selection.", "3D 可點選。若要拖曳框選，請切回 2D。")}</p>
-              <button type="button" data-testid="coverage-clear-selection" className="clear-selection" onClick={clearSelection} disabled={!selectedIndices.length}>
-                {t(`Clear selection (${selectedIndices.length})`, `取消框選（${selectedIndices.length}）`)}
-              </button>
-            </div>
-            <figure className="coverage-plot" data-testid="coverage-plot" aria-labelledby="coverage-plot-title">
-              <figcaption className="coverage-chart-caption">
-                <h3 id="coverage-plot-title" lang="zh-Hant">{coveragePresentation.title}</h3>
-                <div className="coverage-legend" role="group" aria-label={t("Coverage map legend", "覆蓋圖圖例")}>
-                  {candidatePoints.length > 0 && <span lang="zh-Hant"><i className="coverage-legend-swatch" aria-hidden="true" />資料集</span>}
-                  {effectiveColorMode === "class" ? labels.map((label) => (
-                    <span key={label} data-testid="coverage-class-legend-item" data-label={label}>
-                      <i className="coverage-legend-swatch" aria-hidden="true" style={{ background: classColors.get(label) || unknownCoverageClassColor }} />{label || "(unlabeled)"}
-                    </span>
-                  )) : <span lang="zh-Hant"><i className="coverage-legend-gradient" aria-hidden="true" />稀疏度由低到高</span>}
-                  {candidatePoints.length > 0 && <span lang="zh-Hant"><i className="coverage-legend-candidate" aria-hidden="true" />
-                    {coverageCandidateLabel(candidateRole)}
-                  </span>}
-                  {coveragePresentation.blockLabels.length > 0 && <span lang="zh-Hant">圖中數字＝主資料區塊號</span>}
-                </div>
-              </figcaption>
-              {dimension === 2 ? (
-                <ScatterPlot2D
-                  points={plottedPoints}
-                  selectedIndices={selectedIndices}
-                  onToggleSelection={toggleSelection}
-                  onAddSelection={addSelection}
-                  candidatePoints={candidatePoints}
-                  selectedCandidateIndices={selectedCandidateIndices}
-                  onToggleCandidateSelection={toggleCandidateSelection}
-                  onAddCandidateSelection={addCandidateSelection}
-                  viewKey={`${run.run_id}:${run.unit}:${objectView?.method || run.method}:2:${effectiveColorMode}:${classFilter}`}
-                  testIdPrefix="coverage"
-                  colorValues={colorValues}
-                  coveragePresentation={coveragePresentation}
-                />
-              ) : (
-                <ScatterPlot3D
-                  points={plottedPoints}
-                  selectedIndices={selectedIndices}
-                  onToggleSelection={toggleSelection}
-                  candidatePoints={candidatePoints}
-                  selectedCandidateIndices={selectedCandidateIndices}
-                  onToggleCandidateSelection={toggleCandidateSelection}
-                  viewKey={`${run.run_id}:${run.unit}:${objectView?.method || run.method}:3:${effectiveColorMode}:${classFilter}`}
-                  colorValues={colorValues}
-                  axisTitles={visualizeSceneTitles}
-                  coveragePresentation={coveragePresentation}
-                  testIdPrefix="coverage"
-                />
-              )}
-            </figure>
-            <section className="coverage-selection" aria-label={run.unit === "object" ? t("Selected objects", "已選物件") : t("Selected images", "已選影像")}>
-              <div className="coverage-selection-heading">
-              <div><h3>{run.unit === "object" ? t("Selected objects", "已選物件") : t("Selected images", "已選影像")}</h3>
-                <span data-testid="coverage-selected-count">{t(`${selectedRecords.length} selected`, `已選 ${selectedRecords.length} 筆`)}</span></div>
-              {run.unit === "object" && <label className="coverage-context-toggle">
-                <input type="checkbox" data-testid="coverage-full-context" checked={fullContext} onChange={(event) => setFullContext(event.target.checked)} />
-                {t("Original image with boxes", "原圖（含框）")}
-              </label>}
-              </div>
-              {selectedRecords.length ? (
-                <div className="coverage-gallery">
-                  {selectedRecords.map((record) => (
-                    <article className="coverage-image-card" key={record.index} data-testid="coverage-selected-image" data-index={record.index}>
-                      <img src={api.coverageThumbnailUrl(run.run_id, record.index, fullContext)} alt={record.filename} loading="lazy" />
-                      <strong>{record.filename}</strong>
-                      <CoverageClassBadge colors={classColors} label={record.label} />
-                      <small>{record.split}</small>
-                      {record.obj_index != null && <small>{t(`Object ${record.obj_index + 1} · short side ${record.short_px ?? "?"} px`,
-                        `物件 ${record.obj_index + 1} · 短邊 ${record.short_px ?? "?"} px`)}</small>}
-                    </article>
-                  ))}
-                </div>
-              ) : <p className="coverage-empty-selection">{t("Click a point or drag a box on the map to view its images.", "在散點圖點選或框選即可檢視影像。")}</p>}
-            </section>
-            {!selectedRecords.length && sparseExamples.length > 0 && <section className="coverage-selection" aria-labelledby="coverage-sparse-examples">
-              <div className="coverage-selection-heading">
-                <h3 id="coverage-sparse-examples">{t("Main dataset: sparsest examples", "主資料 · 最稀疏盲區（由稀到密）")}</h3>
-                <label className="coverage-block-add-count">{t("Images", "張數")}
-                  <input type="number" min={3} max={60} value={galleryLimit} onChange={(event) => setGalleryLimit(Math.max(3, Math.min(60, event.target.valueAsNumber || 3)))} />
-                </label>
-              </div>
-              <div className="coverage-gallery">
-                {sparseExamples.map(({ record, score }) => <article key={record.index} className="coverage-image-card" data-testid="coverage-sparse-image">
-                  <img src={api.coverageThumbnailUrl(run.run_id, record.index, fullContext)} alt={record.filename} loading="lazy" />
-                  <strong>{record.filename}</strong>
-                  <CoverageClassBadge colors={classColors} label={record.label} />
-                  <small>{t("Sparsity", "稀疏度")} {score.toFixed(3)}</small>
-                </article>)}
-              </div>
-            </section>}
           </>
         ) : busy || job?.state === "cancelled" || job?.state === "failed" ? (
           <section className="coverage-pending">
@@ -1637,7 +1696,10 @@ export default function CoverageWorkspace({
               <h2 id="coverage-start-title">{t("See where your dataset is thin", "查看資料稀少的區域")}</h2>
               <p>{t("Start with one dataset. Use the map to inspect uncommon images or objects, then bring in candidate photos to fill the gaps.", "先分析一份資料，查看稀疏的影像或物件，再加入候選資料補洞。")}</p>
               <button className="workspace-primary" type="button" disabled={objectPolicyTuning} onClick={() => {
-                if (canRun) runButton.current?.focus();
+                if (!setupOpen) {
+                  setSetupOpen(true);
+                  setupToggle.current?.focus();
+                } else if (canRun) runButton.current?.focus();
                 else if (!hasFolder) void chooseFolder();
                 else modelInput.current?.focus();
               }}>{hasFolder ? t("Review setup", "檢查設定") : t("Add image folder", "加入影像資料夾")}</button>

@@ -436,8 +436,9 @@ def test_duplicate_pair_answers_csv_counts_and_reads_keep_drop_by_sha256(
 
 
 @pytest.mark.parametrize("mode", ["classifier", "detector"])
+@pytest.mark.parametrize("annotation_exported", [False, True])
 def test_react_labeling_readback_updates_run_overlay_pool_round_and_audit(
-    monkeypatch, tmp_path: Path, mode: str,
+    monkeypatch, tmp_path: Path, mode: str, annotation_exported: bool,
 ):
     cache_dir = tmp_path / "cache"
     output_dir = tmp_path / "output"
@@ -489,6 +490,15 @@ def test_react_labeling_readback_updates_run_overlay_pool_round_and_audit(
         sidecar.write_text(json.dumps({
             "shapes": [{"label": "new-label"}], "annotator": "reviewer-1",
         }), encoding="utf-8")
+        if annotation_exported:
+            import labeling_handoff
+
+            # Module 014 retires the shared batch on Annotation export. LV still has to apply it.
+            labeling_handoff.update_pending(handoff_id, status=labeling_handoff.STATUS_READ)
+            exported = client.get("/api/v1/labeling/handoffs").json()["items"][0]
+            assert exported["status"] == "exported"
+            assert exported["n_annotated"] == 1 and exported["n_applied"] == 0
+            assert not exported["can_recover_round"]
         readback = client.post(f"/api/v1/labeling/handoffs/{handoff_id}/readback", json={"run_id": run_id})
         assert readback.status_code == 200, readback.text
         result = readback.json()
@@ -525,6 +535,8 @@ def test_react_labeling_readback_updates_run_overlay_pool_round_and_audit(
         replay = client.post(f"/api/v1/labeling/handoffs/{handoff_id}/readback", json={"run_id": run_id})
         assert replay.status_code == 409
         assert replay.json()["code"] == "LABELING_READBACK_ALREADY_APPLIED"
+        applied = client.get("/api/v1/labeling/handoffs").json()["items"][0]
+        assert applied["status"] == "read_back" and applied["n_applied"] == 1
         assert hashlib.sha256(image.read_bytes()).hexdigest() == source_sha
 
 
