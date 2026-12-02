@@ -690,6 +690,7 @@ def test_lv_web_01_ic_01_nativeapp_folder_grant_visible_react_journey(
     monkeypatch.setenv("LV_CACHE_DIR", str(cache_root))
     monkeypatch.setenv("NATIVEAPP_APP_ID", "visuallatent")
     monkeypatch.setenv("NATIVEAPP_API", "http://127.0.0.1:8765")
+    monkeypatch.setenv("NATIVEAPP_INSTANCE_ID", "lv-instance-fixture")
     application = create_app(
         model_catalog=lambda: ["dinov2_vits14"],
         model_loader=_worker_fixture_model,
@@ -707,6 +708,7 @@ def test_lv_web_01_ic_01_nativeapp_folder_grant_visible_react_journey(
             assert timeout == 10
             assert json.loads(request.data) == {
                 "app_id": "visuallatent", "grant_id": "hostgrant_fixture",
+                "instance_id": "lv-instance-fixture",
             }
             return BytesIO(json.dumps({
                 "app_id": "visuallatent",
@@ -722,10 +724,8 @@ def test_lv_web_01_ic_01_nativeapp_folder_grant_visible_react_journey(
             browser = p.chromium.launch(headless=True)
             page = browser.new_page()
             page.set_default_timeout(15_000)
-            folder = json.dumps(str(selected_folder))
             page.add_init_script(
-                "window.cimHost = { chooseFile: async () => ({ path: " + folder
-                + ", grant_id: 'hostgrant_fixture', display_name: 'train' }) };"
+                "window.cimHost = { chooseFile: async () => ({ grant_id: 'hostgrant_fixture', display_name: 'train' }) };"
             )
             run_payloads = []
             create_payloads = []
@@ -751,6 +751,8 @@ def test_lv_web_01_ic_01_nativeapp_folder_grant_visible_react_journey(
             expect(page.get_by_test_id("embedding-point")).to_have_count(3)
             assert len(create_payloads) == 1
             assert create_payloads[0]["folder_grant_ids"] == ["hostgrant_fixture"]
+            assert create_payloads[0]["folders"] == ["@nativeapp-folder:hostgrant_fixture"]
+            assert str(selected_folder) not in json.dumps(create_payloads[0])
             assert len(nativeapp_calls) == 1
             assert run_payloads and run_payloads[-1]["embedding_shape"] == [3, 384]
             assert "hostgrant_fixture" not in json.dumps(run_payloads[-1])
@@ -5855,7 +5857,7 @@ def test_lv_web_07_sample_01_visible_builds_yolo_and_whole_image_banks_without_a
             page.goto(base_url, wait_until="networkidle")
             page.get_by_role("button", name=re.compile(r"^More tools")).click()
             page.get_by_test_id("open-fewshot-samples").click()
-            expect(page.get_by_role("heading", name="以樣搜樣：建立樣本集")).to_be_visible()
+            expect(page.get_by_role("heading", name="建立樣本集", exact=True)).to_be_visible()
 
             page.get_by_test_id("fewshot-sample-folders").fill(str(yolo_root))
             page.get_by_test_id("fewshot-object-source").select_option("yolo")
@@ -6504,8 +6506,8 @@ def test_lv_web_06_bank_01_visible_build_save_worker_restart_and_load(
             expect(page.get_by_test_id("anomaly-model-status")).to_contain_text("5 個物件")
             model_id = page.get_by_test_id("anomaly-model-status").inner_text().split("模型 ID ")[-1].strip()
             page.get_by_test_id("anomaly-save").click()
-            expect(page.get_by_test_id("anomaly-notice")).to_contain_text("已保存至 LV_CACHE_DIR")
-            expect(page.get_by_test_id("anomaly-model-status")).to_contain_text("模型已保存")
+            expect(page.get_by_test_id("anomaly-notice")).to_contain_text("已儲存")
+            expect(page.get_by_test_id("anomaly-model-status")).to_contain_text("模型已儲存")
             model_dir = cache_root / "react_anomaly_models" / model_id
             assert {"bank.npz", "projection.npz", "fewshot.json", "meta.json", "manifest.json"} <= {
                 path.name for path in model_dir.iterdir()
@@ -6700,7 +6702,7 @@ def test_lv_web_06_bank_01_real_dinov2_normal_bank_build(
             )
             page.get_by_test_id("anomaly-save").click()
             expect(page.get_by_test_id("anomaly-notice")).to_contain_text(
-                "已保存至 LV_CACHE_DIR", timeout=30000,
+                "已儲存", timeout=30000,
             )
             bundle_id = application.state.current_anomaly_model_id
             react_model_dir = tmp_path / "cache" / "react_anomaly_models" / bundle_id
@@ -7030,7 +7032,7 @@ def test_lv_web_06_bank_01_real_dinov2_normal_bank_build(
                 run_react_prelabel_case(case_id, min_conf, target_classes)
 
             original_bank_sha = page.get_by_test_id("anomaly-run-summary").inner_text().split("bank SHA-256 ")[-1].split("…")[0]
-            page.locator(".anomaly-object").first.get_by_role("button", name="顯示 Patch 熱圖").click()
+            page.locator(".anomaly-object").first.get_by_role("button", name="顯示異常熱圖").click()
             heatmap = page.locator(".anomaly-object-heatmap").first
             expect(heatmap).to_be_visible(timeout=300000)
             page.wait_for_function("document.querySelector('.anomaly-object-heatmap')?.naturalWidth > 0", timeout=300000)
@@ -7541,7 +7543,7 @@ def test_visible_anomaly_score_charts_use_worker_vectors_and_reviewed_costs(tmp_
             expect(selection).to_have_count(0)
             expect(preview).to_contain_text("物件 12")
             object_11 = page.get_by_test_id("anomaly-object-11")
-            object_11.get_by_role("button", name="顯示 Patch 熱圖").click()
+            object_11.get_by_role("button", name="顯示異常熱圖").click()
             expect(object_11.locator("figcaption")).to_have_text("紅＝相對 Normal Bank 不相似，不是 DINO attention。")
 
             min_score = page.get_by_label("瑕疵最低分數")
@@ -7807,7 +7809,7 @@ def test_lv_web_07_scan_01_visible_reviews_and_appends_fewshot_candidates(
             page.goto(base_url, wait_until="networkidle")
             page.get_by_role("button", name=re.compile(r"^More tools")).click()
             page.get_by_test_id("open-fewshot-samples").click()
-            expect(page.get_by_role("heading", name="以樣搜樣：建立樣本集")).to_be_visible()
+            expect(page.get_by_role("heading", name="建立樣本集", exact=True)).to_be_visible()
 
             page.get_by_test_id("fewshot-sample-folders").fill(str(sample_root))
             page.get_by_test_id("fewshot-object-source").select_option("yolo")
@@ -7831,7 +7833,7 @@ def test_lv_web_07_scan_01_visible_reviews_and_appends_fewshot_candidates(
             candidates.nth(1).get_by_role("checkbox").uncheck()
             candidates.nth(0).get_by_role("combobox").select_option(label="stain")
             page.get_by_test_id("fewshot-add-selected").click()
-            expect(page.get_by_test_id("fewshot-scan-notice")).to_contain_text("已加入 2 顆", timeout=30_000)
+            expect(page.get_by_test_id("fewshot-scan-notice")).to_contain_text("已加入 2 個樣本", timeout=30_000)
             expect(page.get_by_test_id("fewshot-bank-summary")).to_contain_text("5 個樣本")
             updated_summary = page.get_by_test_id("fewshot-bank-summary").inner_text()
             assert "stain 2" in updated_summary or "stain 3" in updated_summary
@@ -7959,7 +7961,7 @@ def test_lv_web_07_scan_01_real_dinov2_visible_reviews_and_appends_candidates(
             page.goto(base_url, wait_until="networkidle")
             page.get_by_role("button", name=re.compile(r"^More tools")).click()
             page.get_by_test_id("open-fewshot-samples").click()
-            expect(page.get_by_role("heading", name="以樣搜樣：建立樣本集")).to_be_visible()
+            expect(page.get_by_role("heading", name="建立樣本集", exact=True)).to_be_visible()
 
             page.get_by_test_id("fewshot-sample-folders").fill(str(sample_root))
             page.get_by_test_id("fewshot-object-source").select_option("yolo")
@@ -8014,7 +8016,7 @@ def test_lv_web_07_scan_01_real_dinov2_visible_reviews_and_appends_candidates(
                 expect(item.get_by_role("checkbox")).to_be_checked()
             assert visible_labels == {"target-scratch.png": "scratch", "target-stain.png": "stain"}
             page.get_by_test_id("fewshot-add-selected").click()
-            expect(page.get_by_test_id("fewshot-scan-notice")).to_contain_text("已加入 2 顆", timeout=300_000)
+            expect(page.get_by_test_id("fewshot-scan-notice")).to_contain_text("已加入 2 個樣本", timeout=300_000)
             expect(page.get_by_test_id("fewshot-bank-summary")).to_contain_text("4 個樣本", timeout=30_000)
             assert add_responses and add_responses[-1]["sample_bank"]["sample_count"] == 4
             assert add_responses[-1]["sample_bank"]["feature_dimension"] == 384

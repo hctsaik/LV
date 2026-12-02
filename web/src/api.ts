@@ -119,7 +119,7 @@ export type DetectionEvaluation = {
   warnings: Array<"NO_PREDICTIONS_MATCHED" | "CLASS_NAMESPACE_MISMATCH" | "CONSENSUS_NOT_PROVIDED">;
 };
 
-const nativeFolderGrants = new Map<string, string>();
+const nativeFolderGrants = new Map<string, { grantId: string; displayName?: string }>();
 
 export type AnomalyModel = {
   model_id: string;
@@ -1570,6 +1570,13 @@ export type FalsePositiveCase = {
 
 export type FalsePositiveCasesResponse = { items: FalsePositiveCase[]; total: number };
 
+const grantErrorZh: Record<string, string> = {
+  NATIVEAPP_HOST_UNAVAILABLE: "無法連線到 NativeApp 的資料夾授權服務。請重新開啟 LV 並選取資料夾。",
+  FOLDER_GRANT_REJECTED: "NativeApp 無法驗證此資料夾的授權。請用「從裝置選擇資料夾」重新選取。",
+  FOLDER_GRANT_REQUIRED: "請使用 NativeApp 的資料夾選擇器，為每個資料夾授權。",
+  FOLDER_GRANT_MISMATCH: "此資料夾與 NativeApp 的授權不符，請重新選取。",
+};
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const base = window.NATIVEAPP_LOCAL_API || "";
   const response = await fetch(base + path, {
@@ -1579,6 +1586,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const body = await response.json().catch(() => null);
   if (!response.ok) {
     const detail = body?.detail;
+    const code = body?.code ?? detail?.code;
+    if (document.documentElement.lang === "zh-Hant" && typeof code === "string" && grantErrorZh[code]) {
+      throw new Error(grantErrorZh[code]);
+    }
     const message = body?.message || (typeof detail === "string" ? detail : detail?.message);
     throw new Error(message || "Local API request failed (" + response.status + ")");
   }
@@ -1731,7 +1742,9 @@ export const api = {
   createFewshotMonitorWorkspace: (input: {
     sample_bank_id: string;
     target_folders: string[];
+    folder_grant_ids?: Array<string | null>;
     workspace_dir: string;
+    workspace_folder_grant_id?: string | null;
     k: number;
   }) => request<FewshotMonitorStatus>("/api/v1/fewshot/monitors/workspaces", {
     method: "POST",
@@ -1950,11 +1963,11 @@ export const api = {
   ),
   visualizePredictionMining: (runId: string, folder: string, iou: number, lowConf: number) => request<VisualizePredictionMining>(
     "/api/v1/runs/" + encodeURIComponent(runId) + "/prediction-mining",
-    { method: "POST", body: JSON.stringify({ prediction_folder: folder, prediction_folder_grant_id: nativeFolderGrants.get(folder), iou, low_conf: lowConf }) },
+    { method: "POST", body: JSON.stringify({ prediction_folder: folder, prediction_folder_grant_id: nativeFolderGrants.get(folder)?.grantId, iou, low_conf: lowConf }) },
   ),
   visualizePredictionOverlay: (runId: string, index: number, folder: string) =>
     requestBlob("/api/v1/runs/" + encodeURIComponent(runId) + "/prediction-mining/" + index + "/overlay",
-      { prediction_folder: folder, prediction_folder_grant_id: nativeFolderGrants.get(folder) }),
+      { prediction_folder: folder, prediction_folder_grant_id: nativeFolderGrants.get(folder)?.grantId }),
   visualizeViewsHtml: (runId: string) =>
     requestGetBlob("/api/v1/runs/" + encodeURIComponent(runId) + "/views.html"),
   visualizeReviewHandoff: (runId: string, input: ({
@@ -2039,9 +2052,27 @@ export const api = {
     }),
   }),
   rememberFolderGrant: (path: string, grantId: string) => {
-    nativeFolderGrants.set(path, grantId);
+    nativeFolderGrants.set(path, { grantId });
   },
-  folderGrantIds: (paths: string[]) => paths.map((path) => nativeFolderGrants.get(path) || null),
+  acceptFolderSelection: (selected: HostFolderResult): string[] => {
+    if (selected.canceled) return [];
+    const paths = selected.paths?.length ? selected.paths : selected.path ? [selected.path] : [];
+    const english = document.documentElement.lang === "en";
+    if (selected.grant_id) {
+      if (paths.length > 1) throw new Error(english ? "Choose one folder at a time." : "請一次選擇一個資料夾。");
+      const value = paths[0] ?? `@nativeapp-folder:${selected.grant_id}`;
+      nativeFolderGrants.set(value, {
+        grantId: selected.grant_id,
+        displayName: paths.length ? undefined : selected.display_name?.trim() || (english ? "Selected folder" : "已選資料夾"),
+      });
+      return [value];
+    }
+    if (!paths.length) throw new Error(english ? "No folder was returned by NativeApp." : "NativeApp 沒有傳回資料夾。");
+    return paths;
+  },
+  folderName: (path: string) => nativeFolderGrants.get(path)?.displayName || path.split(/[\\/]/).filter(Boolean).at(-1) || path,
+  folderTitle: (path: string) => nativeFolderGrants.get(path)?.displayName || path,
+  folderGrantIds: (paths: string[]) => paths.map((path) => nativeFolderGrants.get(path)?.grantId || null),
   evaluateDetections: (input: {
     folders: string[];
     folderGrantIds: Array<string | null>;
@@ -2195,6 +2226,7 @@ export const api = {
   ),
   createGroupDiffJob: (input: {
     good_dirs: string[]; bad_dirs: string[]; model_id: string;
+    good_folder_grant_ids?: Array<string | null>; bad_folder_grant_ids?: Array<string | null>;
     n_perm: 100 | 200 | 500; alpha: 0.01 | 0.05 | 0.1; top_k: number; seed: number;
   }) => request<{ job_id: string; state: string }>("/api/v1/groupdiff/jobs", {
     method: "POST", body: JSON.stringify(input),
@@ -2216,9 +2248,9 @@ export const api = {
   groupDiffPca: (runId: string) => request<GroupDiffPca>(
     "/api/v1/groupdiff/runs/" + encodeURIComponent(runId) + "/pca",
   ),
-  exportGroupDiff: (runId: string, outputDir: string) => request<{ count: number; files: string[] }>(
+  exportGroupDiff: (runId: string, outputDir: string, outputFolderGrantId?: string | null) => request<{ count: number; files: string[] }>(
     "/api/v1/groupdiff/runs/" + encodeURIComponent(runId) + "/exports",
-    { method: "POST", body: JSON.stringify({ output_dir: outputDir }) },
+    { method: "POST", body: JSON.stringify({ output_dir: outputDir, output_folder_grant_id: outputFolderGrantId }) },
   ),
   coverageCompleteness: (runId: string, input: CoverageCompletenessInput) =>
     request<CoverageCompletenessResult>(

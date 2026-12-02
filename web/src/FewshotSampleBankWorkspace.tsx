@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   api,
   type FewshotCandidate,
@@ -8,11 +8,14 @@ import {
   type FewshotScan,
   type ModelOption,
 } from "./api";
+import { LocalFolderInput, LocalFolderListInput } from "./AnomalyFolderFields";
+import { useUiLanguage } from "./UiLanguage";
+import "./anomalySampling.css";
 
 type Props = { models: ModelOption[]; connected: boolean };
 
 function splitLines(value: string) {
-  return value.split(/\r?\n|,/).map((item) => item.trim()).filter(Boolean);
+  return value.split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
 }
 
 function pause(ms: number) {
@@ -20,7 +23,8 @@ function pause(ms: number) {
 }
 
 export default function FewshotSampleBankWorkspace({ models, connected }: Props) {
-  const availableModels = models.filter((model) => model.available);
+  const { t } = useUiLanguage();
+  const availableModels = useMemo(() => models.filter((model) => model.available), [models]);
   const [sampleFolders, setSampleFolders] = useState("");
   const [modelId, setModelId] = useState("");
   const [objectSource, setObjectSource] = useState<"yolo" | "whole_image">("yolo");
@@ -63,32 +67,46 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
   const [monitorQueueLimit, setMonitorQueueLimit] = useState(30);
 
   useEffect(() => {
-    if (!modelId && availableModels.length) {
-      const preferred = availableModels.find((item) => item.model_id === "dinov2_vits14") || availableModels[0];
+    if (modelId || !availableModels.length) return;
+    const preferred = availableModels.find((item) => item.model_id === "dinov2_vits14") || availableModels[0];
+    if (!connected) {
       setModelId(preferred.model_id);
+      return;
     }
-  }, [availableModels, modelId]);
+    let current = true;
+    void api.anomalyModels().then(({ items }) => {
+      if (!current) return;
+      const saved = items.find((model) => model.active && model.saved);
+      const compatible = availableModels.find((model) => model.model_id === saved?.meta.model);
+      setModelId((selected) => selected || compatible?.model_id || preferred.model_id);
+    }).catch(() => {
+      if (current) setModelId((selected) => selected || preferred.model_id);
+    });
+    return () => { current = false; };
+  }, [availableModels, connected, modelId]);
 
-  async function chooseFewshotFolder(target: "sample" | "scan" | "export" | "legacy") {
-    const reportError = target === "scan" ? setScanError : target === "export" ? setExportError : setError;
-    const reportNotice = target === "scan" ? setScanNotice : target === "export" ? setExportNotice : setNotice;
+  async function chooseFewshotFolder(target: "sample" | "scan" | "export" | "legacy" | "monitor") {
+    const feedback = { sample: [setError, setNotice], scan: [setScanError, setScanNotice], export: [setExportError, setExportNotice],
+      legacy: [setError, setNotice], monitor: [setMonitorError, setMonitorNotice] };
+    const [reportError, reportNotice] = feedback[target];
     reportError("");
     reportNotice("");
     if (!window.cimHost?.chooseFile) {
-      reportNotice("NativeApp 資料夾選擇器尚未連線；可在欄位中輸入本機資料夾路徑。");
+      reportNotice("目前無法開啟本機資料夾選擇視窗。可在欄位輸入資料夾路徑。");
       return;
     }
     try {
       const result = await window.cimHost.chooseFile();
       if (result.canceled) return;
-      const chosen = result.paths?.length ? result.paths : (result.path ? [result.path] : []);
-      if (chosen.length !== 1) throw new Error("請一次選擇一個資料夾，才能綁定 NativeApp 權限。");
+      const chosen = api.acceptFolderSelection(result);
+      if (chosen.length !== 1) throw new Error("請一次選擇一個本機資料夾。");
       const path = chosen[0];
-      if (!path) throw new Error("NativeApp 沒有回傳資料夾路徑。");
       if (target === "export") {
         setExportDirectory(path);
       } else if (target === "legacy") {
         setLegacyBankFolder(path);
+      } else if (target === "monitor") {
+        setMonitorDirectory(path);
       } else {
         const current = target === "sample" ? sampleFolders : targetFolders;
         const paths = splitLines(current);
@@ -98,8 +116,7 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
         const update = target === "sample" ? setSampleFolders : setTargetFolders;
         update((value) => [...new Set([...splitLines(value), path])].join("\n"));
       }
-      if (result.grant_id) api.rememberFolderGrant(path, result.grant_id);
-      reportNotice("已選擇 NativeApp 資料夾；送出時會驗證對應的本機權限。");
+      reportNotice("已選擇「" + api.folderName(path) + "」。");
     } catch (reason) {
       reportError(reason instanceof Error ? reason.message : "NativeApp 資料夾選擇失敗。");
     }
@@ -124,7 +141,7 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
         folder_grant_ids: api.folderGrantIds(folders),
         model_id: modelId,
         object_source: objectSource,
-        class_names: splitLines(classNames),
+        class_names: splitLines(classNames.replaceAll(",", "\n")),
       });
       let job = await api.fewshotSampleBankJob(created.job_id);
       while (["queued", "running", "cancelling"].includes(job.state)) {
@@ -137,7 +154,7 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
       }
       setBank(job.result);
       setBankIdInput(job.result.sample_bank_id);
-      setNotice("樣本集已保存至 LV_CACHE_DIR，可用樣本集 ID 重新讀回。這個步驟沒有建立 anomaly model。");
+      setNotice("樣本集已儲存，可用樣本集 ID 重新讀回。");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "建立樣本集失敗。");
     } finally {
@@ -244,7 +261,7 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
         ...current,
         ...Object.fromEntries(selectedCandidates.map((candidate) => [candidate.item_id, false])),
       }));
-      setScanNotice(`已加入 ${result.added} 顆到樣本集；略過 ${result.skipped} 顆。後續海掃會使用更新後的 bank。`);
+      setScanNotice(`已加入 ${result.added} 個樣本，略過 ${result.skipped} 個。下次掃描會使用更新後的樣本集。`);
     } catch (reason) {
       setAddError(reason instanceof Error ? reason.message : "加入樣本集失敗。");
     } finally {
@@ -284,14 +301,18 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
   }
 
   async function initializeMonitor() {
-    if (!bank || !splitLines(targetFolders).length || !monitorDirectory.trim()) {
+    const folders = splitLines(targetFolders);
+    const workspace = monitorDirectory.trim();
+    if (!bank || !folders.length || !workspace) {
       setMonitorError("請先建立樣本集、選擇目標資料夾並指定獨立的監看工作區。");
       return null;
     }
     const initialized = await api.createFewshotMonitorWorkspace({
       sample_bank_id: bank.sample_bank_id,
-      target_folders: splitLines(targetFolders),
-      workspace_dir: monitorDirectory.trim(),
+      target_folders: folders,
+      folder_grant_ids: api.folderGrantIds(folders),
+      workspace_dir: workspace,
+      workspace_folder_grant_id: api.folderGrantIds([workspace])[0],
       k: monitorK,
     });
     setMonitorWorkspaceId(initialized.monitor_workspace_id);
@@ -363,21 +384,29 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
     }
   }
 
+  const steps = [["fewshot-sample-title", t("Sample bank", "樣本集")],
+    ["fewshot-scan-title", t("Scan, review, and export", "掃描、確認與匯出")],
+    ["fewshot-monitor-title", t("Monitor", "監看")]];
+
   return (
     <main className="anomaly-workspace" aria-labelledby="fewshot-title" data-testid="fewshot-sample-workspace">
       <section className="anomaly-card">
-        <div className="eyebrow">FEW-SHOT SEARCH · STEP 1</div>
-        <h1 id="fewshot-title">以樣搜樣：建立樣本集</h1>
-        <p>選擇小樣本資料夾並建立本機特徵 bank。這個流程直接使用特徵模型，不必先建立瑕疵偵測模型。</p>
+        <h1 id="fewshot-title">以樣搜樣</h1>
+        <p>用少量有標記的範例，在其他資料夾找出相似物件，再人工確認建議類別。</p>
+        <nav className="anomaly-workflow-steps" aria-label={t("Search by example steps", "以樣搜樣步驟")}>
+          {steps.map(([id, label], index) => <button key={id} type="button" className="secondary-action" onClick={() => {
+            const heading = document.getElementById(id);
+            heading?.focus({ preventScroll: true });
+            heading?.scrollIntoView({ block: "start" });
+          }}>{index + 1}. {label}</button>)}
+        </nav>
+        <h2 id="fewshot-sample-title" tabIndex={-1}>建立樣本集</h2>
         <form className="anomaly-build-form" onSubmit={(event) => void build(event)}>
-          <label className="anomaly-wide">樣本資料夾（每行一個本機路徑）
-            <textarea aria-label="以樣搜樣樣本資料夾" data-testid="fewshot-sample-folders" rows={3}
-              placeholder={'C:\\datasets\\samples\\set-a'} value={sampleFolders} disabled={working}
-              onChange={(event) => setSampleFolders(event.target.value)} />
-            <small>YOLO 模式使用影像與標註框；整張影像模式不讀取 labels。</small>
-          </label>
+          <LocalFolderListInput caption="樣本資料夾（每行一個本機路徑）" aria-label="以樣搜樣樣本資料夾" data-testid="fewshot-sample-folders"
+            rows={3} placeholder="選擇資料夾，或貼上本機路徑" value={sampleFolders} disabled={working}
+            onChangeValue={setSampleFolders} description="有標註框時選 YOLO 物件，否則可選整張影像。" />
           <button type="button" className="secondary-action anomaly-wide" disabled={working}
-            onClick={() => void chooseFewshotFolder("sample")}>從 NativeApp 選樣本資料夾</button>
+            onClick={() => void chooseFewshotFolder("sample")}>選擇樣本資料夾</button>
           <label>特徵模型
             <select aria-label="以樣搜樣特徵模型" data-testid="fewshot-model" value={modelId}
               disabled={working || availableModels.length === 0}
@@ -408,9 +437,8 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
       </section>
 
       <section className="anomaly-card" aria-labelledby="fewshot-reopen-title">
-        <div className="eyebrow">LOCAL PERSISTENCE</div>
         <h2 id="fewshot-reopen-title">讀回已保存樣本集</h2>
-        <p>樣本集資料留在應用程式的 <code>LV_CACHE_DIR</code>。前端只保存不透明 ID，不取得磁碟路徑或樣本來源路徑。</p>
+        <p>輸入先前儲存的樣本集 ID，即可在這台電腦繼續使用。</p>
         <div className="anomaly-persist-controls">
           <label>樣本集 ID
             <input aria-label="已保存樣本集 ID" data-testid="fewshot-bank-id" value={bankIdInput}
@@ -424,7 +452,7 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
         <details>
           <summary>匯入舊版樣本集</summary>
           <div className="anomaly-persist-controls">
-            <label>舊版樣本集資料夾<input value={legacyBankFolder} disabled={working} onChange={(event) => setLegacyBankFolder(event.target.value)} /></label>
+            <label>舊版樣本集資料夾<LocalFolderInput value={legacyBankFolder} disabled={working} onChangeValue={setLegacyBankFolder} /></label>
             <button type="button" className="secondary-action" disabled={working} onClick={() => void chooseFewshotFolder("legacy")}>選擇舊版樣本集資料夾</button>
             <button type="button" className="run-button" disabled={working || !connected || !legacyBankFolder.trim()} onClick={() => void reloadBank("legacy")}>匯入樣本集</button>
           </div>
@@ -441,22 +469,20 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
       </section>
 
       <section className="anomaly-card" aria-labelledby="fewshot-scan-title" data-testid="fewshot-scan-workspace">
-        <div className="eyebrow">FEW-SHOT SEARCH · STEP 2</div>
-        <h2 id="fewshot-scan-title">海掃候選並確認</h2>
-        <p>以樣本集綁定的模型與整圖／YOLO 語義搜尋目標資料夾。勾選代表採納；可調整建議類別，預覽框只用於人工覆核。</p>
+        <h2 id="fewshot-scan-title" tabIndex={-1}>掃描候選、確認與匯出</h2>
+        <p>候選預設全部勾選。取消勾選即可略過物件，也可以修改建議類別再匯出。</p>
+        {!bank && <p role="status">請先建立、讀回或匯入樣本集。</p>}
         <form className="anomaly-build-form" onSubmit={(event) => void scanTargets(event)}>
-          <label className="anomaly-wide">目標資料夾（每行一個本機路徑）
-            <textarea aria-label="以樣搜樣目標資料夾" data-testid="fewshot-target-folders" rows={3}
-              placeholder={'C:\\datasets\\to-review'} value={targetFolders} disabled={scanWorking || adding || exporting}
-              onChange={(event) => setTargetFolders(event.target.value)} />
-          </label>
+          <LocalFolderListInput caption="目標資料夾（每行一個本機路徑）" aria-label="以樣搜樣目標資料夾" data-testid="fewshot-target-folders"
+            rows={3} placeholder="選擇資料夾，或貼上本機路徑" value={targetFolders} disabled={scanWorking || adding || exporting}
+            onChangeValue={setTargetFolders} />
           <button type="button" className="secondary-action anomaly-wide" disabled={scanWorking || adding || exporting}
-            onClick={() => void chooseFewshotFolder("scan")}>從 NativeApp 選目標資料夾</button>
-          <label>前 K 個候選
+            onClick={() => void chooseFewshotFolder("scan")}>選擇目標資料夾</button>
+          <label>最多保留候選數
             <input aria-label="以樣搜樣前 K 個" data-testid="fewshot-top-k" type="number" min={10} max={500} step={10}
               value={topK} disabled={scanWorking || adding || exporting} onChange={(event) => setTopK(Number(event.target.value))} />
           </label>
-          <label>粗框信心預篩
+          <label>候選框最低信心
             <input aria-label="以樣搜樣粗框信心" data-testid="fewshot-min-confidence" type="number" min={0} max={1} step={0.05}
               value={minProposalConfidence} disabled={scanWorking || adding || exporting}
               onChange={(event) => setMinProposalConfidence(Number(event.target.value))} />
@@ -481,13 +507,13 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
           <div className="anomaly-model-status" data-testid="fewshot-scan-summary">
             <strong>{scan.done ? "以樣搜樣掃描完成" : "以樣搜樣掃描未完成"}</strong>
             <span>候選 {scan.candidate_count} · 已評分 {scan.objects_scored} 個 · 相似度 ≥ {similarityThreshold.toFixed(2)} 顯示 {eligibleCandidates.length} 個</span>
-            <small>Scan {scan.scan_id} · bank {scan.sample_bank_id}</small>
+            <small>{t("Scan", "掃描編號")} {scan.scan_id} · {t("Sample bank", "樣本集")} {scan.sample_bank_id}</small>
           </div>
           <div className="anomaly-review-actions" aria-label="以樣搜樣匯出" data-testid="fewshot-export-workspace">
             <label>YOLO＋CSV 輸出資料夾
-              <input aria-label="以樣搜樣輸出資料夾" data-testid="fewshot-export-directory" value={exportDirectory}
+              <LocalFolderInput aria-label="以樣搜樣輸出資料夾" data-testid="fewshot-export-directory" value={exportDirectory}
                 disabled={exporting || scanWorking || adding}
-                onChange={(event) => setExportDirectory(event.target.value)} />
+                onChangeValue={setExportDirectory} />
             </label>
             <button type="button" className="secondary-action" disabled={exporting || scanWorking || adding}
               onClick={() => void chooseFewshotFolder("export")}>選擇輸出資料夾</button>
@@ -505,7 +531,7 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
           </div>
           {eligibleCandidates.length > 0 && <>
             <div className="anomaly-review-actions">
-              <span>{selectedCandidates.length} 顆已勾選 · 未勾選項目不會加入 bank</span>
+              <span>已勾選 {selectedCandidates.length} 個候選</span>
               <button type="button" className="run-button" data-testid="fewshot-add-selected"
                 disabled={adding || exporting || working || scanWorking || !connected || !selectedCandidates.length}
                 onClick={() => void addCandidates()}>
@@ -523,7 +549,7 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
                   <div className="anomaly-object-details">
                     <strong>{candidate.filename} · 物件 {candidate.obj_index + 1}</strong>
                     <span>建議 {candidate.suggested_class} · 相似度 {candidate.similarity.toFixed(2)}</span>
-                    <span>框 [ {candidate.bbox.map((value) => value.toFixed(3)).join(", ")} ] · {candidate.reason}</span>
+                    <span>標註框 [ {candidate.bbox.map((value) => value.toFixed(3)).join(", ")} ]</span>
                     <label className="anomaly-curation-choice">
                       <input type="checkbox" aria-label={`採納 ${candidate.filename} ${candidate.suggested_class}`}
                         checked={isAccepted(candidate)} disabled={adding || exporting}
@@ -550,15 +576,18 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
       </section>
 
       <section className="anomaly-card" aria-labelledby="fewshot-monitor-title" data-testid="fewshot-monitor-workspace">
-        <div className="eyebrow">FEW-SHOT SEARCH · MONITOR</div>
-        <h2 id="fewshot-monitor-title">監看新影像與待標佇列</h2>
-        <p>監看設定、增量掃描和人工標記沿用本機 `al_service` 工作區；此流程使用目前樣本集，不需建立 anomaly model。</p>
+        <h2 id="fewshot-monitor-title" tabIndex={-1}>監看新影像</h2>
+        <p>以目前樣本集搜尋目標資料夾的新影像。監看設定和待確認項目會儲存在工作區。</p>
+        {!bank ? <p role="status">請先建立、讀回或匯入樣本集。</p>
+          : !splitLines(targetFolders).length && <p role="status">請先在「掃描、確認與匯出」選擇目標資料夾。</p>}
         <div className="anomaly-build-form">
           <label className="anomaly-wide">監看工作區（設定、佇列與人工標記儲存位置）
-            <input aria-label="以樣搜樣監看工作區" data-testid="fewshot-monitor-directory" value={monitorDirectory}
-              disabled={monitorWorking} onChange={(event) => setMonitorDirectory(event.target.value)} />
+            <LocalFolderInput aria-label="以樣搜樣監看工作區" data-testid="fewshot-monitor-directory" value={monitorDirectory}
+              disabled={monitorWorking} onChangeValue={setMonitorDirectory} />
           </label>
-          <label>每次保留前 K 個待標項目
+          {window.cimHost?.chooseFile && <button type="button" className="secondary-action" disabled={monitorWorking}
+            onClick={() => void chooseFewshotFolder("monitor")}>選擇監看工作區資料夾</button>}
+          <label>每次最多保留的待確認項目數
             <input aria-label="以樣搜樣監看前 K 個" data-testid="fewshot-monitor-top-k" type="number" min={10} max={500} step={10}
               value={monitorK} disabled={monitorWorking}
               onChange={(event) => setMonitorK(Number(event.target.value))} />
@@ -576,7 +605,7 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
             </button>
             {monitorWorkspaceId && <a className="secondary-action" data-testid="fewshot-monitor-export-profile"
               href={api.fewshotMonitorProfileUrl(monitorWorkspaceId)} download>
-              匯出 profile.yaml
+              匯出監看設定（profile.yaml）
             </a>}
           </div>
         </div>
@@ -586,9 +615,9 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
         {monitorStatus && <>
           <div className="anomaly-model-status" data-testid="fewshot-monitor-summary">
             <strong>{monitorStatus.last_run ? "監看掃描已執行" : "監看已初始化，尚未執行"}</strong>
-            <span>待標佇列 {monitorStatus.queue_len} 項
+            <span>待確認 {monitorStatus.queue_len} 項
               {monitorStatus.last_run ? ` · 上次新增 ${monitorStatus.last_run.new || 0} 張 · 評分 ${monitorStatus.last_run.objects_scored || 0} 個` : ""}</span>
-            {monitorStatus.last_run?.run_id && <small>Run {monitorStatus.last_run.run_id}</small>}
+            {monitorStatus.last_run?.run_id && <small>掃描編號 {monitorStatus.last_run.run_id}</small>}
           </div>
           {monitorStatus.items.length > 0 && <div className="anomaly-object-list" data-testid="fewshot-monitor-queue">
             {monitorStatus.items.slice(0, monitorQueueLimit).map((item) => (
@@ -626,15 +655,10 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
               載入更多待標項目（+30）
             </button>}
           </div>}
-          {monitorStatus.queue_len === 0 && <p data-testid="fewshot-monitor-empty">佇列空，尚無待標項目。</p>}
+          {monitorStatus.queue_len === 0 && <p data-testid="fewshot-monitor-empty">目前沒有待確認項目。</p>}
         </>}
       </section>
 
-      <section className="anomaly-card">
-        <div className="eyebrow">MIGRATION SCOPE</div>
-        <h2>接下來的 React 步驟</h2>
-        <p>React 已支援建立／讀回樣本集、海掃、相似度篩選、候選確認與改類、回加特徵 bank、YOLO＋CSV 匯出，以及本機監看工作區與待標佇列。真實模型 parity 與 NativeApp folder grant 尚待驗證；此處只表示以樣搜樣操作流程已有 fixture 覆蓋，不代表整個 LV React 遷移已完成。</p>
-      </section>
     </main>
   );
 }

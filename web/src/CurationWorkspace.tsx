@@ -327,23 +327,22 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
     setError("");
     setNotice("");
     if (!window.cimHost?.chooseFile) {
-      setNotice("Native folder picker is not connected. Enter a local folder path or open this app from NativeApp.");
+      setNotice(t("Enter a local destination folder path below.", "請在下方輸入本機目的資料夾路徑。"));
       return;
     }
     try {
       const result = await window.cimHost.chooseFile();
-      if (result.canceled) return;
-      const paths = result.paths?.length ? result.paths : (result.path ? [result.path] : []);
-      if (paths.length !== 1) throw new Error("Choose one destination folder at a time.");
-      if (result.grant_id) api.rememberFolderGrant(paths[0], result.grant_id);
+      const paths = api.acceptFolderSelection(result);
+      if (!paths.length) return;
+      if (paths.length !== 1) throw new Error(t("Choose one destination folder at a time.", "請一次選擇一個目的資料夾。"));
       setSubsetDestination(paths[0]);
       setSubsetDestinationGrantId(result.grant_id || null);
       setSubsetPreview(null);
       setNotice(result.grant_id
-        ? "Output folder selected. NativeApp will verify its folder permission before preview and export."
-        : "Output folder selected.");
+        ? t("Output folder selected. NativeApp will verify its folder permission before preview and export.", "已選取輸出資料夾。NativeApp 會在預覽與匯出前確認授權。")
+        : t("Output folder selected.", "已選取輸出資料夾。"));
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "The folder picker failed.");
+      setError(reason instanceof Error ? reason.message : t("The folder picker failed.", "無法開啟資料夾選擇視窗。"));
     }
   }
 
@@ -536,7 +535,7 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
         <label>
           <span>{t("Filter by source", "來源篩選")}</span>
           <select aria-label={t("Filter curation by source", "依來源篩選策展清單")} value={sourceFilter} onChange={(event) => setSourceFilter(event.target.value)}>
-            <option value="all">All sources ({items.length})</option>
+            <option value="all">{t(`All sources (${items.length})`, `所有來源（${items.length}）`)}</option>
             {sources.map((source) => <option key={source} value={source}>{source} ({items.filter((item) => item.source === source).length})</option>)}
           </select>
         </label>
@@ -547,7 +546,7 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
         <button type="button" disabled={busy || !visibleItems.length || !reasonDraft.trim()} onClick={() => void applyReason()}>{t("Apply reason", "套用理由")}</button>
         {clearConfirmation ? (
           <div className="curation-clear-confirm" role="group" aria-label={t("Confirm clearing curation list", "確認清空策展清單")}>
-            <span>Remove all {items.length} items?</span>
+            <span>{t(`Remove all ${items.length} items?`, `要移除全部 ${items.length} 筆項目嗎？`)}</span>
             <button type="button" disabled={busy} onClick={() => void clearItems()}>{t("Confirm clear list", "確認清空")}</button>
             <button type="button" disabled={busy} onClick={() => setClearConfirmation(false)}>{t("Cancel", "取消")}</button>
           </div>
@@ -557,7 +556,7 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
       </section>
 
       <section className="curation-queue" aria-labelledby="curation-queue-title">
-        <div className="curation-queue-heading"><h2 id="curation-queue-title">{t("Collected samples", "策展樣本")}</h2><span>{visibleItems.length} of {items.length} shown</span></div>
+        <div className="curation-queue-heading"><h2 id="curation-queue-title">{t("Collected samples", "策展樣本")}</h2><span>{t(`${visibleItems.length} of ${items.length} shown`, `顯示 ${visibleItems.length}／${items.length} 筆`)}</span></div>
         {loading ? <div className="curation-empty" role="status">{t("Loading the saved curation list…", "正在載入已儲存的策展清單…")}</div> : visibleItems.length === 0 ? (
           <div className="curation-empty" data-testid="curation-empty">
             {items.length ? <><strong>{t("No samples match this source.", "此來源沒有符合的樣本。")}</strong>
@@ -708,7 +707,7 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
             <h2>{t("Export as YOLO subset", "匯出 YOLO 子集")}</h2>
             <p>{t("Uses the current source filter. Object selections export their original image and full annotations.", "依目前來源篩選匯出。選取物件時會匯出原始影像及完整標註。")}</p>
           </div>
-          <span>{visibleItems.length} selected item(s)</span>
+          <span>{t(`${visibleItems.length} selected item(s)`, `已選 ${visibleItems.length} 筆`)}</span>
         </div>
         <div className="curation-subset-controls">
           <label className="curation-subset-destination">
@@ -716,7 +715,8 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
             <input
               aria-label={t("Subset destination folder", "子集的目的資料夾")}
               data-testid="curation-subset-destination"
-              value={subsetDestination}
+              value={api.folderTitle(subsetDestination)}
+              readOnly={subsetDestination.startsWith("@nativeapp-folder:")}
               onChange={(event) => {
                 setSubsetDestination(event.target.value);
                 setSubsetDestinationGrantId(null);

@@ -21,14 +21,58 @@ const LazyCompareScatter3D = lazy(() => import("./CompareScatter3D"));
 const policyResolutions = [168, 196, 224, 280, 336, 392, 448] as const;
 const defaultObjectPolicy: ComparisonObjectPolicy = { pad: 0.12, target_res: 224, head: "cls" };
 const objectSizeBuckets = ["<32", "32-96", "96-224", ">224"] as const;
-const methods: Array<{ value: ProjectionMethod; label: string }> = [
-  { value: "pca", label: "PCA" },
-  { value: "tsne", label: "t-SNE" },
-  { value: "umap", label: "UMAP" },
-  { value: "lda", label: "LDA (supervised)" },
-  { value: "sumap", label: "Supervised UMAP" },
+const methods: Array<{ value: ProjectionMethod; label: string; zh: string }> = [
+  { value: "pca", label: "PCA", zh: "PCA" },
+  { value: "tsne", label: "t-SNE", zh: "t-SNE" },
+  { value: "umap", label: "UMAP", zh: "UMAP" },
+  { value: "lda", label: "LDA (supervised)", zh: "監督式 LDA" },
+  { value: "sumap", label: "Supervised UMAP", zh: "監督式 UMAP" },
 ];
 const narrowComparison = "(max-width: 800px)";
+
+function comparisonWarningZh(warning: string) {
+  const overlap = warning.match(/^Groups A and B share (\d+) image\(s\); the drift may be understated\.$/);
+  if (overlap) return `A、B 兩組共用 ${overlap[1]} 張影像，漂移分數可能偏低。`;
+  const unreadable = warning.match(/^Skipped (\d+) unreadable image\(s\)\.$/);
+  if (unreadable) return `已略過 ${unreadable[1]} 張無法讀取的影像。`;
+  if (warning === "Object settings used the best available fallback policy; no class purity score was available.") {
+    return "沒有可用的類別純度分數，已採用可用的備用裁切設定。";
+  }
+  if (warning === "No object settings could be measured; the default crop settings are ready.") {
+    return "無法量測物件設定，已備妥預設裁切設定。";
+  }
+  if (warning === "PCA was used because none of the selected projections were available.") {
+    return "選取的投影方式無法使用，已改用 PCA。";
+  }
+  const projection = warning.match(/^(pca|tsne|umap|lda|sumap) (.+)$/);
+  if (projection) {
+    const method = methods.find((option) => option.value === projection[1])?.zh ?? projection[1];
+    const message = projection[2];
+    if (message === "skipped because at least four images are required.") return `${method} 至少需要四張影像，已略過。`;
+    if (message.includes("because the labels have one class") || message.includes("at least two classes")) return `${method} 至少需要兩個類別，已略過。`;
+    if (message === "did not return one coordinate row per image.") return `${method} 的座標筆數與影像數量不符。`;
+    if (message === "returned invalid coordinates.") return `${method} 回傳無效的座標。`;
+    if (message === "is unavailable in this local runtime.") return `本機運算環境無法使用 ${method}。`;
+    if (message.startsWith("could not be computed:")) return `無法計算 ${method} 投影。`;
+  }
+  return warning;
+}
+
+function comparisonProgressZh(job: ComparisonJobStatus | null) {
+  if (!job) return "準備比較";
+  if (job.state === "cancelling") return "正在取消";
+  if (job.phase === "queued") return "等待開始";
+  if (job.phase === "discovery") return "掃描兩組影像";
+  if (job.phase === "autotune") {
+    const counts = job.message.match(/\((\d+\/\d+)\) · (\d+\/\d+)/);
+    return counts ? `量測物件裁切設定（候選 ${counts[1]}，物件 ${counts[2]}）` : "量測物件裁切設定";
+  }
+  if (job.phase === "embedding") {
+    const group = job.message.match(/^Embedding ([AB]) objects \((\d+\/\d+)\)$/);
+    return group ? `擷取 ${group[1]} 組物件特徵（${group[2]}）` : "擷取特徵";
+  }
+  return "比較中";
+}
 
 function AutotuneCandidates({ rows, expanded = false }: { rows: ComparisonRun["autotune_rows"]; expanded?: boolean }) {
   const { t } = useUiLanguage();
@@ -98,7 +142,7 @@ function CompareScatter2D({
   points,
   groups,
   blockId,
-  axisTitles = ["Component 1", "Component 2"],
+  axisTitles,
   selected,
   onSelect,
   onSelectMany,
@@ -112,6 +156,7 @@ function CompareScatter2D({
   onSelectMany: (points: ComparisonPoint[], additive: boolean) => void;
 }) {
   const { t } = useUiLanguage();
+  const axes = axisTitles ?? [t("Component 1", "成分 1"), t("Component 2", "成分 2")];
   const { ref: plotRef, width } = useChartWidth(860);
   const height = Math.max(300, Math.min(600, Math.round(width * 480 / 860)));
   const { coordinates, ticks, bounds: { left, right, top, bottom } } = useMemo(() => chartGeometry(points, width, height), [points, width, height]);
@@ -226,7 +271,8 @@ function CompareScatter2D({
         ref={plotRef}
         viewBox={`0 0 ${width} ${height}`}
         role="group"
-        aria-label={`${groups.A.name} and ${groups.B.name} embedding comparison scatter plot${blockId === undefined ? "" : `, block ${blockId}`}`}
+        aria-label={t(`${groups.A.name} and ${groups.B.name} embedding comparison scatter plot${blockId === undefined ? "" : `, block ${blockId}`}`,
+          `${groups.A.name} 與 ${groups.B.name} 的特徵比較散點圖${blockId === undefined ? "" : `，區塊 ${blockId}`}`)}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
@@ -244,8 +290,8 @@ function CompareScatter2D({
           ))}
           <path className="comparison-chart-axis" d={`M ${left} ${top} V ${bottom} H ${right}`} />
         </g>
-        <text className="comparison-chart-label" x={(left + right) / 2} y={height - 13} textAnchor="middle">{axisTitles[0]}</text>
-        <text className="comparison-chart-label" transform={`translate(16 ${(top + bottom) / 2}) rotate(-90)`} textAnchor="middle">{axisTitles[1]}</text>
+        <text className="comparison-chart-label" x={(left + right) / 2} y={height - 13} textAnchor="middle">{axes[0]}</text>
+        <text className="comparison-chart-label" transform={`translate(16 ${(top + bottom) / 2}) rotate(-90)`} textAnchor="middle">{axes[1]}</text>
         {points.map((point, position) => {
           const key = pointKey(point);
           const at = coordinates.get(key);
@@ -257,7 +303,7 @@ function CompareScatter2D({
               key={key}
               role="button"
               tabIndex={key === tabbablePoint ? 0 : -1}
-              aria-label={`Select ${point.filename} from group ${point.group}`}
+              aria-label={t(`Select ${point.filename} from group ${point.group}`, `選取 ${point.group} 組的 ${point.filename}`)}
               data-testid={`${testPrefix}-point`}
               data-group={point.group}
               data-index={point.index}
@@ -328,10 +374,10 @@ function FolderList({
       {folders.length > 0 && (
         <ul className="folder-list" aria-label={t(`${title} folders`, `群組 ${group} 的資料夾`)}>
           {folders.map((folder) => (
-            <li key={folder} title={folder}>
+            <li key={folder} title={api.folderTitle(folder)}>
               <span className="folder-chip-dot" />
-              <span className="folder-chip-name">{folder.split(/[\\/]/).filter(Boolean).at(-1) || folder}</span>
-              <button type="button" aria-label={`Remove ${folder}`} onClick={() => remove(folder)} disabled={disabled}>×</button>
+              <span className="folder-chip-name">{api.folderName(folder)}</span>
+              <button type="button" aria-label={t(`Remove ${api.folderTitle(folder)}`, `移除 ${api.folderTitle(folder)}`)} onClick={() => remove(folder)} disabled={disabled}>×</button>
             </li>
           ))}
         </ul>
@@ -376,6 +422,7 @@ function ImageCard({
   point: ComparisonPoint;
   onSelect: () => void;
 }) {
+  const { t } = useUiLanguage();
   const bbox = record.bbox;
   return (
     <button className="compare-image-card" type="button" onClick={onSelect} title={record.filename}>
@@ -384,8 +431,8 @@ function ImageCard({
         {bbox && <i style={{ left: `${(bbox[0] - bbox[2] / 2) * 100}%`, top: `${(bbox[1] - bbox[3] / 2) * 100}%`, width: `${bbox[2] * 100}%`, height: `${bbox[3] * 100}%` }} />}
       </span>
       <strong>{record.filename}</strong>
-      <small>{record.label}{record.score === null ? "" : ` · conf ${record.score.toFixed(2)}`}</small>
-      <span className="sr-only">At {point.x.toFixed(2)}, {point.y.toFixed(2)}</span>
+      <small>{record.label}{record.score === null ? "" : t(` · conf ${record.score.toFixed(2)}`, ` · 信心 ${record.score.toFixed(2)}`)}</small>
+      <span className="sr-only">{t(`At ${point.x.toFixed(2)}, ${point.y.toFixed(2)}`, `座標 ${point.x.toFixed(2)}, ${point.y.toFixed(2)}`)}</span>
     </button>
   );
 }
@@ -458,13 +505,13 @@ export default function CompareDistributions({
     const policy = { ...policyDraft, pad: Number(policyDraft.pad.toFixed(2)) };
     setAppliedObjectPolicy(policy);
     invalidateResult();
-    setNotice("Manual object settings applied. Run the comparison again to use them.");
+    setNotice(t("Manual object settings applied. Run the comparison again to use them.", "已套用手動物件設定。請重新執行比較以使用這些設定。"));
   }
 
   function restoreAutomaticObjectPolicy() {
     setAppliedObjectPolicy(null);
     invalidateResult();
-    setNotice("Automatic object tuning restored. Run the comparison again to retune.");
+    setNotice(t("Automatic object tuning restored. Run the comparison again to retune.", "已恢復自動物件調校。請重新執行比較以再次量測。"));
   }
 
   useEffect(() => {
@@ -567,17 +614,9 @@ export default function CompareDistributions({
       return;
     }
     try {
-      const result = await window.cimHost.chooseFile();
-      if (result.canceled) return;
-      const chosen = result.paths?.length ? result.paths : result.path ? [result.path] : [];
-      if (!chosen.length) throw new Error("The host did not return a folder path.");
-      if (result.grant_id && chosen.length !== 1) {
-        throw new Error("The NativeApp picker returned one folder permission for multiple folders. Choose one folder at a time.");
-      }
-      if (result.grant_id) api.rememberFolderGrant(chosen[0], result.grant_id);
-      chosen.forEach((path) => addChosenFolder(side, path));
+      api.acceptFolderSelection(await window.cimHost.chooseFile()).forEach((path) => addChosenFolder(side, path));
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "The folder picker failed.");
+      setError(reason instanceof Error ? reason.message : t("The folder picker failed.", "無法開啟資料夾選擇器。"));
     }
   }
 
@@ -587,11 +626,11 @@ export default function CompareDistributions({
     if (draftA.trim() && !selectedA.includes(draftA.trim())) selectedA.push(draftA.trim());
     if (draftB.trim() && !selectedB.includes(draftB.trim())) selectedB.push(draftB.trim());
     if (!selectedA.length || !selectedB.length) {
-      setError("Add at least one folder to both Folder A and Folder B.");
+      setError(t("Add at least one folder to both Folder A and Folder B.", "請為 A、B 各加入至少一個資料夾。"));
       return;
     }
     if (!modelId) {
-      setError("Install a supported LV model to enable comparison.");
+      setError(t("Install a supported LV model to enable comparison.", "請安裝支援的 LV 模型後再比較。"));
       return;
     }
     setError("");
@@ -628,11 +667,11 @@ export default function CompareDistributions({
         await new Promise((resolve) => window.setTimeout(resolve, 350));
       }
       if (!latest || !["completed", "failed", "cancelled"].includes(latest.state)) {
-        throw new Error("The comparison is taking too long. Cancel it and retry with a smaller dataset.");
+        throw new Error(t("The comparison is taking too long. Cancel it and retry with a smaller dataset.", "比較耗時過長。請取消後改用較小的資料集再試。"));
       }
-      if (latest.state === "failed") throw new Error(latest.error?.message || "The comparison failed.");
+      if (latest.state === "failed") throw new Error(latest.error?.message || t("The comparison failed.", "比較失敗。"));
       if (latest.state === "cancelled") {
-        setNotice("Comparison cancelled. Update the folders or settings and try again.");
+        setNotice(t("Comparison cancelled. Update the folders or settings and try again.", "已取消比較。請調整資料夾或設定後再試。"));
         return;
       }
       if (tuneOnly) {
@@ -641,7 +680,7 @@ export default function CompareDistributions({
         setPolicyDraft(latest.tuning_result.policy);
         return;
       }
-      if (!latest.run_id) throw new Error("The worker completed without returning a comparison result.");
+      if (!latest.run_id) throw new Error(t("The worker completed without returning a comparison result.", "本機運算服務已完成，但未回傳比較結果。"));
       const value = await api.comparison(latest.run_id);
       setRun(value);
       setRunId(latest.run_id);
@@ -653,7 +692,7 @@ export default function CompareDistributions({
       setMaxConfidence(1);
       setMinShortPx(0);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "The comparison failed.");
+      setError(reason instanceof Error ? reason.message : t("The comparison failed.", "比較失敗。"));
     } finally {
       setBusy(false);
     }
@@ -665,7 +704,7 @@ export default function CompareDistributions({
       await api.cancelComparison(job.job_id);
       setJob((current) => current ? { ...current, state: "cancelling", message: "Cancellation requested" } : current);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not cancel the comparison.");
+      setError(reason instanceof Error ? reason.message : t("Could not cancel the comparison.", "無法取消比較。"));
     }
   }
 
@@ -700,9 +739,9 @@ export default function CompareDistributions({
       const selections: ComparisonCurationSelection[] = selectedPoints.map(({ group, index }) => ({ group, index }));
       const result = await api.addComparisonCuration(runId, selections);
       onCurationCountChange(result.total);
-      setCurationFeedback({ message: `Added ${result.added} image(s) to curation; skipped ${result.skipped} duplicate(s).`, complete: true });
+      setCurationFeedback({ message: t(`Added ${result.added} image(s) to curation; skipped ${result.skipped} duplicate(s).`, `已將 ${result.added} 張影像加入策展清單，略過 ${result.skipped} 張重複影像。`), complete: true });
     } catch (reason) {
-      setCurationFeedback({ message: reason instanceof Error ? reason.message : "Could not add selected images to curation.", complete: false });
+      setCurationFeedback({ message: reason instanceof Error ? reason.message : t("Could not add selected images to curation.", "無法將選取的影像加入策展清單。"), complete: false });
     } finally {
       setAddingToCuration(false);
     }
@@ -710,11 +749,13 @@ export default function CompareDistributions({
 
   const focused = run ? selectedRecord(focus, run) : null;
   const groups: ComparisonGroups = {
-    A: { name: run?.name_a || "Folder A", color: "#3498db", symbol: "circle" },
-    B: { name: run?.name_b || "Folder B", color: "#e74c3c", symbol: "square" },
+    A: { name: run?.name_a || t("Folder A", "資料夾 A"), color: "#3498db", symbol: "circle" },
+    B: { name: run?.name_b || t("Folder B", "資料夾 B"), color: "#e74c3c", symbol: "square" },
   };
-  const projectionLabel = methods.find((option) => option.value === projection?.method)?.label;
-  const requestedProjectionLabel = methods.find((option) => option.value === projection?.requested_method)?.label;
+  const projectionOption = methods.find((option) => option.value === projection?.method);
+  const requestedProjectionOption = methods.find((option) => option.value === projection?.requested_method);
+  const projectionLabel = projectionOption && t(projectionOption.label, projectionOption.zh);
+  const requestedProjectionLabel = requestedProjectionOption && t(requestedProjectionOption.label, requestedProjectionOption.zh);
   const hasFolderA = Boolean(foldersA.length || draftA.trim());
   const hasFolderB = Boolean(foldersB.length || draftB.trim());
   const hasBothGroups = hasFolderA && hasFolderB;
@@ -757,7 +798,7 @@ export default function CompareDistributions({
           {unit === "object" ? (
             <>
               <details className="comparison-disclosure" open={cropSettingsOpen} onToggle={(event) => setCropSettingsOpen(event.currentTarget.open)}>
-                <summary>{t("Object crop settings", "物件裁切設定")}{appliedObjectPolicy ? " · Manual" : " · Automatic"}</summary>
+                <summary>{t("Object crop settings", "物件裁切設定")}{appliedObjectPolicy ? t(" · Manual", "・手動") : t(" · Automatic", "・自動")}</summary>
                 <fieldset className="object-policy-editor" aria-label={t("Object embedding settings", "物件特徵設定")} data-testid="object-policy-editor" disabled={busy}>
                 <div className="object-policy-grid">
                   <label className="field-label" htmlFor="compare-policy-pad">{t("Padding", "裁切留白")}</label>
@@ -780,7 +821,7 @@ export default function CompareDistributions({
                   <button type="button" className="secondary-action" onClick={applyManualObjectPolicy} disabled={busy}>{t("Apply manual settings", "套用手動設定")}</button>
                   {appliedObjectPolicy && <button type="button" className="text-action" onClick={restoreAutomaticObjectPolicy}>{t("Use automatic tuning", "改用自動調校")}</button>}
                 </div>
-                <p className="field-note">{appliedObjectPolicy ? `Manual policy active: pad ${appliedObjectPolicy.pad} · ${appliedObjectPolicy.target_res} · ${appliedObjectPolicy.head}.` : "Automatic tuning runs on the smaller group; apply a manual policy here when needed."}</p>
+                <p className="field-note">{appliedObjectPolicy ? t(`Manual policy active: pad ${appliedObjectPolicy.pad} · ${appliedObjectPolicy.target_res} · ${appliedObjectPolicy.head}.`, `已套用手動設定・留白 ${appliedObjectPolicy.pad}・解析度 ${appliedObjectPolicy.target_res}・${appliedObjectPolicy.head}。`) : t("Automatic tuning runs on the smaller group; apply a manual policy here when needed.", "自動調校會在資料量較小的組別量測。有需要時可在此套用手動設定。")}</p>
                 </fieldset>
               </details>
               <label className="field-label field-label-spaced" htmlFor="compare-classes">{t("Class names override (optional)", "手動指定類別名稱（選填）")}</label>
@@ -828,7 +869,7 @@ export default function CompareDistributions({
         <div className="results-header">
           <div><h2 ref={resultHeading} tabIndex={-1}>{run ? t(`${run.name_a} vs ${run.name_b}`, `${run.name_a} 與 ${run.name_b}`) : t("Your comparison workspace is ready", "比較工作區已就緒")}</h2><p>{run ? `${run.unit === "whole" ? t("Whole images", "整張影像") : t("Objects by class", "物件級・按類別")} · ${models.find((model) => model.model_id === run.model)?.name || run.model}` : t("Compare overall distributions for dataset versions, training splits or sources.", "比較不同版本、資料分割或來源的整體分布。")}</p></div>
         </div>
-        {busy && <div className="progress-card" data-testid="compare-job-status" role="status"><div className="progress-row"><span>{job?.message || "Preparing comparison"}</span><strong>{Math.round(job?.percent || 0)}%</strong></div><div className="progress-track"><div className="progress-fill" style={{ width: Math.max(3, job?.percent || 0) + "%" }} /></div><div className="progress-foot">{job?.done || 0} / {job?.total || "—"} images or objects</div></div>}
+        {busy && <div className="progress-card" data-testid="compare-job-status" role="status"><div className="progress-row"><span>{t(job?.message || "Preparing comparison", comparisonProgressZh(job))}</span><strong>{Math.round(job?.percent || 0)}%</strong></div><div className="progress-track"><div className="progress-fill" style={{ width: Math.max(3, job?.percent || 0) + "%" }} /></div><div className="progress-foot">{job?.done || 0} / {job?.total || "—"} {t("images or objects", "筆（影像或物件）")}</div></div>}
         {!busy && job?.state === "completed" && <div className="completion-label" data-testid="compare-job-status">
           {job.tuning_result ? t("✓ Tuning complete", "✓ 量測完成") : t("✓ Completed", "✓ 比較完成")}
         </div>}
@@ -836,27 +877,30 @@ export default function CompareDistributions({
         {!busy && job?.tuning_result && <section className="drift-card" aria-label={t("Object tuning results", "物件設定量測結果")}>
           <p>{t(`Measured on the smaller group (${job.tuning_result.group}). Use Run comparison to compare both groups.`,
             `已於較小的 ${job.tuning_result.group} 組量測。按「開始比較」即可比較兩組資料。`)}</p>
-          {job.tuning_result.warnings.map((warning) => <p key={warning} className="comparison-chart-caption">{warning}</p>)}
+          {job.tuning_result.warnings.map((warning) => <p key={warning} className="comparison-chart-caption">{t(warning, comparisonWarningZh(warning))}</p>)}
           <AutotuneCandidates rows={job.tuning_result.autotune_rows} expanded />
         </section>}
 
         {run ? (
           <>
-            {run.warnings.map((warning) => <p key={warning} className="alert alert-warning" role="status">{warning}</p>)}
+            {run.warnings.map((warning) => <p key={warning} className="alert alert-warning" role="status">{t(warning, comparisonWarningZh(warning))}</p>)}
             {run.a_only && Object.keys(run.a_only).length > 0 || run.b_only && Object.keys(run.b_only).length > 0 ? (
               <div className="alert alert-warning" role="status">
-                Classes only in {run.name_a}: {Object.entries(run.a_only).map(([label, count]) => `${label} (${count})`).join(", ") || "—"}
-                {" · "}only in {run.name_b}: {Object.entries(run.b_only).map(([label, count]) => `${label} (${count})`).join(", ") || "—"}
+                {t(`Classes only in ${run.name_a}:`, `${run.name_a} 獨有類別`)} {Object.entries(run.a_only).map(([label, count]) => `${label} (${count})`).join(", ") || "—"}
+                {" · "}{t(`only in ${run.name_b}:`, `${run.name_b} 獨有類別`)} {Object.entries(run.b_only).map(([label, count]) => `${label} (${count})`).join(", ") || "—"}
               </div>
             ) : null}
-            {run.policy && <div className="policy-summary" data-testid="compare-policy">{run.policy_source === "manual" ? "Manual object policy" : "Automatic object policy"}: pad {run.policy.pad} · resolution {run.policy.target_res} · {run.policy.head} head</div>}
+            {run.policy && <div className="policy-summary" data-testid="compare-policy">{t(
+              `${run.policy_source === "manual" ? "Manual object policy" : "Automatic object policy"}: pad ${run.policy.pad} · resolution ${run.policy.target_res} · ${run.policy.head} head`,
+              `${run.policy_source === "manual" ? "手動物件設定" : "自動物件設定"}・留白 ${run.policy.pad}・解析度 ${run.policy.target_res}・${run.policy.head}`,
+            )}</div>}
             {run.unit === "object" && <AutotuneCandidates rows={run.autotune_rows} />}
             <section className="drift-card comparison-evidence" aria-labelledby="compare-drift-title">
               <h2 id="compare-drift-title">{run.unit === "whole" ? t("Overall image drift", "整體影像漂移") : t("Drift by shared class", "共有類別的分布漂移")}</h2>
               <p className="comparison-chart-caption">{t("A higher cosine distance between the groups’ centers means more drift.", "兩組中心的餘弦距離越大，代表分布漂移越大。")} {run.unit === "object" && t("Choose a class to inspect it below.", "點選類別即可在下方查看。")}</p>
-              <div className="drift-table-wrap"><table className="drift-table"><thead><tr><th scope="col">{run.unit === "whole" ? "Comparison" : t("Class", "類別")}</th><th scope="col">{run.name_a}</th><th scope="col">{run.name_b}</th><th scope="col">{t("Drift score", "漂移分數")}</th></tr></thead><tbody>
+              <div className="drift-table-wrap"><table className="drift-table"><thead><tr><th scope="col">{run.unit === "whole" ? t("Comparison", "比較項目") : t("Class", "類別")}</th><th scope="col">{run.name_a}</th><th scope="col">{run.name_b}</th><th scope="col">{t("Drift score", "漂移分數")}</th></tr></thead><tbody>
                 {rows.map((row: DriftRow) => <tr key={row.label} className={selectedLabel === row.label ? "selected-row" : ""}>
-                  <th scope="row"><button type="button" className="class-select" aria-pressed={selectedLabel === row.label} onClick={() => { setSelectedLabel(row.label); setSelectedPoints([]); setFocus(null); }}>{row.label}</button></th>
+                  <th scope="row"><button type="button" className="class-select" aria-pressed={selectedLabel === row.label} onClick={() => { setSelectedLabel(row.label); setSelectedPoints([]); setFocus(null); }}>{run.unit === "whole" ? t(row.label, "整體影像") : row.label}</button></th>
                   <td>{row.a_count.toLocaleString()}</td><td>{row.b_count.toLocaleString()}</td><td><strong className="comparison-drift-value">{row.drift.toFixed(4)}</strong><span className="drift-track" aria-hidden="true"><i style={{ width: `${Math.min(100, (row.drift / largestDrift) * 100)}%` }} /></span></td>
                 </tr>)}
               </tbody></table></div>
@@ -866,8 +910,8 @@ export default function CompareDistributions({
               <div className="plot-toolbar">
                 <div className="plot-title"><div><strong>{t("A vs B embedding projection", "A／B 特徵散點圖")}</strong><small>{dimension === 2 ? t("Drag to select a group of points and see its images below", "拖曳框選後可在下方查看影像") : t("Rotate the plot or select a point to see its image", "可旋轉圖形，或點選資料點查看影像")}</small></div></div>
                 <div className="filters">
-                  <label><span>{t("Class", "類別")}</span><select aria-label={t("Comparison class", "比較類別")} value={selectedLabel} onChange={(event) => { setSelectedLabel(event.target.value); setSelectedPoints([]); setFocus(null); }}>{rows.map((row) => <option key={row.label}>{row.label}</option>)}</select></label>
-                  <label><span>{t("Method", "投影方式")}</span><select aria-label={t("Comparison projection", "比較投影")} value={method} onChange={(event) => { setMethod(event.target.value as ProjectionMethod); setSelectedPoints([]); setFocus(null); }}>{methods.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
+                  <label><span>{t("Class", "類別")}</span><select aria-label={t("Comparison class", "比較類別")} value={selectedLabel} onChange={(event) => { setSelectedLabel(event.target.value); setSelectedPoints([]); setFocus(null); }}>{rows.map((row) => <option key={row.label} value={row.label}>{run.unit === "whole" ? t(row.label, "整體影像") : row.label}</option>)}</select></label>
+                  <label><span>{t("Method", "投影方式")}</span><select aria-label={t("Comparison projection", "比較投影")} value={method} onChange={(event) => { setMethod(event.target.value as ProjectionMethod); setSelectedPoints([]); setFocus(null); }}>{methods.map((option) => <option key={option.value} value={option.value}>{t(option.label, option.zh)}</option>)}</select></label>
                 </div>
               </div>
               <div className="plot-subtoolbar">
@@ -888,8 +932,8 @@ export default function CompareDistributions({
                 <span>{curationFeedback.message}</span>
                 {curationFeedback.complete && <button type="button" className="comparison-text-action" onClick={onOpenCuration}>{t("Open Curation", "開啟策展清單")}</button>}
               </div>}
-              {loadingProjection ? <div className="plot-frame plot-loading" role="status">Computing {method.toUpperCase()} projection…</div>
-                : projectionError ? <p className="alert alert-error" role="alert">{projectionError}</p>
+              {loadingProjection ? <div className="plot-frame plot-loading" role="status">{t(`Computing ${method.toUpperCase()} projection…`, `正在計算${methods.find((option) => option.value === method)?.zh ?? method.toUpperCase()}投影…`)}</div>
+                : projectionError ? <p className="alert alert-error" role="alert" title={projectionError}>{t(projectionError, "無法投影目前選取的比較資料。")}</p>
                 : projection?.points.length ? <>
                   <ul className="comparison-chart-legend" aria-label={t("Comparison plot legend", "比較圖例")}>
                     {Object.entries(groups).map(([key, group]) => (
@@ -916,26 +960,26 @@ export default function CompareDistributions({
                           setSelectedBlock(event.target.value ? { key: blockKey, id: Number(event.target.value) } : null);
                         }}>
                           <option value="">{t("Choose a block", "選擇區塊")}</option>
-                          {blockCenters.map((center) => <option key={center.block_id} value={center.block_id}>#{center.block_id} · {center.count} records</option>)}
+                          {blockCenters.map((center) => <option key={center.block_id} value={center.block_id}>#{center.block_id} · {t(`${center.count} records`, `${center.count} 筆資料`)}</option>)}
                         </select>
                       </label>
                     </div>
                     {!currentBlockResult && <p className="comparison-chart-caption" role="status">{t("Finding blocks…", "正在計算區塊…")}</p>}
-                    {currentBlockResult?.error && <p className="alert alert-error" role="alert">{currentBlockResult.error}</p>}
-                    {selectedBlockId !== null && !hasDrilldown && <p className="comparison-chart-caption" role="status">Opening block #{selectedBlockId}…</p>}
+                    {currentBlockResult?.error && <p className="alert alert-error" role="alert" title={currentBlockResult.error}>{t(currentBlockResult.error, "無法計算比較區塊。")}</p>}
+                    {selectedBlockId !== null && !hasDrilldown && <p className="comparison-chart-caption" role="status">{t(`Opening block #${selectedBlockId}…`, `正在開啟區塊 #${selectedBlockId}…`)}</p>}
                     {hasDrilldown && currentBlockResult.layout.drilldown_points.length > 0 && <>
-                      <h4>Block #{selectedBlockId}</h4>
+                      <h4>{t(`Block #${selectedBlockId}`, `區塊 #${selectedBlockId}`)}</h4>
                       <CompareScatter2D points={currentBlockResult.layout.drilldown_points} blockId={selectedBlockId}
                         axisTitles={currentBlockResult.layout.drilldown_points.length > 2 ? ["PC1", "PC2"] : undefined}
                         groups={groups} selected={pointRefs} onSelect={selectPoint} onSelectMany={selectMany} />
                     </>}
                   </section>}
                   <p className="comparison-chart-caption">
-                    {projection.method !== projection.requested_method ? `Showing ${projectionLabel} in place of ${requestedProjectionLabel}. ` : ""}
-                    {projection.method === "lda" || projection.method === "sumap" ? "This supervised projection uses the A/B group labels and can emphasize separation. " : ""}
+                    {projection.method !== projection.requested_method ? t(`Showing ${projectionLabel} in place of ${requestedProjectionLabel}. `, `已改用 ${projectionLabel} 投影（原為 ${requestedProjectionLabel}）。`) : ""}
+                    {projection.method === "lda" || projection.method === "sumap" ? t("This supervised projection uses the A/B group labels and can emphasize separation. ", "監督式投影使用 A、B 組標籤，可能使兩組在圖上分得更開。") : ""}
                     {t("Centroid drift is measured in the original embedding space.", "中心漂移以原始高維特徵計算。")}
                   </p>
-                  {projection.warnings.map((warning) => <p key={warning} className="comparison-chart-caption">{warning}</p>)}
+                  {projection.warnings.map((warning) => <p key={warning} className="comparison-chart-caption" title={warning}>{t(warning, comparisonWarningZh(warning))}</p>)}
                 </> : <div className="plot-frame plot-loading">{t("No points match the selected class and filters.", "沒有符合類別與篩選條件的資料點。")}</div>}
             </section>
 
@@ -945,11 +989,11 @@ export default function CompareDistributions({
                 {(["a", "b"] as const).map((side) => {
                   const cards = side === "a" ? cardsA : cardsB;
                   const name = side === "a" ? run.name_a : run.name_b;
-                  return <div className={`compare-gallery ${side}`} key={side}><h3>{name} <small>{cards.length} images</small></h3><div className="compare-gallery-grid">{cards.map(({ point, record }) => <ImageCard key={record.source_id} runId={runId} side={side} record={record} point={point} onSelect={() => selectPoint(point, false)} />)}</div>{!cards.length && <p className="field-note">{t("No selected images from this group.", "目前未選取此群組的影像。")}</p>}</div>;
+                  return <div className={`compare-gallery ${side}`} key={side}><h3>{name} <small>{t(`${cards.length} images`, `${cards.length} 張影像`)}</small></h3><div className="compare-gallery-grid">{cards.map(({ point, record }) => <ImageCard key={record.source_id} runId={runId} side={side} record={record} point={point} onSelect={() => selectPoint(point, false)} />)}</div>{!cards.length && <p className="field-note">{t("No selected images from this group.", "目前未選取此群組的影像。")}</p>}</div>;
                 })}
               </div>
             </section>
-            {focused && <aside className="compare-focus" data-testid="comparison-focused-record"><strong>{focused.record.filename}</strong><span>Group {focused.side.toUpperCase()} · {focused.record.label}</span>{focused.record.bbox && <span>{t("Box", "標註框")} {focused.record.bbox.map((value) => value.toFixed(3)).join(", ")}</span>}</aside>}
+            {focused && <aside className="compare-focus" data-testid="comparison-focused-record"><strong>{focused.record.filename}</strong><span>{t(`Group ${focused.side.toUpperCase()}`, `${focused.side.toUpperCase()} 組`)} · {focused.record.label}</span>{focused.record.bbox && <span>{t("Box", "標註框")} {focused.record.bbox.map((value) => value.toFixed(3)).join(", ")}</span>}</aside>}
           </>
         ) : (
           !busy && !job?.tuning_result && <section className="comparison-start" aria-labelledby="compare-start-title">
@@ -963,7 +1007,7 @@ export default function CompareDistributions({
               if (!hasFolderA) void chooseFolder("a");
               else if (!hasFolderB) void chooseFolder("b");
               else document.getElementById("compare-unit")?.focus();
-            }}>{!hasFolderA ? "Set up Folder A" : !hasFolderB ? "Set up Folder B" : "Choose comparison unit"}</button>
+            }}>{!hasFolderA ? t("Set up Folder A", "設定資料夾 A") : !hasFolderB ? t("Set up Folder B", "設定資料夾 B") : t("Choose comparison unit", "選擇比較單位")}</button>
             <div className="comparison-related-tool"><span>{t("Need to find where two aligned groups differ?", "想查看兩組對齊影像的差異位置？")}</span><button type="button" className="comparison-text-action" onClick={onOpenGroupDiff}>{t("Open Image differences", "前往差異探索")}</button></div>
           </section>
         )}

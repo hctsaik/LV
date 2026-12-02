@@ -5,10 +5,10 @@ import type { ComparisonBlockCenter, ComparisonPoint } from "./api";
 import type { ComparisonGroups } from "./CompareDistributions";
 import PlotCameraControls, { usePlotCamera } from "./PlotCameraControls";
 import { ChartPointList } from "./ChartPointControls";
+import { useUiLanguage } from "./UiLanguage";
 
 const Plot = createPlotlyComponent(Plotly);
 const defaultEye = { x: 1.8, y: 1.9, z: 1.4 };
-const axisTitles = ["Component 1", "Component 2", "Component 3"] as const;
 
 export default function CompareScatter3D({
   points,
@@ -25,6 +25,8 @@ export default function CompareScatter3D({
   onSelect: (point: ComparisonPoint) => void;
   viewKey: string;
 }) {
+  const { t } = useUiLanguage();
+  const axisTitles = [t("Component 1", "成分 1"), t("Component 2", "成分 2"), t("Component 3", "成分 3")] as const;
   const { plot, setPlot, camera, onRelayout } = usePlotCamera(viewKey, defaultEye);
   const selectedKeys = new Set(selected);
   const data: Data[] = (["A", "B"] as const).map((group) => {

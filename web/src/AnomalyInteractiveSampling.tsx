@@ -104,7 +104,7 @@ export default function AnomalyInteractiveSampling({ run, trainingModelId, disab
   }
 
   return <section className="anomaly-card" data-testid="anomaly-interactive-sampling">
-    <h2>{t("Sample scored objects for review", "挑樣送人工標註")}</h2>
+    <h2 id="anomaly-sampling-title" tabIndex={-1}>{t("Sample scored objects for review", "挑樣送人工標註")}</h2>
     <details onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>{t("Choose a sampling strategy", "2 × 2 取樣策略")}</summary>
       {open && <div className="anomaly-sampling-content">

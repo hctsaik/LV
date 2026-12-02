@@ -67,12 +67,12 @@ function WorkspaceLoading({ title }: { title: string }) {
   </main>;
 }
 
-const projectionOptions: { value: ProjectionMethod; label: string }[] = [
+const projectionOptions: { value: ProjectionMethod; label: string; zhLabel?: string }[] = [
   { value: "pca", label: "PCA" },
   { value: "tsne", label: "t-SNE" },
   { value: "umap", label: "UMAP" },
-  { value: "lda", label: "LDA (supervised)" },
-  { value: "sumap", label: "Supervised UMAP" },
+  { value: "lda", label: "LDA (supervised)", zhLabel: "LDA（監督式）" },
+  { value: "sumap", label: "Supervised UMAP", zhLabel: "監督式 UMAP" },
 ];
 
 function pause(ms: number) {
@@ -398,6 +398,10 @@ function loadVisualizeSetup(): VisualizeSetup {
 
 export default function App() {
   const { t } = useUiLanguage();
+  const projectionLabel = (method: ProjectionMethod) => {
+    const option = projectionOptions.find(({ value }) => value === method);
+    return option ? t(option.label, option.zhLabel ?? option.label) : method.toUpperCase();
+  };
   const [savedSetup] = useState(loadVisualizeSetup);
   const [analysisMode, setAnalysisMode] = useState<"classifier" | "detector">(savedSetup.mode);
   const [analysisUnit, setAnalysisUnit] = useState<VisualizeUnit>(savedSetup.unit);
@@ -515,8 +519,11 @@ export default function App() {
 
   useEffect(() => {
     const setup: VisualizeSetup = {
-      mode: analysisMode, unit: analysisUnit, folders, folderDraft, classNames: classNamesDraft,
-      models: selectedModelIds, methods: selectedMethods, predictionFolder,
+      mode: analysisMode, unit: analysisUnit,
+      folders: folders.filter((folder) => !folder.startsWith("@nativeapp-folder:")),
+      folderDraft, classNames: classNamesDraft,
+      models: selectedModelIds, methods: selectedMethods,
+      predictionFolder: predictionFolder.startsWith("@nativeapp-folder:") ? "" : predictionFolder,
       objectPolicy, umapReference: umapReferenceEnabled, classFile,
     };
     try { localStorage.setItem(visualizeSetupKey, JSON.stringify(setup)); } catch { /* storage is optional */ }
@@ -1271,28 +1278,19 @@ export default function App() {
       return;
     }
     try {
-      const result = await window.cimHost.chooseFile();
-      if (result.canceled) return;
-      const chosen = result.paths?.length ? result.paths : (result.path ? [result.path] : []);
-      if (!chosen.length) throw new Error("The host did not return a folder path.");
-      if (result.grant_id && chosen.length !== 1) {
-        throw new Error("Choose one folder at a time so NativeApp can scope its permission.");
-      }
-      if (result.grant_id) api.rememberFolderGrant(chosen[0], result.grant_id);
+      const chosen = api.acceptFolderSelection(await window.cimHost.chooseFile());
       chosen.forEach((path) => addFolder(path));
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "The folder picker failed.");
+      setError(reason instanceof Error ? reason.message : t("The folder picker failed.", "無法開啟資料夾選擇視窗。"));
     }
   }
 
   async function choosePredictionFolder() {
     if (!window.cimHost?.chooseFile) return;
     try {
-      const choice = await window.cimHost.chooseFile();
-      if (choice.canceled) return;
-      const paths = choice.paths?.length ? choice.paths : choice.path ? [choice.path] : [];
+      const paths = api.acceptFolderSelection(await window.cimHost.chooseFile());
+      if (!paths.length) return;
       if (paths.length !== 1) throw new Error(t("Choose one predictions folder.", "請選擇一個預測資料夾。"));
-      if (choice.grant_id) api.rememberFolderGrant(paths[0], choice.grant_id);
       setPredictionFolder(paths[0]);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : t("The folder picker failed.", "無法開啟資料夾選擇視窗。"));
@@ -2263,10 +2261,10 @@ export default function App() {
             {folders.length > 0 && (
               <ul className="folder-list" aria-label={t("Selected folders", "已加入的資料夾")}>
                 {folders.map((folder) => (
-                  <li key={folder} title={folder}>
+                  <li key={folder} title={api.folderTitle(folder)}>
                     <span className="folder-chip-dot" />
-                    <span className="folder-chip-name">{folder.split(/[\\/]/).filter(Boolean).at(-1) || folder}</span>
-                    <button type="button" aria-label={"Remove " + folder} onClick={() => setFolders((current) => current.filter((item) => item !== folder))} disabled={busy || objectPolicyTuning}>×</button>
+                    <span className="folder-chip-name">{api.folderName(folder)}</span>
+                    <button type="button" aria-label={t(`Remove ${api.folderTitle(folder)}`, `移除 ${api.folderTitle(folder)}`)} onClick={() => setFolders((current) => current.filter((item) => item !== folder))} disabled={busy || objectPolicyTuning}>×</button>
                   </li>
                 ))}
               </ul>
@@ -2275,10 +2273,13 @@ export default function App() {
             {(analysisMode === "detector" || run?.mode === "detector") && <>
               <label className="field-label field-label-spaced" htmlFor="prediction-folder">{t("Model predictions folder (optional)", "模型預測資料夾（選填）")}</label>
               <div className="folder-input-row">
-                <input id="prediction-folder" value={predictionFolder} onChange={(event) => setPredictionFolder(event.target.value)}
+                <input id="prediction-folder" value={api.folderTitle(predictionFolder)} onChange={(event) => setPredictionFolder(event.target.value)}
+                  readOnly={predictionFolder.startsWith("@nativeapp-folder:")}
                   disabled={busy || objectPolicyTuning} placeholder="runs/detect/predict" autoComplete="off" />
                 {canPickFolder && <button type="button" className="add-folder" onClick={() => void choosePredictionFolder()}
                   disabled={busy || objectPolicyTuning} aria-label={t("Choose predictions folder", "選擇模型預測資料夾")}>▱</button>}
+                {predictionFolder.startsWith("@nativeapp-folder:") && <button type="button" className="add-folder"
+                  aria-label={t("Clear predictions folder", "清除模型預測資料夾")} disabled={busy || objectPolicyTuning} onClick={() => setPredictionFolder("")}>×</button>}
               </div>
               <div className="field-note">{predictionFolder.startsWith("lv-anomaly-predictions:")
                 ? t("YOLO predictions from the Anomaly patch heatmaps are ready to use.", "已載入瑕疵偵測 Patch 熱圖產生的 YOLO 預標。")
@@ -2319,16 +2320,16 @@ export default function App() {
                   <input
                     type="checkbox"
                     data-testid={"projection-" + option.value}
-                    aria-label={option.label}
+                    aria-label={projectionLabel(option.value)}
                     checked={selectedMethods.includes(option.value)}
                     disabled={busy}
                     onChange={() => toggleMethod(option.value)}
                   />
-                  <span>{option.label}</span>
+                  <span>{projectionLabel(option.value)}</span>
                 </label>
               ))}
             </div>
-            <div className="field-note">{t("LDA and Supervised UMAP use class labels to arrange points. Their layout is a visual aid, not proof of separability.", "LDA 與監督式 UMAP 依標籤排列資料點，適合輔助觀察。")}</div>
+            <div className="field-note">{t("You can select several methods. LDA and Supervised UMAP use class labels to arrange points.", "可同時選擇多種方法。LDA 與監督式 UMAP 會依類別標籤排列資料點。")}</div>
             {analysisMode === "classifier" && analysisUnit === "image" && selectedMethods.includes("umap") && (
               <div className="umap-reference-controls" data-testid="umap-reference-controls">
                 <label className="choice-option">
@@ -2382,7 +2383,7 @@ export default function App() {
           <div className="results-header">
             <div>
               <h1 id="visualize-heading" ref={visualizeHeading} tabIndex={-1}>{run ? t("Embedding distribution", "影像特徵分布") : t("Visualize embeddings", "資料探索")}</h1>
-              <p>{run && currentView ? run.records.length.toLocaleString() + (run.unit === "object" ? t(" objects", " 個物件") : t(" images", " 張影像")) + " · " + activeModelId + " · " + (projectionOptions.find(({ value }) => value === currentView.method)?.label || currentView.method.toUpperCase()) : t("Explore the structure of a local image collection.", "探索本機影像資料集的特徵分布。")}</p>
+              <p>{run && currentView ? run.records.length.toLocaleString() + (run.unit === "object" ? t(" objects", " 個物件") : t(" images", " 張影像")) + " · " + activeModelId + " · " + projectionLabel(currentView.method) : t("Explore the structure of a local image collection.", "探索本機影像資料集的特徵分布。")}</p>
             </div>
             {run && <div className={`run-badge${displayingPreviousRun || setupChanged ? " run-badge-previous" : ""}`} aria-live="polite">
               <span className="badge-dot" /> {displayingPreviousRun ? t("Previous result", "上一次分析結果") : setupChanged ? t("Setup changed · rerun to update", "設定已變更，請重新分析") : t("Result ready", "結果已就緒")}
@@ -2394,18 +2395,21 @@ export default function App() {
           {run?.umap_reference?.enabled && currentView?.method === "umap" && (
             <div className="umap-reference-result" data-testid="umap-reference-result" role="status">
               {run.umap_reference.by_model[activeModelId]?.refitted
-                ? `UMAP reference fitted for ${activeModelId}.`
+                ? t(`UMAP reference fitted for ${activeModelId}.`, `已為 ${activeModelId} 建立 UMAP 參考座標。`)
                 : run.umap_reference.by_model[activeModelId]
-                  ? `UMAP reference reused for ${activeModelId}; ${run.umap_reference.by_model[activeModelId].new_points} new point(s) transformed.`
-                  : `UMAP reference was unavailable for ${activeModelId}. Check the run warning.`}
+                  ? t(`UMAP reference reused for ${activeModelId}; ${run.umap_reference.by_model[activeModelId].new_points} new point(s) transformed.`,
+                    `${activeModelId} 沿用 UMAP 參考座標，已投影 ${run.umap_reference.by_model[activeModelId].new_points} 個新資料點。`)
+                  : t(`UMAP reference was unavailable for ${activeModelId}. Check the run warning.`, `${activeModelId} 的 UMAP 參考座標暫不可用。請查看分析提示。`)}
             </div>
           )}
 
           {busy && (
             <div className="progress-card" data-testid="job-status" role="status">
-              <div className="progress-row"><span>{job?.message || "Preparing analysis"}</span><strong>{Math.round(job?.percent || 0)}%</strong></div>
+              <div className="progress-row"><span>{t(job?.message || "Preparing analysis",
+                job?.state === "cancelling" ? "正在取消分析…" : job?.phase === "discovery" ? "正在掃描影像資料夾…"
+                  : job?.phase === "embedding" ? "正在擷取影像特徵…" : "正在準備分析或計算投影…")}</span><strong>{Math.round(job?.percent || 0)}%</strong></div>
               <div className="progress-track" role="progressbar" aria-label={t("Analysis progress", "分析進度")} aria-valuenow={Math.round(job?.percent || 0)}><div className="progress-fill" style={{ width: Math.max(3, job?.percent || 0) + "%" }} /></div>
-              <div className="progress-foot">{job?.done || 0} / {job?.total || "—"} model-{analysisUnit === "object" ? "object" : "image"} embeddings</div>
+              <div className="progress-foot">{job?.done || 0} / {job?.total || "—"} {analysisUnit === "object" ? t("model-object embeddings", "筆物件特徵") : t("model-image embeddings", "筆影像特徵")}</div>
             </div>
           )}
           {!busy && !displayingPreviousRun && job?.state === "completed" && job.run_id === currentRunId && <div className="completion-label" data-testid="job-status"><span className="completion-check">✓</span> {t("Completed", "已完成")}</div>}
@@ -2419,7 +2423,7 @@ export default function App() {
                   <div className="plot-title"><span className="chart-glyph" aria-hidden="true">⊙</span><div><h2>{run.unit === "object" ? t("Object embeddings", "物件特徵圖") : t("Image embeddings", "影像特徵圖")}</h2><small>{t("Select a point to inspect its source", "選擇資料點以查看來源")}{run.unit === "object" ? t(" object", "物件") : ""}</small></div></div>
                   <div className="filters">
                     <label><span>{t("Model", "模型")}</span><select aria-label={t("Display model", "顯示模型")} value={activeModelId} onChange={(event) => selectActiveModel(event.target.value)}>{run.models.map((model) => <option key={model}>{model}</option>)}</select></label>
-                    <label><span>{t("Method", "投影")}</span><select aria-label={t("Display method", "顯示的投影法")} value={currentView.method} onChange={(event) => setActiveMethod(event.target.value as ProjectionMethod)}>{activeViews.map((view) => <option key={view.method} value={view.method}>{projectionOptions.find((option) => option.value === view.method)?.label || view.method}</option>)}</select></label>
+                    <label><span>{t("Method", "投影")}</span><select aria-label={t("Display method", "顯示的投影法")} value={currentView.method} onChange={(event) => setActiveMethod(event.target.value as ProjectionMethod)}>{activeViews.map((view) => <option key={view.method} value={view.method}>{projectionLabel(view.method)}</option>)}</select></label>
                     <label><span>{t("Split", "資料分割")}</span><select aria-label={t("Filter by split", "依資料分割篩選")} value={splitFilter} onChange={(event) => setSplitFilter(event.target.value)}><option value="all">{t("All splits", "所有分割")}</option>{splits.map((split) => <option key={split}>{split}</option>)}</select></label>
                   </div>
                 </div>
@@ -2662,7 +2666,7 @@ export default function App() {
                           ))}
                         </div>
                         <p className="similar-caption">
-                          Query: {run.records[similarQueryIndex ?? selectedRecord.index]?.filename}. Cosine distance is sorted ascending.
+                          {t("Query image:", "查詢影像：")} {run.records[similarQueryIndex ?? selectedRecord.index]?.filename} · {t("Nearest cosine distance first", "依餘弦距離由近到遠排序")}
                         </p>
                         <label className="similar-k-field">
                           <span>{t("Results (k)", "結果數（k）")}</span>
@@ -2678,12 +2682,12 @@ export default function App() {
                             }}
                           />
                         </label>
-                        {similarLoading && <div className="similar-status" role="status">Searching {activeModelId} embeddings…</div>}
+                        {similarLoading && <div className="similar-status" role="status">{t(`Searching ${activeModelId} embeddings…`, `正在搜尋 ${activeModelId} 特徵向量…`)}</div>}
                         {similarError && <div className="similar-error" role="alert">{similarError}</div>}
                         {!similarLoading && similarResults && (
                           <>
                             <div className="similar-status" data-testid="similar-status">
-                              {similarResults.results.length} result(s) · {similarResults.model_id}
+                              {t(`${similarResults.results.length} result(s)`, `${similarResults.results.length} 筆結果`)} · {similarResults.model_id}
                             </div>
                             <div className="similar-results">
                               {similarResults.results.map(({ index, distance }) => {
@@ -2701,7 +2705,7 @@ export default function App() {
                                     </div>
                                     <button
                                       type="button"
-                                      aria-label={`Use ${record.filename} as query`}
+                                      aria-label={t(`Use ${record.filename} as query`, `用 ${record.filename} 繼續搜尋`)}
                                       onClick={() => continueSimilarSearch(index)}
                                     >
                                       ↻
@@ -2746,7 +2750,7 @@ export default function App() {
               <section className="search-workspace" data-testid="search-review-workspace" aria-label={t("Text search and duplicate review", "以文搜圖與重複覆核")}>
                 <div className="search-workspace-heading">
                   <div><div className="eyebrow">{t("IMAGE DISCOVERY", "影像探索")}</div><h3>{t("Text search and duplicate review", "以文搜圖與重複覆核")}</h3></div>
-                  <span>Cosine and dHash matches are review candidates, not automatic decisions.</span>
+                  <span>{t("Cosine and dHash matches are candidates for review.", "餘弦距離和 dHash 用來找出應覆核的候選。")}</span>
                 </div>
                 <div className="search-tool-grid">
                   {run.mode === "classifier" && run.unit === "image" && <section className="search-tool-card" aria-label={t("Text search", "以文搜圖")}>
@@ -2798,7 +2802,7 @@ export default function App() {
                                   <img src={`/api/v1/runs/${encodeURIComponent(currentRunId || "")}/images/${index}/thumbnail`} alt={record.filename} loading="lazy" />
                                   <strong title={record.filename}>{record.filename}</strong>
                                   <small>{record.label} · {record.split} · d={distance.toFixed(4)}</small>
-                                  <button type="button" aria-label={`Use ${record.filename} as visual search query`} onClick={() => startSimilarSearch(index)}>{t("Find similar images", "以圖搜圖")}</button>
+                                  <button type="button" aria-label={t(`Use ${record.filename} as visual search query`, `用 ${record.filename} 以圖搜圖`)} onClick={() => startSimilarSearch(index)}>{t("Find similar images", "以圖搜圖")}</button>
                                   <button
                                     type="button"
                                     className="result-curation-button"
@@ -2820,10 +2824,10 @@ export default function App() {
 
                   <section className="search-tool-card" aria-label={t("Duplicate review", "重複覆核")}>
                     <div className="search-tool-title"><div><div className="eyebrow">{t("REVIEW CANDIDATES", "覆核候選")}</div><h4>{t("Duplicates and split leakage", "重複影像與跨分割洩漏")}</h4></div></div>
-                    <p className="search-tool-note">dHash finds visual near-copies; embedding finds semantic near-duplicates. Review each pair before taking action.</p>
+                    <p className="search-tool-note">{t("Use dHash for visual near-copies and embeddings for semantic near-duplicates. Review each pair before taking action.", "dHash 用來找外觀近似的影像，特徵向量用來找語意近似的影像。逐組覆核後再處理。")}</p>
                     <div className="duplicate-controls">
                       <label>
-                        <span>{t("Method", "投影")}</span>
+                        <span>{t("Method", "查重方式")}</span>
                         <select aria-label={t("Duplicate method", "查重方式")} value={availableDuplicateMethod} onChange={(event) => setDuplicateMethod(event.target.value as "phash" | "embedding")}>
                           {run.unit === "image" && <option value="phash">{t("dHash (visual)", "dHash（外觀）")}</option>}
                           <option value="embedding">{t("Embedding (semantic)", "特徵向量（語意）")}</option>
@@ -2845,17 +2849,19 @@ export default function App() {
                         <span>{t("Only cross-split pairs", "只找跨分割配對")}</span>
                       </label>
                       <button type="button" onClick={() => void scanDuplicateCandidates()} disabled={duplicateLoading || busy}>
-                        {duplicateLoading ? "Scanning…" : "Scan candidates"}
+                        {duplicateLoading ? t("Scanning…", "正在掃描…") : t("Scan candidates", "掃描候選")}
                       </button>
                     </div>
                     {duplicateError && <div className="search-error" role="alert">{duplicateError}</div>}
-                    {duplicateLoading && <div className="search-status" role="status">Comparing {availableDuplicateMethod === "phash" ? "perceptual hashes" : `${activeModelId} embeddings`}…</div>}
+                    {duplicateLoading && <div className="search-status" role="status">{availableDuplicateMethod === "phash"
+                      ? t("Comparing perceptual hashes…", "正在比對影像感知雜湊…")
+                      : t(`Comparing ${activeModelId} embeddings…`, `正在比對 ${activeModelId} 特徵向量…`)}</div>}
                     {!duplicateLoading && duplicateResults && (
                       <>
                         <div className="search-status" data-testid="duplicate-status" role="status">
-                          {duplicateResults.results.length} pair(s) · {duplicateResults.method === "phash" ? "dHash" : duplicateResults.model_id + " embedding"}
+                          {t(`${duplicateResults.results.length} pair(s)`, `${duplicateResults.results.length} 組配對`)} · {duplicateResults.method === "phash" ? "dHash" : `${duplicateResults.model_id} embedding`}
                           {duplicateResults.method === "phash" ? ` · Hamming ≤ ${duplicateScanUsed?.max_hamming}` : ` · cosine ≤ ${duplicateScanUsed?.max_distance?.toFixed(2)}`}
-                          {duplicateResults.cross_split_only ? " · cross-split only" : " · all splits"}
+                          {duplicateResults.cross_split_only ? t(" · cross-split only", " · 僅跨資料分割") : t(" · all splits", " · 所有資料分割")}
                         </div>
                         {duplicateResults.results.length ? (
                           <div className="duplicate-results">
@@ -2865,7 +2871,7 @@ export default function App() {
                                   {[left_index, right_index].map((index) => {
                                     const record = run.records[index];
                                     return (
-                                      <button type="button" className="duplicate-image" key={index} onClick={() => { setRankedViewerContext(null); setSelectedIndex(index); }} title={`Open ${record.filename}`}>
+                                      <button type="button" className="duplicate-image" key={index} onClick={() => { setRankedViewerContext(null); setSelectedIndex(index); }} title={t(`Open ${record.filename}`, `開啟 ${record.filename}`)}>
                                         <img src={`/api/v1/runs/${encodeURIComponent(currentRunId || "")}/images/${index}/thumbnail`} alt="" loading="lazy" />
                                         <strong>{record.filename}</strong>
                                         <small>{record.label} · {record.split}</small>
@@ -2928,15 +2934,16 @@ export default function App() {
                               onClick={() => void sendDuplicateCandidatesToLabeling()}
                               disabled={duplicateHandoffLoading || busy || (!duplicateNewRound && duplicateRounds.length > 0 && !duplicateRoundId)}
                             >
-                              {duplicateHandoffLoading ? "Preparing review…" : "Send pairs to Labeling"}
+                              {duplicateHandoffLoading ? t("Preparing review…", "正在準備覆核批次…") : t("Send pairs to Labeling", "將配對送到 Labeling")}
                             </button>
                           </div>
                         )}
                         {duplicateHandoff && (
                           <p className="search-status" data-testid="duplicate-handoff-status" role="status">
-                            Saved {duplicateHandoff.pair_count} pair(s) with {duplicateHandoff.sent} unique image(s) to the Labeling inbox · round {duplicateHandoff.round_id}
-                            {duplicateHandoff.skipped_pairs ? ` · skipped ${duplicateHandoff.skipped_pairs} pair(s) already handled` : ""}
-                            {duplicateHandoff.skipped_handled ? ` · ${duplicateHandoff.skipped_handled} previously handled image(s) excluded` : ""}
+                            {t(`Saved ${duplicateHandoff.pair_count} pair(s) with ${duplicateHandoff.sent} unique image(s) to the Labeling inbox · round ${duplicateHandoff.round_id}`,
+                              `已送出 ${duplicateHandoff.pair_count} 組配對、${duplicateHandoff.sent} 筆不重複樣本至 Labeling · 回合 ${duplicateHandoff.round_id}`)}
+                            {duplicateHandoff.skipped_pairs > 0 && t(` · skipped ${duplicateHandoff.skipped_pairs} pair(s) already handled`, ` · 略過 ${duplicateHandoff.skipped_pairs} 組已處理配對`)}
+                            {duplicateHandoff.skipped_handled > 0 && t(` · ${duplicateHandoff.skipped_handled} previously handled image(s) excluded`, ` · 略過 ${duplicateHandoff.skipped_handled} 筆已處理樣本`)}
                           </p>
                         )}
                       </>
@@ -2963,14 +2970,14 @@ export default function App() {
                   </label>
                 </div>
                 <p className="ranking-caveat" data-testid="ranking-interpretation">
-                  Higher values are review clues only. They do not determine image quality or confirm a labeling error.
+                  {t("Higher scores suggest samples to review. Verify them against the source image and label.", "分數較高的樣本可優先覆核。請一併查閱來源影像與標註。")}
                 </p>
                 {rankingError && <div className="search-error" role="alert">{rankingError}</div>}
                 {rankingLoading && <div className="search-status" role="status" data-testid="ranking-loading">{t("Calculating ranking…", "正在計算排序…")}</div>}
                 {!rankingLoading && rankingResults && (
                   <>
                     <div className="search-status" role="status" data-testid="ranking-status">
-                      {rankingResults.results.length} record(s) · {rankingResults.model_id} · k={rankingResults.k} · highest first
+                      {t(`${rankingResults.results.length} record(s)`, `${rankingResults.results.length} 筆`)} · {rankingResults.model_id} · k={rankingResults.k} · {t("highest first", "分數由高到低")}
                     </div>
                     {rankingResults.results.length ? (
                       <div className="ranked-results" data-testid="ranked-results">
@@ -2987,7 +2994,7 @@ export default function App() {
                             >
                               <button
                                 type="button"
-                                aria-label={`Open rank ${rank}: ${record.filename}`}
+                                aria-label={t(`Open rank ${rank}: ${record.filename}`, `開啟第 ${rank} 名 ${record.filename}`)}
                                 aria-current={selectedIndex === index && rankedViewerContext ? "true" : undefined}
                                 onClick={() => openRankedImage(index)}
                               >
@@ -3019,7 +3026,7 @@ export default function App() {
                     <div className="ranking-actions">
                       {rankingVisibleCount < rankingResults.results.length && (
                         <button type="button" onClick={() => setRankingVisibleCount((count) => count + 24)}>
-                          Show more ({rankingResults.results.length - rankingVisibleCount} remaining)
+                          {t(`Show more (${rankingResults.results.length - rankingVisibleCount} remaining)`, `顯示更多（剩 ${rankingResults.results.length - rankingVisibleCount} 筆）`)}
                         </button>
                       )}
                       <button type="button" data-testid="ranking-export" onClick={() => void exportRanking()}>

@@ -1734,6 +1734,13 @@ def test_case_lv_web_01_ic_01_nativeapp_grant_required_and_bound_to_selected_fol
         assert "hostgrant_fixture" not in mismatched.text
         assert str(granted) not in mismatched.text
 
+        mismatched_token = client.post("/api/v1/visualize/jobs", json={
+            "folders": ["@nativeapp-folder:other"], "folder_grant_ids": ["hostgrant_fixture"],
+            "model_id": "dinov2_vits14", "method": "pca",
+        })
+        assert mismatched_token.status_code == 403
+        assert mismatched_token.json()["code"] == "FOLDER_GRANT_MISMATCH"
+
         created = client.post("/api/v1/visualize/jobs", json={
             "folders": [str(granted)], "folder_grant_ids": ["hostgrant_fixture"],
             "model_id": "dinov2_vits14", "method": "pca",

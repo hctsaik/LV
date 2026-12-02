@@ -298,10 +298,13 @@ def _resolve_nativeapp_folder_grant(grant_id: str, app_id: str) -> Path:
             "NATIVEAPP_HOST_UNAVAILABLE",
             "The NativeApp host connection is unavailable. Reopen the app from NativeApp and choose the folder again.",
         )
-    body = json.dumps({"app_id": app_id, "grant_id": grant_id}).encode("utf-8")
+    body = {"app_id": app_id, "grant_id": grant_id}
+    instance_id = os.environ.get("NATIVEAPP_INSTANCE_ID", "").strip()
+    if instance_id:
+        body["instance_id"] = instance_id
     request = urllib.request.Request(
         base + "/host/grants/resolve",
-        data=body,
+        data=json.dumps(body).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
@@ -327,8 +330,11 @@ def _resolve_nativeapp_folder_grant(grant_id: str, app_id: str) -> Path:
             "NativeApp returned a folder permission for a different app.",
         )
     try:
-        selected = Path(str(payload.get("path") or "")).expanduser().resolve(strict=True)
-    except (OSError, RuntimeError) as exc:
+        selected_path = payload.get("path")
+        if not isinstance(selected_path, str) or not Path(selected_path).is_absolute():
+            raise ValueError("invalid absolute path in grant response")
+        selected = Path(selected_path).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as exc:
         raise _folder_permission_error(
             403,
             "FOLDER_GRANT_REJECTED",
@@ -377,6 +383,15 @@ def _resolve_nativeapp_folder_list(
                 "FOLDER_GRANT_REQUIRED",
                 "Choose each image folder with the NativeApp folder picker before running the analysis.",
             )
+        if submitted_path.startswith("@nativeapp-folder:"):
+            if submitted_path != f"@nativeapp-folder:{grant_id}":
+                raise _folder_permission_error(
+                    403,
+                    "FOLDER_GRANT_MISMATCH",
+                    "The selected folder no longer matches its NativeApp permission. Choose it again.",
+                )
+            resolved.append(str(_resolve_nativeapp_folder_grant(grant_id, app_id)))
+            continue
         granted_path = _resolve_nativeapp_folder_grant(grant_id, app_id)
         try:
             displayed_path = Path(submitted_path).expanduser().resolve(strict=True)
@@ -587,7 +602,9 @@ class ExportFewshotCandidatesRequest(BaseModel):
 class CreateFewshotMonitorWorkspaceRequest(BaseModel):
     sample_bank_id: str = Field(min_length=36, max_length=36)
     target_folders: list[str] = Field(min_length=1, max_length=32)
+    folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
     workspace_dir: str = Field(min_length=1, max_length=4096)
+    workspace_folder_grant_id: str | None = Field(default=None, min_length=1, max_length=256)
     k: int = Field(default=100, ge=10, le=500, multiple_of=10)
 
 
@@ -788,6 +805,8 @@ class CreateCoverageDemoJob(BaseModel):
 class CreateGroupDiffJob(BaseModel):
     good_dirs: list[str] = Field(min_length=1, max_length=32)
     bad_dirs: list[str] = Field(min_length=1, max_length=32)
+    good_folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
+    bad_folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
     model_id: str = Field(min_length=1, max_length=128)
     n_perm: Literal[100, 200, 500] = 200
     alpha: Literal[0.01, 0.05, 0.1] = 0.05
@@ -797,6 +816,7 @@ class CreateGroupDiffJob(BaseModel):
 
 class GroupDiffExportRequest(BaseModel):
     output_dir: str = Field(min_length=1, max_length=4096)
+    output_folder_grant_id: str | None = Field(default=None, min_length=1, max_length=256)
 
 
 class CoverageProjectionRequest(BaseModel):
@@ -2822,8 +2842,10 @@ def create_app(
             bank = sample_bank.load_sample_bank(bank_dir)
         except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
             raise HTTPException(status_code=404, detail="找不到此樣本集或樣本集格式不相容") from exc
+        target_folders = _resolve_nativeapp_folder_list(request.target_folders, request.folder_grant_ids)
+        [destination] = _resolve_nativeapp_folder_list([request.workspace_dir], [request.workspace_folder_grant_id])
         roots: list[Path] = []
-        for value in request.target_folders:
+        for value in target_folders:
             try:
                 root = Path(value).expanduser().resolve(strict=True)
             except (OSError, RuntimeError) as exc:
@@ -2832,7 +2854,7 @@ def create_app(
                 raise HTTPException(status_code=422, detail="目標資料夾不存在或無法讀取")
             roots.append(root)
         try:
-            workspace_path = Path(request.workspace_dir).expanduser().resolve()
+            workspace_path = Path(destination).expanduser().resolve()
             bank_path = Path(bank_dir).resolve()
             if (workspace_path == bank_path or workspace_path in bank_path.parents
                     or bank_path in workspace_path.parents):
@@ -6278,8 +6300,8 @@ def create_app(
             return normalized
 
         normalized = request.model_copy(update={
-            "good_dirs": normalize_folders(request.good_dirs),
-            "bad_dirs": normalize_folders(request.bad_dirs),
+            "good_dirs": normalize_folders(_resolve_nativeapp_folder_list(request.good_dirs, request.good_folder_grant_ids)),
+            "bad_dirs": normalize_folders(_resolve_nativeapp_folder_list(request.bad_dirs, request.bad_folder_grant_ids)),
         })
         job_id = uuid.uuid4().hex
         job = _GroupDiffJob(job_id=job_id, request=normalized)
@@ -6379,6 +6401,7 @@ def create_app(
         output_dir = request.output_dir.strip()
         if not output_dir:
             raise HTTPException(status_code=422, detail="請選擇差異分析報告的輸出資料夾")
+        [output_dir] = _resolve_nativeapp_folder_list([output_dir], [request.output_folder_grant_id])
         try:
             from groupdiff_pipeline import export_report
             report = export_report(result, output_dir.strip())

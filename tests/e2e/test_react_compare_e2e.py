@@ -12,6 +12,7 @@ import urllib.request
 from io import BytesIO
 from pathlib import Path
 
+import pytest
 import uvicorn
 from PIL import Image, ImageDraw
 from playwright.sync_api import expect, sync_playwright
@@ -174,7 +175,11 @@ def test_lv_web_02_img_01_react_compare_flow_with_local_worker(tmp_path: Path, m
         thread.join(timeout=10)
 
 
-def test_lv_web_02_img_01_nativeapp_folder_grants_visible_react_journey(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("opaque", [
+    pytest.param(False, id="path-and-grant"),
+    pytest.param(True, marks=pytest.mark.react_default_locale, id="opaque-grant-zh-hant"),
+])
+def test_lv_web_02_img_01_nativeapp_folder_grants_visible_react_journey(tmp_path: Path, monkeypatch, opaque: bool):
     roots = [tmp_path / "group-a", tmp_path / "group-b"]
     for side, root, color in (("a", roots[0], (220, 30, 40)), ("b", roots[1], (30, 50, 220))):
         root.mkdir()
@@ -238,7 +243,8 @@ def test_lv_web_02_img_01_nativeapp_folder_grants_visible_react_journey(tmp_path
             page = browser.new_page()
             page.set_default_timeout(15_000)
             selections = [
-                {"path": str(root), "grant_id": f"hostgrant-{index}", "display_name": root.name}
+                {"grant_id": f"hostgrant-{index}", "display_name": root.name,
+                 **({} if opaque else {"path": str(root)})}
                 for index, root in enumerate(roots)
             ]
             page.add_init_script(
@@ -253,20 +259,27 @@ def test_lv_web_02_img_01_nativeapp_folder_grants_visible_react_journey(tmp_path
                 else None,
             )
             page.goto(base_url, wait_until="networkidle")
-            page.get_by_role("button", name="Compare").click()
-            page.get_by_role("button", name="Choose Folder A from device").click()
-            page.get_by_role("button", name="Choose Folder B from device").click()
-            expect(page.get_by_role("list", name="Folder A folders")).to_contain_text("group-a")
-            expect(page.get_by_role("list", name="Folder B folders")).to_contain_text("group-b")
-            page.get_by_label("Comparison unit").select_option("whole")
-            page.get_by_label("Feature model").select_option("fixture-model")
-            page.get_by_role("button", name="Run comparison").click()
-            expect(page.get_by_test_id("compare-job-status")).to_contain_text("Completed", timeout=60_000)
+            expect(page.locator("html")).to_have_attribute("lang", "zh-Hant" if opaque else "en")
+            page.get_by_role("button", name="資料分布比較" if opaque else "Compare", exact=True).click()
+            for group in ("A", "B"):
+                page.get_by_role("button", name=f"從裝置選擇資料夾 {group}" if opaque else f"Choose Folder {group} from device").click()
+                folders = page.get_by_role("list", name=f"群組 {group} 的資料夾" if opaque else f"Folder {group} folders")
+                expect(folders).to_contain_text(f"group-{group.lower()}")
+                if opaque:
+                    expect(folders.get_by_role("listitem")).to_have_attribute("title", f"group-{group.lower()}")
+                    expect(folders.get_by_role("button", name=f"移除 group-{group.lower()}")).to_be_visible()
+            page.get_by_label("比較單位" if opaque else "Comparison unit").select_option("whole")
+            page.get_by_label("特徵模型" if opaque else "Feature model").select_option("fixture-model")
+            page.get_by_role("button", name="開始比較" if opaque else "Run comparison").click()
+            expect(page.get_by_test_id("compare-job-status")).to_contain_text("比較完成" if opaque else "Completed", timeout=60_000)
             expect(page.get_by_test_id("comparison-point")).to_have_count(8, timeout=60_000)
+            if opaque:
+                expect(page.get_by_role("heading", name="整體影像漂移")).to_be_visible()
+                expect(page.get_by_role("group", name="group-a 與 group-b 的特徵比較散點圖")).to_be_visible()
             assert comparison_requests == [{
-                "folders_a": [str(roots[0])],
+                "folders_a": ["@nativeapp-folder:hostgrant-0" if opaque else str(roots[0])],
                 "folder_grant_ids_a": ["hostgrant-0"],
-                "folders_b": [str(roots[1])],
+                "folders_b": ["@nativeapp-folder:hostgrant-1" if opaque else str(roots[1])],
                 "folder_grant_ids_b": ["hostgrant-1"],
                 "model_id": "fixture-model",
                 "unit": "whole",

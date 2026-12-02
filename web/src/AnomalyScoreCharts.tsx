@@ -1,14 +1,32 @@
 import { useEffect, useState } from "react";
 import createPlotlyComponent from "react-plotly.js/factory";
 import Plotly from "plotly.js-dist-min";
-import type { Data, Layout, PlotMouseEvent, PlotSelectionEvent } from "plotly.js";
+import type { Config, Data, Layout, PlotMouseEvent, PlotSelectionEvent } from "plotly.js";
 import { api, type AnomalyCostCurve, type AnomalyMethodComparison, type AnomalyMethodMetadata, type AnomalyMethodSlot, type AnomalyMethodSlots, type AnomalyObjectFilters, type AnomalyProjection, type AnomalyProjectionPoint, type AnomalyRun } from "./api";
 import { useUiLanguage } from "./UiLanguage";
 import { streamlitTurboColorscale } from "./visualizeChartPresentation";
 import "./anomalyScoreCharts.css";
 
 const Plot = createPlotlyComponent(Plotly);
-const plotConfig = { responsive: true, displaylogo: false };
+const plotConfig: Partial<Config> = { responsive: true, displaylogo: false };
+const chinesePlotConfig: Partial<Config> = {
+  ...plotConfig,
+  locale: "zh-TW",
+  locales: { "zh-TW": { dictionary: {
+    "Download plot as a PNG": "下載圖表為 PNG",
+    "Download plot": "下載圖表",
+    Zoom: "框選縮放",
+    Pan: "平移",
+    "Box Select": "矩形框選",
+    "Lasso Select": "套索選取",
+    "Zoom in": "放大",
+    "Zoom out": "縮小",
+    Autoscale: "自動縮放",
+    "Reset axes": "重設座標軸",
+    "Show closest data on hover": "游標停留時顯示最近的資料點",
+    "Compare data on hover": "游標停留時比較資料",
+  } } },
+};
 
 function escapePlotText(text: string) {
   return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
@@ -18,12 +36,12 @@ function verdictLabel(verdict: AnomalyProjectionPoint["verdict"]) {
   return verdict === "bad" ? "異常候選" : "正常候選";
 }
 
-function projectionTrace(type: "scatter" | "scattergl", points: AnomalyProjectionPoint[]): Data {
+function projectionTrace(type: "scatter" | "scattergl", points: AnomalyProjectionPoint[], scoreLabel: string): Data {
   return {
     type, mode: "markers", x: points.map(({ x }) => x), y: points.map(({ y }) => y),
     customdata: points.map(({ index }) => index),
     text: points.map(({ filename, label, score, verdict }) =>
-      `${escapePlotText(filename)}<br>${escapePlotText(label)} · score=${score.toFixed(3)} · ${verdictLabel(verdict)}`),
+      `${escapePlotText(filename)}<br>${escapePlotText(label)} · ${scoreLabel} ${score.toFixed(3)} · ${verdictLabel(verdict)}`),
     hovertemplate: "%{text}<extra></extra>", showlegend: false,
   };
 }
@@ -38,7 +56,8 @@ function ScoreScatter({ run, filters, onQueueCandidates, onMarkSelection, traini
   training?: boolean;
   disabled?: boolean;
 }) {
-  const { t } = useUiLanguage();
+  const { language, t } = useUiLanguage();
+  const scoreLabel = t("Score", "異常分數");
   const [result, setResult] = useState<AnomalyProjection | null>(null);
   const [error, setError] = useState("");
   const [inspectedIndex, setInspectedIndex] = useState<number | null>(null);
@@ -78,10 +97,10 @@ function ScoreScatter({ run, filters, onQueueCandidates, onMarkSelection, traini
       marker: { size: 5, color: "rgba(140,140,140,0.28)" }, hoverinfo: "skip", showlegend: false,
     });
     if (dimmed.length) traces.push({
-      ...projectionTrace(type, dimmed), marker: { size: 6, color: "rgba(150,150,150,0.25)" }, hoverinfo: "skip",
+      ...projectionTrace(type, dimmed, scoreLabel), marker: { size: 6, color: "rgba(150,150,150,0.25)" }, hoverinfo: "skip",
     } as Data);
     if (matches.length) traces.push({
-      ...projectionTrace(type, matches),
+      ...projectionTrace(type, matches, scoreLabel),
       marker: {
         size: matches.map(({ index }) => index === inspectedIndex ? 11 : 7), color: matches.map(({ score }) => score),
         colorscale: streamlitTurboColorscale, showscale: true, colorbar: { title: { text: "異常" }, thickness: 12 },
@@ -95,8 +114,8 @@ function ScoreScatter({ run, filters, onQueueCandidates, onMarkSelection, traini
   const layout: Partial<Layout> = {
     height: 420, autosize: true, dragmode: "lasso", uirevision: runId, selectionrevision: selectionRevision,
     margin: { l: 58, r: 10, t: 30, b: 46 }, showlegend: false,
-    xaxis: { title: { text: "Component 1" }, gridcolor: "#e5eaf1" },
-    yaxis: { title: { text: "Component 2" }, gridcolor: "#e5eaf1" },
+    xaxis: { title: { text: t("Component 1", "投影分量 1") }, gridcolor: "#e5eaf1" },
+    yaxis: { title: { text: t("Component 2", "投影分量 2") }, gridcolor: "#e5eaf1" },
   };
 
   function inspect(event: Readonly<PlotMouseEvent>) {
@@ -139,7 +158,7 @@ function ScoreScatter({ run, filters, onQueueCandidates, onMarkSelection, traini
         {(plotted.points.length < plotted.total || plotted.reference.length < plotted.reference_total) &&
           <p>圖上顯示 {plotted.points.length.toLocaleString()}／{plotted.total.toLocaleString()} 個目標物件、{plotted.reference.length.toLocaleString()}／{plotted.reference_total.toLocaleString()} 個參考點。目標點優先顯示符合篩選且分數較高的物件；下方清單仍可逐頁查看。</p>}
         <div className="anomaly-plot" data-testid={training ? "anomaly-training-score-plot" : "anomaly-score-plot"}>
-          <Plot data={traces} layout={layout} config={plotConfig} useResizeHandler style={{ width: "100%", height: 420 }}
+          <Plot data={traces} layout={layout} config={language === "zh-Hant" ? chinesePlotConfig : plotConfig} useResizeHandler style={{ width: "100%", height: 420 }}
             onClick={inspect} onSelected={select} onDeselect={clearSelection} />
         </div>
         <div className="anomaly-plot-tools">
@@ -184,6 +203,7 @@ export function AnomalyTrainingScatter({ modelId, onMarkSelection, disabled }: {
 }
 
 function ThresholdCost({ run }: { run: AnomalyRun }) {
+  const { language } = useUiLanguage();
   const [ratio, setRatio] = useState(50);
   const [draft, setDraft] = useState("50");
   const [result, setResult] = useState<AnomalyCostCurve | null>(null);
@@ -239,7 +259,7 @@ function ThresholdCost({ run }: { run: AnomalyRun }) {
         <button type="submit" className="secondary-action" disabled={!curve || !validDraft || draftRatio === ratio}>更新試算</button>
       </form>
       {curve && <>
-        <Plot data={marker} layout={layout} config={plotConfig} useResizeHandler style={{ width: "100%", height: 330 }} />
+        <Plot data={marker} layout={layout} config={language === "zh-Hant" ? chinesePlotConfig : plotConfig} useResizeHandler style={{ width: "100%", height: 330 }} />
         <p data-testid="anomaly-cost-recommendation">建議工作點 {curve.thresholds[best].toFixed(3)} · 預期相對代價 {curve.cost[best]}，會標記 {curve.flagged[best]}／{curve.n} 筆確認樣本。</p>
       </>}
     </details>
@@ -331,7 +351,7 @@ function MethodComparison({ run }: { run: AnomalyRun }) {
         <option value="folder">{t("Parent folder", "按上層資料夾分組")}</option>
         {metadata?.fields.map((field) => <option key={field} value={`metadata:${field}`}>{field}</option>)}
       </select></label>
-      <label>{t("Join a metadata CSV", "匯入 metadata CSV")}<input type="file" accept=".csv,text/csv" disabled={busy} onChange={(event) => {
+      <label>{t("Join a metadata CSV", "匯入批次資料 CSV")}<input type="file" accept=".csv,text/csv" disabled={busy} onChange={(event) => {
         const file = event.target.files?.[0];
         event.target.value = "";
         if (file) void joinMetadata(file);
@@ -350,7 +370,7 @@ function MethodComparison({ run }: { run: AnomalyRun }) {
       <p>共同樣本 {stats.n} · 單位 {stats.n_units} · p = {stats.p.toPrecision(4)} · 錯誤率差 {(Math.abs(stats.mean_diff) * 100).toFixed(1)} 個百分點</p>
       {stats.reasons.length > 0 && <p>{stats.reasons.join("、")}</p>}
       {current && (current.only_a + current.only_b + current.dropped > 0) && <p>已排除僅 A {current.only_a}、僅 B {current.only_b}、無效 {current.dropped} 項。</p>}
-      <small>{stats.method}</small>
+      <small>{t(stats.method, stats.method.replace(" permutation", "置換檢定").replace("Monte Carlo", "蒙地卡羅"))}</small>
     </div>}
   </details>;
 }

@@ -17,7 +17,7 @@ export default function AnomalyPatchPredictions({ run, disabled, onOpen }: {
 
   async function generate() {
     setBusy(true); setResult(null); setError("");
-    setStatus(t("Preparing patch predictions…", "準備轉換 Patch 預標…"));
+    setStatus(t("Preparing patch predictions…", "準備轉換熱圖預標…"));
     try {
       const created = await api.createAnomalyPatchPredictions(run.run_id, {
         expected_revision: run.revision, quantile, min_area_frac: minArea,
@@ -29,18 +29,18 @@ export default function AnomalyPatchPredictions({ run, disabled, onOpen }: {
         job = await api.anomalySelectionJob(created.job_id);
       }
       if (job.state !== "completed" || !job.result || !("prediction_folder" in job.result)) {
-        throw new Error(job.error?.message || t("Patch predictions could not be generated.", "無法產生 Patch 預標。"));
+        throw new Error(job.error?.message || t("Patch predictions could not be generated.", "無法由熱圖產生預標。"));
       }
       setResult(job.result);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : t("Patch predictions could not be generated.", "無法產生 Patch 預標。"));
+      setError(reason instanceof Error ? reason.message : t("Patch predictions could not be generated.", "無法由熱圖產生預標。"));
     } finally {
       setBusy(false); setStatus("");
     }
   }
 
   return <details className="anomaly-card" data-testid="anomaly-patch-predictions">
-    <summary>{t("Generate YOLO predictions from patch heatmaps", "由 Patch 熱圖產生 YOLO 預標")}</summary>
+    <summary>{t("Generate YOLO predictions from patch heatmaps", "由異常熱圖產生 YOLO 預標")}</summary>
     {run.score_mode === "patch" ? <div className="anomaly-sampling-content">
       <p>{t("Convert heatmap regions into single-class defect boxes for Visualize detector error mining.", "將熱圖區域轉成單一瑕疵類別的 YOLO 框，可供 Visualize 物件偵測挖錯使用。")}</p>
       <label>{t("Threshold quantile", "閾值分位")} <input type="range" min={0.9} max={0.999} step={0.001} value={quantile} disabled={disabled || busy} onChange={(event) => { setQuantile(event.target.valueAsNumber); setResult(null); }} /> <output>{quantile.toFixed(3)}</output></label>
@@ -52,6 +52,6 @@ export default function AnomalyPatchPredictions({ run, disabled, onOpen }: {
       {result && <p role="status">{t(`${result.n_boxes} predicted boxes across ${result.n_images} images.`, `已從 ${result.n_images} 張影像產生 ${result.n_boxes} 個預標框。`)}</p>}
       {status && <p role="status">{status}</p>}
       {error && <p role="alert">{error}</p>}
-    </div> : <p>{t("Choose Patch scoring when building the Normal Bank to produce YOLO predictions.", "請以 Patch 模式建立 Normal Bank，再產生 YOLO 預標。")}</p>}
+    </div> : <p>{t("Choose Patch scoring when building the Normal Bank to produce YOLO predictions.", "建模時選擇「局部區塊分數」，即可從異常熱圖產生 YOLO 預標。")}</p>}
   </details>;
 }

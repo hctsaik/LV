@@ -11,6 +11,7 @@ import {
 } from "./api";
 import { useUiLanguage } from "./UiLanguage";
 import AnomalyReferencePicker from "./AnomalyReferencePicker";
+import { LocalFolderInput } from "./AnomalyFolderFields";
 
 type Props = {
   model: AnomalyModel | null;
@@ -123,7 +124,7 @@ export default function AnomalySelectionWorkspace({ model, targets, run, disable
 
   return <section className="anomaly-card" data-testid="anomaly-selection-workspace">
     <h2>{t("Scan and select candidates", "掃描選樣與監看")}</h2>
-    <p>{t("Use the active model and target folders. Batch scans save checkpoints, and monitors keep a queue for review.", "沿用目前的模型與目標資料夾。分批掃描保留檢查點，監看工作區保留待標佇列。")}</p>
+    <p>{t("Batch scans can resume from the last saved point. Monitoring keeps a queue for review.", "分批掃描中斷後可接續上次進度。監看會將新影像加入待確認清單。")}</p>
     <div className="anomaly-persist-controls">
       <label>{t("Selection objective", "選樣目標")}<select value={objective} disabled={disabledActions} onChange={(event) => setObjective(event.target.value as AnomalySelectionObjective)}>
         <option value="novelty">{t("Find novel anomalies", "抓沒看過的異常")}</option>
@@ -162,24 +163,22 @@ export default function AnomalySelectionWorkspace({ model, targets, run, disable
       {batchLimit < candidates.length && <button type="button" className="secondary-action" onClick={() => setBatchLimit((value) => value + 60)}>{t("More candidates", "載入更多候選")}</button>}
     </details>}
     <details>
-      <summary>{t("Continuous monitor", "持續監看服務")}</summary>
+      <summary>{t("Monitor new images", "監看新影像")}</summary>
       <form className="anomaly-persist-controls" onSubmit={startMonitor}>
-        <label>{t("Monitor workspace folder", "監看工作區資料夾")}<input value={workspaceDir} disabled={disabledActions} onChange={(event) => setWorkspaceDir(event.target.value)} /></label>
+        <label>{t("Monitor workspace folder", "監看工作區資料夾")}<LocalFolderInput value={workspaceDir} disabled={disabledActions} onChangeValue={setWorkspaceDir} /></label>
         {window.cimHost?.chooseFile && <button type="button" className="secondary-action" disabled={disabledActions} onClick={() => void action(async () => {
           const selected = await window.cimHost?.chooseFile?.();
           if (!selected || selected.canceled) return;
-          const path = selected.paths?.[0] || selected.path;
-          if (path) {
-            setWorkspaceDir(path);
-            if (selected.grant_id) api.rememberFolderGrant(path, selected.grant_id);
-          }
+          const folders = api.acceptFolderSelection(selected);
+          if (folders.length !== 1) throw new Error(t("Choose one workspace folder.", "請選一個監看工作區資料夾。"));
+          setWorkspaceDir(folders[0]);
         })}>{t("Choose workspace folder", "選擇工作區資料夾")}</button>}
         <button type="submit" className="run-button" disabled={blocked || !workspaceDir.trim() || !Number.isFinite(k) || k < 10 || k > 500 || k % 10 !== 0}>{t("Initialize monitor", "初始化監看")}</button>
         <button type="button" className="secondary-action" disabled={disabledActions || !monitor} onClick={refreshMonitor}>{t("Scan now", "立即掃描一次")}</button>
       </form>
       {monitor && <>
         <a href={api.anomalyMonitorProfileUrl(monitor.workspace_id)} download>{t("Export monitor profile", "匯出監看設定")}</a>
-        <h3>{t("Review queue", "待標佇列")} · {monitor.items.length}</h3>
+        <h3>{t("Review queue", "待確認清單")} · {monitor.items.length}</h3>
         <div className="anomaly-object-list">{monitor.items.slice(0, monitorLimit).map((item) => <article key={item.item_id} className="anomaly-object">
           <img className="anomaly-object-preview" loading="lazy" src={api.anomalyMonitorPreviewUrl(monitor.workspace_id, item.index)} alt={item.filename} />
           <div><strong>{item.filename}</strong><p>{item.score.toFixed(3)} · {item.reason}</p>

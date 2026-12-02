@@ -24,12 +24,12 @@ import { coverageCandidateLabel, coverageClassColors, coveragePlotPresentation, 
 import { visualizeSceneTitles } from "./visualizeChartPresentation";
 import "./coverageWorkspace.css";
 
-const projectionOptions: Array<{ value: ProjectionMethod; label: string }> = [
-  { value: "pca", label: "PCA" },
-  { value: "tsne", label: "t-SNE" },
-  { value: "umap", label: "UMAP" },
-  { value: "lda", label: "LDA (supervised)" },
-  { value: "sumap", label: "Supervised UMAP" },
+const projectionOptions: Array<{ value: ProjectionMethod; label: string; zh: string }> = [
+  { value: "pca", label: "PCA", zh: "PCA" },
+  { value: "tsne", label: "t-SNE", zh: "t-SNE" },
+  { value: "umap", label: "UMAP", zh: "UMAP" },
+  { value: "lda", label: "LDA (supervised)", zh: "LDA（監督）" },
+  { value: "sumap", label: "Supervised UMAP", zh: "監督 UMAP" },
 ];
 const defaultObjectPolicy: ComparisonObjectPolicy = { pad: 0.12, target_res: 224, head: "cls" };
 const objectPolicyResolutions: ComparisonObjectPolicy["target_res"][] = [168, 196, 224, 280, 336, 392, 448];
@@ -67,7 +67,7 @@ export default function CoverageWorkspace({
   loadingModels: boolean;
   onCurationCountChange?: (count: number) => void;
 }) {
-  const { t } = useUiLanguage();
+  const { language, t } = useUiLanguage();
   const [folders, setFolders] = useState<string[]>([]);
   const [folderDraft, setFolderDraft] = useState("");
   const [candidateFolders, setCandidateFolders] = useState<string[]>([]);
@@ -183,6 +183,39 @@ export default function CoverageWorkspace({
   const hasFolder = folders.length > 0 || folderDraft.trim().length > 0;
   const canRun = !busy && !candidateBusy && !objectPolicyTuning && connected && !loadingModels && !!modelId && hasFolder;
 
+  function jobMessage(status: JobStatus, candidate = false) {
+    if (language === "en") return status.message;
+    return {
+      queued: "正在等候啟動",
+      running: status.phase === "discovery" ? (candidate ? "正在掃描候選資料夾" : "正在掃描影像資料夾")
+        : (candidate ? "正在擷取候選影像特徵" : "正在擷取影像特徵"),
+      cancelling: "正在取消分析",
+      completed: "分析完成",
+      failed: "分析失敗",
+      cancelled: "分析已取消",
+    }[status.state];
+  }
+
+  function warningMessage(warning: string) {
+    if (language === "en") return warning;
+    const projection = /^(\S+).*?PCA is shown instead\.$/.exec(warning);
+    if (projection) {
+      const methodName = projectionOptions.find((option) => option.value === projection[1])?.zh ?? projection[1];
+      const minimum = /at least (\d+|four) images/.exec(warning);
+      if (!minimum) return `${methodName} 投影無法使用，已改用 PCA。`;
+      const count = minimum[1] === "four" ? 4 : minimum[1];
+      const requirement = warning.includes("two classes") ? `至少兩類共 ${count} 張影像` : `至少 ${count} 張影像`;
+      return `${methodName} 需要${requirement}，已改用 PCA。`;
+    }
+    const missingCandidate = /^No candidate objects match (.+)\. Check candidate class names or choose another class\.$/.exec(warning);
+    if (missingCandidate) return `找不到「${missingCandidate[1]}」類別的候選物件。請檢查候選類別名稱或改選其他類別。`;
+    return ({
+      "No objects match the current class and filters.": "沒有符合目前類別與篩選條件的物件。",
+      "No candidates match the current confidence and source-size filters.": "沒有符合目前信心值與來源尺寸條件的候選。",
+      "No main records match the current class and object filters; coverage cannot be measured.": "主資料中沒有符合目前類別與篩選條件的物件，無法衡量覆蓋率。",
+    } as Record<string, string>)[warning] ?? warning;
+  }
+
   function objectViewInput(overrides: Partial<CoverageObjectViewInput> = {}): CoverageObjectViewInput {
     return {
       class_label: classFilter || null,
@@ -286,14 +319,7 @@ export default function CoverageWorkspace({
       return;
     }
     try {
-      const result = await window.cimHost.chooseFile();
-      if (result.canceled) return;
-      const chosen = result.paths?.length ? result.paths : (result.path ? [result.path] : []);
-      if (!chosen.length) throw new Error("The host did not return a folder path.");
-      if (result.grant_id && chosen.length !== 1) {
-        throw new Error("Choose one folder at a time so NativeApp can scope its permission.");
-      }
-      if (result.grant_id) api.rememberFolderGrant(chosen[0], result.grant_id);
+      const chosen = api.acceptFolderSelection(await window.cimHost.chooseFile());
       chosen.forEach((path) => addFolder(path));
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : t("The folder picker failed.", "無法開啟資料夾選擇器。"));
@@ -317,14 +343,8 @@ export default function CoverageWorkspace({
       return;
     }
     try {
-      const result = await window.cimHost.chooseFile();
-      if (result.canceled) return;
-      const chosen = result.paths?.length ? result.paths : (result.path ? [result.path] : []);
-      if (!chosen.length) throw new Error("The host did not return a folder path.");
-      if (result.grant_id && chosen.length !== 1) {
-        throw new Error("Choose one folder at a time so NativeApp can scope its permission.");
-      }
-      if (result.grant_id) api.rememberFolderGrant(chosen[0], result.grant_id);
+      const chosen = api.acceptFolderSelection(await window.cimHost.chooseFile());
+      if (!chosen.length) return;
       chosen.forEach((path) => addCandidateFolder(path));
       if (coverageObjectMode === "scatter" && activeBlockId === null && run && !busy && !candidateBusy) {
         await startCandidateAnalysis([...new Set([...candidateFolders, ...chosen])]);
@@ -833,10 +853,10 @@ export default function CoverageWorkspace({
             {folders.length > 0 && (
               <ul className="folder-list" aria-label={t("Coverage folders", "主要資料夾")}>
                 {folders.map((folder) => (
-                  <li key={folder} title={folder}>
+                  <li key={folder} title={api.folderTitle(folder)}>
                     <span className="folder-chip-dot" />
-                    <span className="folder-chip-name">{folder.split(/[\\/]/).filter(Boolean).at(-1) || folder}</span>
-                    <button type="button" aria-label={t(`Remove coverage folder ${folder}`, `移除主要資料夾 ${folder}`)} onClick={() => setFolders((current) => current.filter((item) => item !== folder))} disabled={busy || objectPolicyTuning}>×</button>
+                    <span className="folder-chip-name">{api.folderName(folder)}</span>
+                    <button type="button" aria-label={t(`Remove coverage folder ${api.folderTitle(folder)}`, `移除主要資料夾 ${api.folderName(folder)}`)} onClick={() => setFolders((current) => current.filter((item) => item !== folder))} disabled={busy || objectPolicyTuning}>×</button>
                   </li>
                 ))}
               </ul>
@@ -919,7 +939,7 @@ export default function CoverageWorkspace({
             </details>}
             {showsObjectSetup && (
               <div className="object-policy-fields" aria-label={t("Coverage object crop policy", "物件裁切策略")} data-testid="coverage-object-policy">
-                <div className="field-note">YOLO boxes use this crop policy. Automatic tuning ranks six policies by macro kNN class purity.</div>
+                <div className="field-note">{t("YOLO boxes use this crop policy. Automatic tuning ranks six policies by macro kNN class purity.", "YOLO 物件框會使用這個裁切策略。自動調校依各類別等權重的 k 最近鄰純度比較六種策略。")}</div>
                 <label className="field-label" htmlFor="coverage-object-pad">{t("Crop padding", "裁切外擴")}</label>
                 <input
                   id="coverage-object-pad"
@@ -959,7 +979,7 @@ export default function CoverageWorkspace({
                   }))}
                   disabled={busy || candidateBusy || objectPolicyTuning}
                 >
-                  <option value="cls">CLS token</option>
+                  <option value="cls">{t("CLS token", "CLS 特徵")}</option>
                   <option value="meanpool">{t("Mean pool", "平均池化")}</option>
                 </select>
                 <button
@@ -974,7 +994,7 @@ export default function CoverageWorkspace({
                 {objectPolicyTuning && (
                   <div className="progress-card" data-testid="coverage-object-policy-progress" role="status">
                     <div className="progress-row">
-                      <span>{objectPolicyJob?.message || "Preparing object policy search"}</span>
+                      <span>{language === "zh-Hant" ? "正在比較裁切策略…" : objectPolicyJob?.message || "Preparing object policy search"}</span>
                       <strong>{Math.round(objectPolicyJob?.percent || 0)}%</strong>
                     </div>
                     <div className="progress-track">
@@ -1015,7 +1035,7 @@ export default function CoverageWorkspace({
               onChange={(event) => void changeProjection(event.target.value as ProjectionMethod)}
               disabled={projectionBusy || busy}
             >
-              {projectionOptions.map((option) => <option value={option.value} key={option.value}>{option.label}</option>)}
+              {projectionOptions.map((option) => <option value={option.value} key={option.value}>{t(option.label, option.zh)}</option>)}
             </select>
             <div className="coverage-inline-controls">
               <div>
@@ -1094,10 +1114,10 @@ export default function CoverageWorkspace({
           {candidateFolders.length > 0 && (
             <ul className="folder-list" aria-label={t("Candidate folders", "候選資料夾")}>
               {candidateFolders.map((folder) => (
-                <li key={folder} title={folder}>
+                <li key={folder} title={api.folderTitle(folder)}>
                   <span className="folder-chip-dot" />
-                  <span className="folder-chip-name">{folder.split(/[\\/]/).filter(Boolean).at(-1) || folder}</span>
-                  <button type="button" aria-label={t(`Remove candidate folder ${folder}`, `移除候選資料夾 ${folder}`)} onClick={() => {
+                  <span className="folder-chip-name">{api.folderName(folder)}</span>
+                  <button type="button" aria-label={t(`Remove candidate folder ${api.folderTitle(folder)}`, `移除候選資料夾 ${api.folderName(folder)}`)} onClick={() => {
                     setCandidateFolders((current) => current.filter((item) => item !== folder));
                     invalidateCandidateView(true);
                     setCandidateReady(false);
@@ -1157,20 +1177,20 @@ export default function CoverageWorkspace({
         {error && <div className="error-banner" role="alert">{error}</div>}
         {notice && <div className="notice-banner" role="status">{notice}</div>}
         {job && <div className="job-status" data-testid="coverage-job-status" role="status">
-          <span>{job.message}</span>
+          <span>{jobMessage(job)}</span>
           {job.total > 0 && <span>{job.done}/{job.total} · {Math.round(job.percent)}%</span>}
         </div>}
         {candidateJob && <div className="job-status" data-testid="coverage-candidate-job-status" role="status">
-          <span>{candidateJob.message}</span>
+          <span>{jobMessage(candidateJob, true)}</span>
           {candidateJob.total > 0 && <span>{candidateJob.done}/{candidateJob.total} · {Math.round(candidateJob.percent)}%</span>}
         </div>}
         {run && viewMode === "attribute" && run.unit === "image" ? (
           <AttributeCompleteness run={run} />
         ) : run ? (
           <>
-            {run.warnings.map((warning, index) => <div className="coverage-warning" role="status" key={`${warning}-${index}`}>{warning}</div>)}
-            {objectView?.warnings.map((warning, index) => <div className="coverage-warning" role="status" key={`object-${warning}-${index}`}>{warning}</div>)}
-            {candidateView?.warnings.map((warning, index) => <div className="coverage-warning" role="status" key={`candidate-${warning}-${index}`}>{warning}</div>)}
+            {run.warnings.map((warning, index) => <div className="coverage-warning" role="status" key={`${warning}-${index}`}>{warningMessage(warning)}</div>)}
+            {objectView?.warnings.map((warning, index) => <div className="coverage-warning" role="status" key={`object-${warning}-${index}`}>{warningMessage(warning)}</div>)}
+            {candidateView?.warnings.map((warning, index) => <div className="coverage-warning" role="status" key={`candidate-${warning}-${index}`}>{warningMessage(warning)}</div>)}
             {run.unit === "object" && objectView && (
               <section className="coverage-object-panel" aria-label={t("Object coverage filters and blocks", "物件篩選與區塊")}>
                 <div className="coverage-object-panel-heading">
@@ -1388,7 +1408,7 @@ export default function CoverageWorkspace({
                     </div>
                   )}
                 </div>
-                {candidateViewBusy && <p className="field-note" role="status">Updating the joint projection and candidate ranking…</p>}
+                {candidateViewBusy && <p className="field-note" role="status">{t("Updating the joint projection and candidate ranking…", "正在更新共同投影與候選排序…")}</p>}
                 {candidateView && candidateRole === "reference" && (
                   <div className="coverage-reference-metrics" data-testid="coverage-reference-metrics">
                     <article><strong data-testid="coverage-reference-recall">{candidateView.recall == null ? t("Unavailable", "無法計算") : `${(candidateView.recall * 100).toFixed(1)}%`}</strong><span>{t("Reference recall", "覆蓋參照 B")}</span></article>
