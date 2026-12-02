@@ -1,5 +1,6 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import "./comparisonCharts.css";
+import { boxProjectionViewport, isUsableProjectionViewport, panProjectionViewport, zoomProjectionViewport, type ProjectionViewport } from "./projectionViewport";
 import { useChartWidth } from "./useChartWidth";
 import { useUiLanguage } from "./UiLanguage";
 import {
@@ -107,7 +108,7 @@ function AutotuneCandidates({ rows, expanded = false }: { rows: ComparisonRun["a
 type Side = "a" | "b";
 type PointRef = { group: "A" | "B"; index: number };
 type ScreenPoint = { x: number; y: number };
-type SelectionMode = "box" | "lasso";
+type ComparisonDragMode = "box" | "lasso" | "pan" | "zoom";
 export type ComparisonGroups = Record<PointRef["group"], { name: string; color: string; symbol: "circle" | "square" }>;
 type ProjectionResult = { key: string; data: ComparisonProjection | null; error: string };
 type BlockResult = { key: string; blockId: number | null; layout: ComparisonBlocks; error: string };
@@ -140,9 +141,7 @@ function containsPoint(polygon: readonly ScreenPoint[], point: ScreenPoint) {
   return inside;
 }
 
-function chartGeometry(points: ComparisonPoint[], width: number, height: number) {
-  const left = 80, right = width - 28, top = 18, bottom = height - 54;
-  const tickCount = width < 440 ? 4 : 5;
+function fitComparisonViewport(points: ComparisonPoint[]): ProjectionViewport {
   const range = points.reduce((bounds, point) => ({
     xMin: Math.min(bounds.xMin, point.x),
     xMax: Math.max(bounds.xMax, point.x),
@@ -151,13 +150,20 @@ function chartGeometry(points: ComparisonPoint[], width: number, height: number)
   }), { xMin: 0, xMax: 0, yMin: 0, yMax: 0 });
   const xPad = (range.xMax - range.xMin || 1) * 0.07;
   const yPad = (range.yMax - range.yMin || 1) * 0.07;
-  const xMin = range.xMin - xPad;
-  const yMin = range.yMin - yPad;
-  const xSpan = range.xMax + xPad - xMin;
-  const ySpan = range.yMax + yPad - yMin;
+  return { x: { min: range.xMin - xPad, max: range.xMax + xPad }, y: { min: range.yMin - yPad, max: range.yMax + yPad } };
+}
+
+function chartGeometry(points: ComparisonPoint[], width: number, height: number, viewport: ProjectionViewport) {
+  const left = 80, right = width - 28, top = 18, bottom = height - 54;
+  const tickCount = width < 440 ? 4 : 5;
+  const { x: { min: xMin, max: xMax }, y: { min: yMin, max: yMax } } = viewport;
+  const xSpan = xMax - xMin;
+  const ySpan = yMax - yMin;
+  const visible = points.filter(({ x, y }) => x >= xMin && x <= xMax && y >= yMin && y <= yMax);
   return {
     bounds: { left, right, top, bottom },
-    coordinates: new Map(points.map((point) => [pointKey(point), {
+    visible,
+    coordinates: new Map(visible.map((point) => [pointKey(point), {
       x: left + ((point.x - xMin) / xSpan) * (right - left),
       y: bottom - ((point.y - yMin) / ySpan) * (bottom - top),
     }])),
@@ -186,7 +192,7 @@ function CompareScatter2D({
   blockId?: number;
   axisTitles?: readonly [string, string];
   selected: string[];
-  mode: SelectionMode;
+  mode: ComparisonDragMode;
   onSelect: (point: ComparisonPoint, additive: boolean) => void;
   onSelectMany: (points: ComparisonPoint[], additive: boolean) => void;
 }) {
@@ -194,9 +200,14 @@ function CompareScatter2D({
   const axes = axisTitles ?? [t("Component 1", "成分 1"), t("Component 2", "成分 2")];
   const { ref: plotRef, width } = useChartWidth(860);
   const height = Math.max(300, Math.min(600, Math.round(width * 480 / 860)));
-  const { coordinates, ticks, bounds: { left, right, top, bottom } } = useMemo(() => chartGeometry(points, width, height), [points, width, height]);
+  const clipId = useId();
+  const fittedViewport = useMemo(() => fitComparisonViewport(points), [points]);
+  const [viewport, setViewport] = useState<ProjectionViewport | null>(null);
+  const activeViewport = viewport ?? fittedViewport;
+  const { coordinates, ticks, bounds, visible } = useMemo(() => chartGeometry(points, width, height, activeViewport), [points, width, height, activeViewport]);
+  const { left, right, top, bottom } = bounds;
   const [keyboardPoint, setKeyboardPoint] = useState<string | null>(null);
-  const tabbablePoint = keyboardPoint && coordinates.has(keyboardPoint) ? keyboardPoint : points[0] ? pointKey(points[0]) : null;
+  const tabbablePoint = keyboardPoint && coordinates.has(keyboardPoint) ? keyboardPoint : visible[0] ? pointKey(visible[0]) : null;
   const testPrefix = blockId === undefined ? "comparison" : "comparison-block";
   const origin = useRef<{
     pointerId: number;
@@ -206,29 +217,34 @@ function CompareScatter2D({
     startY: number;
     additive: boolean;
     path: ScreenPoint[];
+    viewport: ProjectionViewport;
   } | null>(null);
   const dragged = useRef(false);
   const [box, setBox] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
   const [freeform, setFreeform] = useState("");
 
+  function moveViewport(next: ProjectionViewport | null) {
+    if (next && isUsableProjectionViewport(next, fittedViewport)) setViewport(next);
+  }
+
   function onPointKeyDown(event: ReactKeyboardEvent<SVGGElement>, position: number) {
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
-      onSelect(points[position], event.ctrlKey || event.metaKey);
+      onSelect(visible[position], event.ctrlKey || event.metaKey);
       return;
     }
     let next: number;
     switch (event.key) {
       case "ArrowRight":
-      case "ArrowDown": next = Math.min(points.length - 1, position + 1); break;
+      case "ArrowDown": next = Math.min(visible.length - 1, position + 1); break;
       case "ArrowLeft":
       case "ArrowUp": next = Math.max(0, position - 1); break;
       case "Home": next = 0; break;
-      case "End": next = points.length - 1; break;
+      case "End": next = visible.length - 1; break;
       default: return;
     }
     event.preventDefault();
-    const target = points[next];
+    const target = visible[next];
     plotRef.current?.querySelector<SVGGElement>(`[data-group="${target.group}"][data-index="${target.index}"]`)?.focus();
   }
 
@@ -249,21 +265,28 @@ function CompareScatter2D({
       startY: event.clientY,
       additive: event.ctrlKey || event.metaKey,
       path: [{ x: p.x, y: p.y }],
+      viewport: activeViewport,
     };
     dragged.current = false;
-    if (event.target instanceof Element) {
+    if (mode !== "pan" && event.target instanceof Element) {
       event.target.setPointerCapture(event.pointerId);
     }
   }
 
   function onPointerMove(event: React.PointerEvent<SVGSVGElement>) {
     if (origin.current?.pointerId !== event.pointerId) return;
-    if (Math.hypot(event.clientX - origin.current.startX, event.clientY - origin.current.startY) > 7) {
+    const start = origin.current;
+    if (!dragged.current && Math.hypot(event.clientX - start.startX, event.clientY - start.startY) > 7) {
       dragged.current = true;
+      if (mode === "pan") event.currentTarget.setPointerCapture(event.pointerId);
     }
     if (!dragged.current) return;
     const p = toViewBox(event.currentTarget, event.clientX, event.clientY);
     if (!p) return;
+    if (mode === "pan") {
+      moveViewport(panProjectionViewport(start.viewport, bounds, start, p));
+      return;
+    }
     if (mode === "lasso") {
       const path = origin.current.path;
       const last = path[path.length - 1];
@@ -286,21 +309,27 @@ function CompareScatter2D({
     const start = origin.current;
     const p = toViewBox(event.currentTarget, event.clientX, event.clientY);
     if (dragged.current && p) {
-      const selection = {
-        x: Math.min(start.x, p.x),
-        y: Math.min(start.y, p.y),
-        w: Math.abs(p.x - start.x),
-        h: Math.abs(p.y - start.y),
-      };
-      const polygon = [...start.path, { x: p.x, y: p.y }];
-      const picked = points.filter((point) => {
-        const at = coordinates.get(pointKey(point));
-        if (!at) return false;
-        if (mode === "lasso") return polygon.length >= 3 && containsPoint(polygon, at);
-        return at.x >= selection.x && at.x <= selection.x + selection.w
-          && at.y >= selection.y && at.y <= selection.y + selection.h;
-      });
-      if (picked.length) onSelectMany(picked, start.additive);
+      if (mode === "pan") {
+        moveViewport(panProjectionViewport(start.viewport, bounds, start, p));
+      } else if (mode === "zoom") {
+        moveViewport(boxProjectionViewport(start.viewport, bounds, start, p));
+      } else {
+        const selection = {
+          x: Math.min(start.x, p.x),
+          y: Math.min(start.y, p.y),
+          w: Math.abs(p.x - start.x),
+          h: Math.abs(p.y - start.y),
+        };
+        const polygon = [...start.path, { x: p.x, y: p.y }];
+        const picked = visible.filter((point) => {
+          const at = coordinates.get(pointKey(point));
+          if (!at) return false;
+          if (mode === "lasso") return polygon.length >= 3 && containsPoint(polygon, at);
+          return at.x >= selection.x && at.x <= selection.x + selection.w
+            && at.y >= selection.y && at.y <= selection.y + selection.h;
+        });
+        if (picked.length) onSelectMany(picked, start.additive);
+      }
     }
     origin.current = null;
     setBox(null);
@@ -318,8 +347,14 @@ function CompareScatter2D({
 
   return (
     <div className="plot-frame" data-testid={`${testPrefix}-plot-2d`}>
+      <div className="dimension-switch comparison-viewport-tools" role="group" aria-label={t("Comparison view", "比較圖視野")}>
+        <button type="button" aria-label={t("Zoom in", "放大")} title={t("Zoom in", "放大")} onClick={() => moveViewport(zoomProjectionViewport(activeViewport, 0.5))}>+</button>
+        <button type="button" aria-label={t("Zoom out", "縮小")} title={t("Zoom out", "縮小")} onClick={() => moveViewport(zoomProjectionViewport(activeViewport, 2))}>−</button>
+        <button type="button" disabled={viewport === null} onClick={() => setViewport(null)}>{t("Reset view", "重設視野")}</button>
+      </div>
       <svg
         className="scatter compare-scatter comparison-chart"
+        data-drag-mode={mode}
         ref={plotRef}
         viewBox={`0 0 ${width} ${height}`}
         role="group"
@@ -331,6 +366,7 @@ function CompareScatter2D({
         onPointerCancel={onPointerCancel}
       >
         <rect width={width} height={height} fill="transparent" aria-hidden="true" />
+        <defs><clipPath id={clipId}><rect x={left} y={top} width={right - left} height={bottom - top} /></clipPath></defs>
         <g aria-hidden="true">
           {ticks.map(({ x, y, xLabel, yLabel }) => (
             <g key={x}>
@@ -344,7 +380,8 @@ function CompareScatter2D({
         </g>
         <text className="comparison-chart-label" x={(left + right) / 2} y={height - 13} textAnchor="middle">{axes[0]}</text>
         <text className="comparison-chart-label" transform={`translate(16 ${(top + bottom) / 2}) rotate(-90)`} textAnchor="middle">{axes[1]}</text>
-        {points.map((point, position) => {
+        <g clipPath={`url(#${clipId})`}>
+        {visible.map((point, position) => {
           const key = pointKey(point);
           const at = coordinates.get(key);
           if (!at) return null;
@@ -377,6 +414,7 @@ function CompareScatter2D({
         })}
         {box && <rect x={box.x} y={box.y} width={box.w} height={box.h} className="selection-box" />}
         {freeform && <polygon points={freeform} className="selection-box" />}
+        </g>
       </svg>
       <div className="chart-hint">{t("Ctrl/⌘-click to add or remove a point. Use Tab, then Arrow keys to move and Enter or Space to select.", "按住 Ctrl 或 ⌘ 點選可增減選取。也可用 Tab 和方向鍵移動，再按 Enter 或空白鍵選取。")}</div>
     </div>
@@ -536,7 +574,7 @@ export default function CompareDistributions({
   const [method, setMethod] = useState<ProjectionMethod>("sumap");
   const [dimension, setDimension] = useState<2 | 3>(2);
   const [galleryView, setGalleryView] = useState<"crop" | "source">("crop");
-  const [selectionMode, setSelectionMode] = useState<SelectionMode>("box");
+  const [selectionMode, setSelectionMode] = useState<ComparisonDragMode>("box");
   const [visibility, setVisibility] = useState<{ key: string; hidden: PointRef["group"][] }>({ key: "", hidden: [] });
   const [blockCount, setBlockCount] = useState(12);
   const [selectedBlock, setSelectedBlock] = useState<{ key: string; id: number } | null>(null);
@@ -1004,7 +1042,9 @@ export default function CompareDistributions({
               </div>
               <div className="plot-subtoolbar">
                 <div className="dimension-switch" role="group" aria-label={t("Comparison projection dimension", "比較投影維度")}><button type="button" aria-pressed={dimension === 2} onClick={() => { setDimension(2); setSelectedPoints([]); setFocus(null); }}>2D</button><button type="button" aria-pressed={dimension === 3} onClick={() => { setDimension(3); setSelectedPoints([]); setFocus(null); }}>3D</button></div>
-                {(dimension === 2 || blockKey) && <div className="dimension-switch" role="group" aria-label={t("Selection tool", "選取工具")}>
+                {(dimension === 2 || blockKey) && <div className="dimension-switch" role="group" aria-label={t("Comparison plot tool", "比較圖工具")}>
+                  <button type="button" aria-pressed={selectionMode === "pan"} onClick={() => setSelectionMode("pan")}>{t("Pan", "平移")}</button>
+                  <button type="button" aria-pressed={selectionMode === "zoom"} onClick={() => setSelectionMode("zoom")}>{t("Zoom to area", "框選縮放")}</button>
                   <button type="button" aria-pressed={selectionMode === "box"} onClick={() => setSelectionMode("box")}>{t("Box select", "框選")}</button>
                   <button type="button" aria-pressed={selectionMode === "lasso"} onClick={() => setSelectionMode("lasso")}>{t("Lasso", "套索")}</button>
                 </div>}
@@ -1041,7 +1081,7 @@ export default function CompareDistributions({
                     ? <Suspense fallback={<div className="plot-frame plot-loading" role="status">{t("Loading 3D plot…", "正在載入 3D 圖…")}</div>}>
                       <LazyCompareScatter3D points={visiblePoints} groups={groups} blockCenters={blockCenters} selected={pointRefs} onSelect={(point) => selectPoint(point, false)} viewKey={`${runId}-${selectedLabel}-${projection.method}-${dimension}-${minConfidence}-${maxConfidence}-${minShortPx}`} />
                     </Suspense>
-                    : <CompareScatter2D points={visiblePoints} groups={groups} selected={pointRefs} mode={selectionMode} onSelect={selectPoint} onSelectMany={selectMany} />}
+                    : <CompareScatter2D key={projectionKey} points={visiblePoints} groups={groups} selected={pointRefs} mode={selectionMode} onSelect={selectPoint} onSelectMany={selectMany} />}
                   {blockKey && <section className="comparison-block-panel" aria-labelledby="compare-3d-block-title">
                     <h3 id="compare-3d-block-title">{t("Inspect a numbered block", "查看編號區塊")}</h3>
                     <p className="comparison-chart-caption">{t("Blocks group nearby points in the 3D projection. Open a block to inspect and select those records in 2D.", "區塊依 3D 座標分組。開啟區塊後，可在 2D 圖檢視並選取資料。")}</p>
@@ -1066,7 +1106,7 @@ export default function CompareDistributions({
                     {selectedBlockId !== null && !hasDrilldown && <p className="comparison-chart-caption" role="status">{t(`Opening block #${selectedBlockId}…`, `正在開啟區塊 #${selectedBlockId}…`)}</p>}
                     {hasDrilldown && currentBlockResult.layout.drilldown_points.length > 0 && <>
                       <h4>{t(`Block #${selectedBlockId}`, `區塊 #${selectedBlockId}`)}</h4>
-                      <CompareScatter2D points={currentBlockResult.layout.drilldown_points.filter((point) => !hiddenGroups.includes(point.group))} blockId={selectedBlockId}
+                      <CompareScatter2D key={`${blockKey}-${selectedBlockId}`} points={currentBlockResult.layout.drilldown_points.filter((point) => !hiddenGroups.includes(point.group))} blockId={selectedBlockId}
                         axisTitles={currentBlockResult.layout.drilldown_points.length > 2 ? ["PC1", "PC2"] : undefined}
                         groups={groups} selected={pointRefs} mode={selectionMode} onSelect={selectPoint} onSelectMany={selectMany} />
                     </>}

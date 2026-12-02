@@ -24,6 +24,18 @@
   height: auto;
 }
 
+.comparison-plot-card .compare-scatter[data-drag-mode="pan"] {
+  cursor: grab;
+}
+
+.comparison-plot-card .compare-scatter[data-drag-mode="pan"]:active {
+  cursor: grabbing;
+}
+
+.comparison-viewport-tools {
+  margin: 6px 0;
+}
+
 .comparison-chart-legend {
   display: flex;
   flex-wrap: wrap;

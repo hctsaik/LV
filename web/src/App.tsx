@@ -2,6 +2,7 @@ import {
   lazy,
   Suspense,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -49,6 +50,8 @@ import { useUiLanguage } from "./UiLanguage";
 import CurationJournal from "./CurationJournal";
 import WorkspaceNavigation, { isRunReview, RunReviewNavigation, type WorkerStatus, type Workspace } from "./WorkspaceNavigation";
 import { disagreementColor, disagreementColorscale, projectionAxis, splitSymbol, visibleDisagreementPairs, visualizeAxisTitles, visualizeClassPalette, visualizeSceneTitles } from "./visualizeChartPresentation";
+import { boxProjectionViewport, clampPlotPosition, isUsableProjectionViewport, panProjectionViewport, zoomProjectionViewport,
+  type PlotPosition, type ProjectionViewport } from "./projectionViewport";
 import { useChartWidth } from "./useChartWidth";
 import "./chartParity.css";
 const LazyScatterPlot2D = lazy(() => import("./ScatterPlot2D"));
@@ -189,6 +192,8 @@ function DiagnosticGradcamChecks({ result }: { result: DiagnosticExplanationResu
   </section>;
 }
 
+type ScatterMode = "pan" | "zoom" | "box" | "lasso";
+
 function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices, onToggleSelection, onPointerSelect, onSelectArea }: {
   points: EmbeddingPoint[];
   classColors: ReadonlyMap<string, string>;
@@ -199,21 +204,27 @@ function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices,
   onSelectArea: (indices: number[]) => void;
 }) {
   const { t } = useUiLanguage();
-  const [selectionMode, setSelectionMode] = useState<false | "box" | "lasso">(false);
-  const [drag, setDrag] = useState<{
-    start: { x: number; y: number };
-    current: { x: number; y: number };
-    path: Array<{ x: number; y: number }>;
-  } | null>(null);
+  const clipId = useId();
+  const [mode, setMode] = useState<ScatterMode>(disagreement ? "box" : "pan");
+  const [viewport, setViewport] = useState<ProjectionViewport | null>(null);
+  const [drag, setDrag] = useState<{ start: PlotPosition; current: PlotPosition; path: PlotPosition[] } | null>(null);
+  const pointer = useRef<{ id: number; mode: ScatterMode; start: PlotPosition; viewport: ProjectionViewport; path: PlotPosition[] } | null>(null);
+  const panned = useRef(false);
   const { ref: plotRef, width } = useChartWidth(720);
   const [keyboardIndex, setKeyboardIndex] = useState<number | null>(null);
-  const tabbableIndex = points.some((point) => point.index === keyboardIndex) ? keyboardIndex : points[0]?.index;
   const height = Math.max(310, Math.min(420, Math.round(width * 0.69)));
   const left = 65, right = width - 18, top = 16, bottom = height - 55;
-  const xAxis = useMemo(() => projectionAxis(points.map((point) => point.x), width < 450 ? 4 : 6), [points, width]);
-  const yAxis = useMemo(() => projectionAxis(points.map((point) => point.y)), [points]);
+  const plotBounds = { left, right, top, bottom };
+  const xTickCount = width < 450 ? 4 : 6;
+  const fittedX = useMemo(() => projectionAxis(points.map((point) => point.x), xTickCount), [points, xTickCount]);
+  const fittedY = useMemo(() => projectionAxis(points.map((point) => point.y)), [points]);
+  const xAxis = viewport ? projectionAxis([], xTickCount, viewport.x) : fittedX;
+  const yAxis = viewport ? projectionAxis([], 5, viewport.y) : fittedY;
   const xAt = (value: number) => left + ((value - xAxis.min) / (xAxis.max - xAxis.min)) * (right - left);
   const yAt = (value: number) => bottom - ((value - yAxis.min) / (yAxis.max - yAxis.min)) * (bottom - top);
+  const visiblePoints = useMemo(() => viewport ? points.filter((point) =>
+    point.x >= viewport.x.min && point.x <= viewport.x.max && point.y >= viewport.y.min && point.y <= viewport.y.max) : points, [points, viewport]);
+  const tabbableIndex = visiblePoints.some((point) => point.index === keyboardIndex) ? keyboardIndex : visiblePoints[0]?.index;
   const selected = useMemo(() => new Set(selectedIndices), [selectedIndices]);
   const neighborEdges = useMemo(() => disagreement ? visibleDisagreementPairs(points, disagreement.pairs) : [], [points, disagreement]);
 
@@ -224,21 +235,21 @@ function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices,
   function onPointKeyDown(event: ReactKeyboardEvent<SVGGElement>, position: number) {
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
-      onToggleSelection(points[position].index);
+      onToggleSelection(visiblePoints[position].index);
       return;
     }
     let next: number;
     switch (event.key) {
       case "ArrowRight":
-      case "ArrowDown": next = Math.min(points.length - 1, position + 1); break;
+      case "ArrowDown": next = Math.min(visiblePoints.length - 1, position + 1); break;
       case "ArrowLeft":
       case "ArrowUp": next = Math.max(0, position - 1); break;
       case "Home": next = 0; break;
-      case "End": next = points.length - 1; break;
+      case "End": next = visiblePoints.length - 1; break;
       default: return;
     }
     event.preventDefault();
-    focusPoint(points[next].index);
+    focusPoint(visiblePoints[next].index);
   }
 
   function position(event: ReactMouseEvent<SVGSVGElement>) {
@@ -250,7 +261,7 @@ function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices,
   }
 
   function selectPoint(event: ReactMouseEvent<SVGSVGElement>) {
-    if (selectionMode || !(event.target instanceof SVGElement)) return;
+    if (mode !== "pan" || !(event.target instanceof SVGElement)) return;
     const target = event.target.closest<SVGGElement>("[data-index]");
     if (!target) return;
     const targetIndex = Number(target.dataset.index);
@@ -258,10 +269,11 @@ function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices,
       onToggleSelection(targetIndex);
       return;
     }
+    if (panned.current) return;
     const cursor = position(event);
     let nearestIndex = targetIndex;
     let nearestDistance = Infinity;
-    for (const point of points) {
+    for (const point of visiblePoints) {
       const distance = Math.hypot(cursor.x - xAt(point.x), cursor.y - yAt(point.y));
       if (distance < nearestDistance || (distance === nearestDistance && point.index === targetIndex)) {
         nearestIndex = point.index;
@@ -272,28 +284,61 @@ function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices,
     onPointerSelect(nearestIndex, event.shiftKey);
   }
 
-  function startSelection(event: ReactPointerEvent<SVGSVGElement>) {
-    if (!selectionMode) return;
+  function updateViewport(next: ProjectionViewport) {
+    if (isUsableProjectionViewport(next, { x: fittedX, y: fittedY })) setViewport(next);
+  }
+
+  function zoomBy(factor: number) {
+    updateViewport(zoomProjectionViewport({ x: xAxis, y: yAxis }, factor));
+  }
+
+  function startDrag(event: ReactPointerEvent<SVGSVGElement>) {
+    if (event.button !== 0 || !event.isPrimary) return;
+    panned.current = false;
+    const point = position(event);
+    const start = mode === "zoom" ? clampPlotPosition(point, plotBounds) : point;
+    pointer.current = { id: event.pointerId, mode, start, viewport: { x: xAxis, y: yAxis }, path: [start] };
+    if (mode === "pan") return; // Keep short point clicks on their original marker.
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
-    const point = position(event);
-    setDrag({ start: point, current: point, path: [point] });
+    setDrag({ start, current: start, path: [start] });
   }
 
-  function updateSelection(event: ReactPointerEvent<SVGSVGElement>) {
-    if (!drag) return;
+  function moveDrag(event: ReactPointerEvent<SVGSVGElement>) {
+    const active = pointer.current;
+    if (!active || active.id !== event.pointerId) return;
     const point = position(event);
-    setDrag((current) => current ? {
-      ...current,
-      current: point,
-      path: selectionMode === "lasso" ? [...current.path, point] : current.path,
-    } : current);
+    if (active.mode === "pan") {
+      const dx = point.x - active.start.x, dy = point.y - active.start.y;
+      if (!panned.current) {
+        if (Math.hypot(dx, dy) < 4) return;
+        panned.current = true;
+        event.currentTarget.setPointerCapture(event.pointerId);
+      }
+      updateViewport(panProjectionViewport(active.viewport, plotBounds, active.start, point));
+      return;
+    }
+    if (active.mode === "lasso") active.path.push(point);
+    setDrag({ start: active.start, current: active.mode === "zoom" ? clampPlotPosition(point, plotBounds) : point, path: [...active.path] });
   }
 
-  function finishSelection(event: ReactPointerEvent<SVGSVGElement>) {
-    if (!drag || !selectionMode) return;
+  function cancelDrag() {
+    pointer.current = null;
+    setDrag(null);
+  }
+
+  function finishDrag(event: ReactPointerEvent<SVGSVGElement>) {
+    const active = pointer.current;
+    if (!active || active.id !== event.pointerId) return;
+    cancelDrag();
+    if (active.mode === "pan") return;
     const end = position(event);
-    const path = selectionMode === "lasso" ? [...drag.path, end] : [];
+    if (active.mode === "zoom") {
+      const next = boxProjectionViewport(active.viewport, plotBounds, active.start, end);
+      if (next) updateViewport(next);
+      return;
+    }
+    const path = [...active.path, end];
     const insidePolygon = (x: number, y: number) => {
       let inside = false;
       for (let i = 0, j = path.length - 1; i < path.length; j = i++) {
@@ -304,38 +349,49 @@ function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices,
       }
       return inside;
     };
-    const picked = points.filter((point) => {
+    const picked = visiblePoints.filter((point) => {
       const x = xAt(point.x);
       const y = yAt(point.y);
-      if (selectionMode === "lasso") return path.length >= 3 && insidePolygon(x, y);
-      return x >= Math.min(drag.start.x, end.x) && x <= Math.max(drag.start.x, end.x) &&
-        y >= Math.min(drag.start.y, end.y) && y <= Math.max(drag.start.y, end.y);
+      if (active.mode === "lasso") return path.length >= 3 && insidePolygon(x, y);
+      return x >= Math.min(active.start.x, end.x) && x <= Math.max(active.start.x, end.x) &&
+        y >= Math.min(active.start.y, end.y) && y <= Math.max(active.start.y, end.y);
     }).map((point) => point.index);
     if (picked.length) onSelectArea(picked);
-    setDrag(null);
   }
 
   return (
     <div className="plot-frame visualize-plot-frame" data-testid="embedding-plot">
-      <div className="selection-mode" role="group" aria-label={t("2D selection mode", "2D 選取模式")}>
-        <button type="button" data-testid="embedding-selection-mode-box" aria-pressed={selectionMode === "box"} onClick={() => setSelectionMode((mode) => mode === "box" ? false : "box")}>{t("Box select", "框選")}</button>
-        <button type="button" data-testid="embedding-selection-mode-lasso" aria-pressed={selectionMode === "lasso"} onClick={() => setSelectionMode((mode) => mode === "lasso" ? false : "lasso")}>{t("Lasso", "套索")}</button>
+      <div className="selection-mode visualize-2d-controls" role="group" aria-label={t("2D chart controls", "2D 圖表操作")}>
+        <button type="button" aria-pressed={mode === "pan"} onClick={() => setMode("pan")}>{t("Pan", "平移")}</button>
+        <button type="button" aria-pressed={mode === "zoom"} onClick={() => setMode("zoom")}>{t("Zoom to area", "框選縮放")}</button>
+        <button type="button" data-testid="embedding-selection-mode-box" aria-pressed={mode === "box"} onClick={() => setMode(mode === "box" ? "pan" : "box")}>{t("Box select", "框選")}</button>
+        <button type="button" data-testid="embedding-selection-mode-lasso" aria-pressed={mode === "lasso"} onClick={() => setMode(mode === "lasso" ? "pan" : "lasso")}>{t("Lasso", "套索")}</button>
+        <button type="button" aria-label={t("Zoom in", "放大")} title={t("Zoom in", "放大")} onClick={() => zoomBy(0.5)}>+</button>
+        <button type="button" aria-label={t("Zoom out", "縮小")} title={t("Zoom out", "縮小")} onClick={() => zoomBy(2)}>−</button>
+        <button type="button" onClick={() => setViewport(null)}>{t("Reset axes", "重設座標軸")}</button>
       </div>
       <p className="chart-sr-only" id="embedding-plot-keyboard-help">{t("Use the arrow keys to move between points. Press Enter or Space to select one.", "使用方向鍵移動，按 Enter 或空白鍵選取資料點。")}</p>
       <svg
         ref={plotRef}
-        className={`scatter visualize-scatter ${selectionMode ? "scatter-selecting" : ""}`}
+        className={`scatter visualize-scatter ${mode === "pan" ? "scatter-pannable" : "scatter-selecting"}`}
         viewBox={`0 0 ${width} ${height}`}
         preserveAspectRatio="none"
         role="group"
         aria-label={t("Image embedding scatter plot", "影像特徵散點圖")}
         aria-describedby="embedding-plot-keyboard-help"
         onClick={selectPoint}
-        onPointerDown={startSelection}
-        onPointerMove={updateSelection}
-        onPointerUp={finishSelection}
-        onPointerCancel={() => setDrag(null)}
+        onDoubleClick={(event) => {
+          if (event.target instanceof SVGElement && !event.target.closest("[data-index]")) setViewport(null);
+        }}
+        onPointerDown={startDrag}
+        onPointerMove={moveDrag}
+        onPointerUp={finishDrag}
+        onPointerCancel={cancelDrag}
+        onPointerLeave={(event) => {
+          if (!event.currentTarget.hasPointerCapture(event.pointerId)) cancelDrag();
+        }}
       >
+        <defs><clipPath id={clipId}><rect x={left} y={top} width={right - left} height={bottom - top} /></clipPath></defs>
         <rect x={left} y={top} width={right - left} height={bottom - top} className="visualize-plot-background" />
         {xAxis.ticks.map((tick) => <g key={tick} aria-hidden="true">
           <line x1={xAt(tick)} x2={xAt(tick)} y1={top} y2={bottom} className={tick === 0 ? "visualize-zero-line" : "visualize-grid-line"} />
@@ -347,53 +403,55 @@ function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices,
         </g>)}
         <text x={(left + right) / 2} y={height - 12} textAnchor="middle" className="visualize-axis-title">{visualizeAxisTitles[0]}</text>
         <text x={0} y={0} transform={`translate(15 ${(top + bottom) / 2}) rotate(-90)`} textAnchor="middle" className="visualize-axis-title">{visualizeAxisTitles[1]}</text>
-        {neighborEdges.map(([a, b]) => <line key={`${a.index}:${b.index}`} data-testid="visualize-disagreement-pair"
-          data-left-index={a.index} data-right-index={b.index} className="visualize-disagreement-edge" aria-hidden="true"
-          x1={xAt(a.x)} x2={xAt(b.x)} y1={yAt(a.y)} y2={yAt(b.y)} />)}
-        {points.map((point, position) => {
-          const x = xAt(point.x);
-          const y = yAt(point.y);
-          const score = disagreement?.scores[point.index];
-          const color = score === undefined ? classColors.get(point.label) ?? visualizeClassPalette[0] : disagreementColor(score);
-          const active = selected.has(point.index);
-          const symbol = disagreement ? "circle" : splitSymbol(point.split);
-          const shape = symbol === "square" ? (
-            <rect x={-4} y={-4} width={8} height={8} fill={color} />
-          ) : symbol === "diamond" ? (
-            <path d="M 0 -5 L 5 0 L 0 5 L -5 0 Z" fill={color} />
-          ) : (
-            <circle r={4.2} fill={color} />
-          );
-          return (
-            <g
-              key={point.index}
-              role="button"
-              tabIndex={tabbableIndex === point.index ? 0 : -1}
-              aria-label={t(
-                `Select ${point.filename}${point.obj_index == null ? "" : `, object ${point.obj_index + 1}`}, ${point.label}, ${point.split}${score === undefined ? "" : `, label disagreement ${score.toFixed(2)}`}`,
-                `選取 ${point.filename}${point.obj_index == null ? "" : `，物件 ${point.obj_index + 1}`}，類別 ${point.label || "未標註"}，資料分割 ${point.split || "未指定"}${score === undefined ? "" : `，標籤分歧 ${score.toFixed(2)}`}`,
-              )}
-              aria-pressed={active}
-              data-testid="embedding-point"
-              data-index={point.index}
-              data-symbol={symbol}
-              className={`point ${active ? "point-active" : ""}`}
-              transform={`translate(${x} ${y})`}
-              onFocus={() => setKeyboardIndex(point.index)}
-              onKeyDown={(event) => onPointKeyDown(event, position)}
-            >
-              <title>{score === undefined
-                ? t(`${point.filename}\nLabel: ${point.label}\nSplit: ${point.split}\n#${point.index}`,
-                  `${point.filename}\n類別：${point.label || "未標註"}\n資料分割：${point.split || "未指定"}\n#${point.index}`)
-                : t(`${point.filename}\nLabel disagreement: ${score.toFixed(2)}\n#${point.index}`,
-                  `${point.filename}\n分歧：${score.toFixed(2)}\n#${point.index}`)}</title>
-              <circle r={9} fill="transparent" className="point-hit-area" />
-              {active && <circle r={8.5} className="point-selection-ring" />}
-              {shape}
-            </g>
-          );
-        })}
-        {drag && selectionMode === "box" && (
+        <g clipPath={`url(#${clipId})`}>
+          {neighborEdges.map(([a, b]) => <line key={`${a.index}:${b.index}`} data-testid="visualize-disagreement-pair"
+            data-left-index={a.index} data-right-index={b.index} className="visualize-disagreement-edge" aria-hidden="true"
+            x1={xAt(a.x)} x2={xAt(b.x)} y1={yAt(a.y)} y2={yAt(b.y)} />)}
+          {visiblePoints.map((point, position) => {
+            const x = xAt(point.x);
+            const y = yAt(point.y);
+            const score = disagreement?.scores[point.index];
+            const color = score === undefined ? classColors.get(point.label) ?? visualizeClassPalette[0] : disagreementColor(score);
+            const active = selected.has(point.index);
+            const symbol = disagreement ? "circle" : splitSymbol(point.split);
+            const shape = symbol === "square" ? (
+              <rect x={-4} y={-4} width={8} height={8} fill={color} />
+            ) : symbol === "diamond" ? (
+              <path d="M 0 -5 L 5 0 L 0 5 L -5 0 Z" fill={color} />
+            ) : (
+              <circle r={4.2} fill={color} />
+            );
+            return (
+              <g
+                key={point.index}
+                role="button"
+                tabIndex={tabbableIndex === point.index ? 0 : -1}
+                aria-label={t(
+                  `Select ${point.filename}${point.obj_index == null ? "" : `, object ${point.obj_index + 1}`}, ${point.label}, ${point.split}${score === undefined ? "" : `, label disagreement ${score.toFixed(2)}`}`,
+                  `選取 ${point.filename}${point.obj_index == null ? "" : `，物件 ${point.obj_index + 1}`}，類別 ${point.label || "未標註"}，資料分割 ${point.split || "未指定"}${score === undefined ? "" : `，標籤分歧 ${score.toFixed(2)}`}`,
+                )}
+                aria-pressed={active}
+                data-testid="embedding-point"
+                data-index={point.index}
+                data-symbol={symbol}
+                className={`point ${active ? "point-active" : ""}`}
+                transform={`translate(${x} ${y})`}
+                onFocus={() => setKeyboardIndex(point.index)}
+                onKeyDown={(event) => onPointKeyDown(event, position)}
+              >
+                <title>{score === undefined
+                  ? t(`${point.filename}\nLabel: ${point.label}\nSplit: ${point.split}\n#${point.index}`,
+                    `${point.filename}\n類別：${point.label || "未標註"}\n資料分割：${point.split || "未指定"}\n#${point.index}`)
+                  : t(`${point.filename}\nLabel disagreement: ${score.toFixed(2)}\n#${point.index}`,
+                    `${point.filename}\n分歧：${score.toFixed(2)}\n#${point.index}`)}</title>
+                <circle r={9} fill="transparent" className="point-hit-area" />
+                {active && <circle r={8.5} className="point-selection-ring" />}
+                {shape}
+              </g>
+            );
+          })}
+        </g>
+        {drag && (mode === "box" || mode === "zoom") && (
           <rect
             className="scatter-selection-box"
             x={Math.min(drag.start.x, drag.current.x)}
@@ -402,7 +460,7 @@ function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices,
             height={Math.abs(drag.current.y - drag.start.y)}
           />
         )}
-        {drag && selectionMode === "lasso" && (
+        {drag && mode === "lasso" && (
           <polyline className="scatter-selection-lasso" points={drag.path.map((point) => `${point.x},${point.y}`).join(" ")} />
         )}
       </svg>
@@ -442,7 +500,7 @@ function ScatterPlot({ points, classColors, disagreement, selectedIndices, onTog
   }
   const largeDataset = testIdPrefix !== "block" && points.length > 2000;
   if (testIdPrefix !== "block" && !largeDataset) {
-    return <MainScatterPlot2D points={points} classColors={classColors} disagreement={disagreement}
+    return <MainScatterPlot2D key={viewKey} points={points} classColors={classColors} disagreement={disagreement}
       selectedIndices={selectedIndices} onToggleSelection={onToggleSelection}
       onPointerSelect={onPointerSelect ?? onToggleSelection} onSelectArea={onSelectArea} />;
   }
@@ -2774,7 +2832,8 @@ export default function App() {
                     onPointerSelect={selectMainPlotPoint}
                     onSelectArea={selectMainPlotArea}
                     dimension={dimension}
-                    viewKey={activeModelId + "-" + currentView.method + "-" + splitFilter + "-" + labelFilter}
+                    viewKey={JSON.stringify([currentRunId, activeModelId, currentView.method, splitFilter, labelFilter,
+                      useDisagreement, objectMinShortPx, objectConfidenceMin, objectConfidenceMax])}
                     clusterCenters={dimension === 3 && usesKMeansBlocks ? blockData?.centers : undefined}
                   />
                 )}

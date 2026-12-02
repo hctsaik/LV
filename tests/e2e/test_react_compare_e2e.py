@@ -121,6 +121,78 @@ def test_lv_web_02_img_01_react_compare_flow_with_local_worker(tmp_path: Path, m
             expect(page.get_by_test_id("comparison-point")).to_have_count(8, timeout=60_000)
             expect(page.locator(".compare-gallery-grid img").first).to_be_visible()
 
+            chart = plot_2d.locator("svg")
+            points = comparison_points
+
+            def drag(x0, y0, x1, y1):
+                page.mouse.move(x0, y0)
+                page.mouse.down()
+                page.mouse.move(x1, y1, steps=10)
+                page.mouse.up()
+
+            def close_view_rectangle():
+                return chart.evaluate("""svg => {
+                    svg.scrollIntoView({ block: 'center' });
+                    const toScreen = svg.getScreenCTM();
+                    const plots = [...svg.querySelectorAll('[data-testid="comparison-point"]')].map(node => {
+                        const center = new DOMPoint(0, 0).matrixTransform(node.getScreenCTM());
+                        return {x: center.x, y: center.y, group: node.dataset.group, index: node.dataset.index};
+                    });
+                    const plot = svg.querySelector('clipPath rect');
+                    const lo = new DOMPoint(plot.x.baseVal.value, plot.y.baseVal.value).matrixTransform(toScreen);
+                    const hi = new DOMPoint(plot.x.baseVal.value + plot.width.baseVal.value,
+                        plot.y.baseVal.value + plot.height.baseVal.value).matrixTransform(toScreen);
+                    const closest = p => Math.min(...plots.filter(q => p !== q).map(q => Math.max(Math.abs(p.x - q.x), Math.abs(p.y - q.y))));
+                    const target = plots.reduce((a, b) => closest(a) >= closest(b) ? a : b);
+                    const pad = Math.min(28, closest(target) / 3);
+                    return {target, pad, rectangle: [Math.max(lo.x, target.x - pad), Math.max(lo.y, target.y - pad),
+                        Math.min(hi.x, target.x + pad), Math.min(hi.y, target.y + pad)]};
+                }""")
+
+            zoom_tool = page.get_by_role("button", name="Zoom to area", exact=True)
+            zoom_tool.click()
+            area = close_view_rectangle()
+            assert area["pad"] >= 8, area
+            target = area["target"]
+            # Scope by group and index because both groups reuse numeric IDs.
+            point = chart.locator(f'[data-testid="comparison-point"][data-group="{target["group"]}"][data-index="{target["index"]}"]')
+            point.click()
+            drag(*close_view_rectangle()["rectangle"])
+            expect(points).to_have_count(1)
+            expect(point).to_have_attribute("aria-pressed", "true")
+            page.get_by_role("button", name="Pan", exact=True).click()
+            before_pan = point.get_attribute("transform")
+            chart.scroll_into_view_if_needed()
+            bounds = chart.bounding_box()
+            assert bounds is not None
+            center_x = bounds["x"] + bounds["width"] / 2
+            center_y = bounds["y"] + bounds["height"] / 2
+            drag(center_x, center_y, center_x + 20, center_y + 12)
+            expect(point).not_to_have_attribute("transform", before_pan)
+            expect(point).to_have_attribute("aria-pressed", "true")
+            page.get_by_role("button", name="Reset view", exact=True).click()
+            expect(points).to_have_count(8)
+            expect(point).to_have_attribute("aria-pressed", "true")
+
+            zoom_tool.click()
+            drag(*close_view_rectangle()["rectangle"])
+            expect(points).to_have_count(1)
+            page.get_by_role("button", name="Clear selection (1)", exact=True).click()
+            page.get_by_role("button", name="Box select", exact=True).click()
+            x0, y0, x1, y1 = chart.evaluate("""svg => {
+                svg.scrollIntoView({ block: 'center' });
+                const { x, y, width, height } = svg.viewBox.baseVal;
+                const screen = svg.getScreenCTM();
+                const start = new DOMPoint(x + 2, y + 2).matrixTransform(screen);
+                const end = new DOMPoint(x + width - 2, y + height - 2).matrixTransform(screen);
+                return [start.x, start.y, end.x, end.y];
+            }""")
+            drag(x0, y0, x1, y1)
+            expect(page.get_by_role("heading", name="Selected records (1)")).to_be_visible()
+            expect(point).to_have_attribute("aria-pressed", "true")
+            page.get_by_role("button", name="Reset view", exact=True).click()
+            expect(points).to_have_count(8)
+
             page.get_by_role("button", name="Lasso", exact=True).click()
             svg = plot_2d.locator("svg")
             corners = svg.evaluate("""svg => {

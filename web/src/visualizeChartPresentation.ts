@@ -1,4 +1,5 @@
 import type { EmbeddingPoint, LabelDisagreementView } from "./api";
+import type { ProjectionRange } from "./projectionViewport";
 
 // Keep the class and split keys consistent with the Streamlit Visualize plot.
 export const visualizeClassPalette = [
@@ -47,18 +48,20 @@ export function splitSymbol(split: string) {
   }
 }
 
-export function projectionAxis(values: number[], targetTicks = 5) {
-  if (!values.length) return { min: -1, max: 1, ticks: [-1, 0, 1], format: String };
-  let min = values[0];
-  let max = values[0];
-  for (const value of values) {
-    min = Math.min(min, value);
-    max = Math.max(max, value);
+export function projectionAxis(values: number[], targetTicks = 5, range?: ProjectionRange) {
+  if (!range && !values.length) return { min: -1, max: 1, ticks: [-1, 0, 1], format: String };
+  let min = range?.min ?? values[0];
+  let max = range?.max ?? values[0];
+  if (!range) {
+    for (const value of values) {
+      min = Math.min(min, value);
+      max = Math.max(max, value);
+    }
+    const spread = max - min;
+    const padding = spread > 0 ? spread * 0.06 : (Math.abs(min) * 0.05 || 1);
+    min -= padding;
+    max += padding;
   }
-  const spread = max - min;
-  const padding = spread > 0 ? spread * 0.06 : (Math.abs(min) * 0.05 || 1);
-  min -= padding;
-  max += padding;
   const roughStep = (max - min) / targetTicks;
   if (!Number.isFinite(roughStep) || roughStep <= Number.MIN_VALUE) {
     return { min: -1, max: 1, ticks: [-1, 0, 1], format: String };

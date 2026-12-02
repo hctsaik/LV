@@ -332,6 +332,106 @@ def test_previous_result_survives_failed_run_and_source_image_can_be_inspected(b
         browser.close()
 
 
+def test_visualize_svg_viewport_zoom_pan_reset_and_box_selection(base_url, tmp_path):
+    dataset = tmp_path / "viewport-images"
+    labels = [dataset / "type-a", dataset / "type-b"]
+    for label in labels:
+        label.mkdir(parents=True)
+    colors = ((215, 42, 64), (36, 160, 78), (24, 52, 215), (242, 147, 28), (168, 40, 197), (25, 210, 216))
+    for index, color in enumerate(colors):
+        Image.new("RGB", (52, 42), color).save(labels[index % 2] / f"image-{index}.png")
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        page.goto(base_url)
+        page.get_by_test_id("projection-sumap").uncheck()
+        page.get_by_test_id("projection-pca").check()
+        folder = page.get_by_role("textbox", name="Image folder", exact=True)
+        folder.fill(str(dataset))
+        folder.press("Enter")
+        page.get_by_role("button", name="Run analysis", exact=True).click()
+
+        chart = page.get_by_test_id("embedding-plot")
+        plot = chart.locator("svg.visualize-scatter")
+        pan = chart.get_by_role("button", name="Pan", exact=True)
+        reset = chart.get_by_role("button", name="Reset axes", exact=True)
+        selection = page.get_by_test_id("selection-count")
+        thumbnail = page.get_by_test_id("selection-thumbnail")
+        expect(pan).to_have_attribute("aria-pressed", "true")
+        expect(plot.get_by_test_id("embedding-point")).to_have_count(6)
+        plot.scroll_into_view_if_needed()
+
+        def positions():
+            return plot.evaluate("""svg => Object.fromEntries([...svg.querySelectorAll('[data-index]')].map(marker => {
+                const point = new DOMPoint(0, 0).matrixTransform(marker.getScreenCTM());
+                return [marker.dataset.index, [point.x, point.y]];
+            }))""")
+
+        def drag(start, end):
+            page.mouse.move(*start)
+            page.mouse.down()
+            page.mouse.move(*end, steps=10)
+            page.mouse.up()
+
+        def drag_around(point, pixels):
+            x, y = point
+            drag((x - pixels, y - pixels), (x + pixels, y + pixels))
+
+        initial = positions()
+        original = next(iter(initial))
+        origin_x, origin_y = initial[original]
+        target = max(initial, key=lambda index: (initial[index][0] - origin_x) ** 2 + (initial[index][1] - origin_y) ** 2)
+        plot.locator(f'[data-index="{original}"]').click()
+        expect(thumbnail).to_have_attribute("data-index", original)
+
+        chart.get_by_role("button", name="Zoom to area", exact=True).click()
+        plot.scroll_into_view_if_needed()
+        drag_around(positions()[target], 20)
+        expect(plot.get_by_test_id("embedding-point")).to_have_count(1)
+        expect(plot.get_by_test_id("embedding-point")).to_have_attribute("data-index", target)
+        expect(selection).to_have_text("1 selected")
+        expect(thumbnail).to_have_attribute("data-index", original)
+
+        pan.click()
+        plot.scroll_into_view_if_needed()
+        x, y = positions()[target]
+        drag((x, y), (x + 35, y + 18))
+        assert positions()[target] == pytest.approx([x + 35, y + 18], abs=2)
+        expect(thumbnail).to_have_attribute("data-index", original)
+
+        box = chart.get_by_role("button", name="Box select", exact=True)
+        box.click()
+        plot.scroll_into_view_if_needed()
+        drag_around(positions()[target], 12)
+        expect(thumbnail).to_have_attribute("data-index", target)
+        expect(selection).to_have_text("1 selected")
+
+        reset.press("Enter")
+        expect(plot.get_by_test_id("embedding-point")).to_have_count(6)
+        expect(thumbnail).to_have_attribute("data-index", target)
+        expect(box).to_have_attribute("aria-pressed", "true")
+        plot.scroll_into_view_if_needed()
+        drag_around(positions()[original], 10)
+        expect(thumbnail).to_have_attribute("data-index", original)
+        expect(selection).to_have_text("1 selected")
+
+        chart.get_by_role("button", name="Zoom in", exact=True).press("Enter")
+        assert len(positions()) < 6
+        chart.get_by_role("button", name="Zoom out", exact=True).press("Enter")
+        expect(plot.get_by_test_id("embedding-point")).to_have_count(6)
+        expect(thumbnail).to_have_attribute("data-index", original)
+
+        color_by = page.get_by_label("Color embedding by", exact=True)
+        color_by.select_option("disagreement")
+        expect(box).to_have_attribute("aria-pressed", "true")
+        expect(plot.get_by_test_id("embedding-point")).to_have_count(6)
+        color_by.select_option("class")
+        expect(pan).to_have_attribute("aria-pressed", "true")
+        expect(thumbnail).to_have_attribute("data-index", original)
+        browser.close()
+
+
 def test_visualize_uses_webgl_above_legacy_point_threshold(base_url):
     """Stable data IDs and keyboard selection survive switching between renderers."""
     records = [
