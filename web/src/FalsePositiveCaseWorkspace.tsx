@@ -28,7 +28,17 @@ type ReviewDraft = {
   reason: string;
 };
 
+type RegionDraft = {
+  label: string;
+  score: string;
+  coordinates: [string, string, string, string];
+  drawn: [number, number, number, number] | null;
+};
+
+const emptyRegionDraft: RegionDraft = { label: "", score: "", coordinates: ["0", "0", "1", "1"], drawn: null };
+
 type RoiDrag = {
+  draftKey: string;
   startX: number;
   startY: number;
   currentX: number;
@@ -96,12 +106,9 @@ export default function FalsePositiveCaseWorkspace() {
   const [newModel, setNewModel] = useState("");
   const [newThreshold, setNewThreshold] = useState("");
   const [newRawOutput, setNewRawOutput] = useState("");
-  const [regionLabel, setRegionLabel] = useState("");
-  const [regionScore, setRegionScore] = useState("");
-  const [regionRoi, setRegionRoi] = useState<[string, string, string, string]>(["0", "0", "1", "1"]);
+  const [regionDrafts, setRegionDrafts] = useState<Record<string, RegionDraft>>({});
   const [roiDrawing, setRoiDrawing] = useState(false);
   const [roiDrag, setRoiDrag] = useState<RoiDrag | null>(null);
-  const [roiSelection, setRoiSelection] = useState<[number, number, number, number] | null>(null);
   const [normalFolder, setNormalFolder] = useState("");
   const [defectFolder, setDefectFolder] = useState("");
   const [candidateScope, setCandidateScope] = useState<"whole_image" | "same_roi">("whole_image");
@@ -125,12 +132,14 @@ export default function FalsePositiveCaseWorkspace() {
   const selectedReviewDraft = selectedRegion
     ? updateReviewDraft(reviewDrafts, selectedRegion)
     : null;
-  const drawnRoi = roiDrag ? [
+  const regionDraftKey = selectedCase && selectedSource ? `${selectedCase.id}:${selectedSource.id}` : "";
+  const regionDraft = regionDrafts[regionDraftKey] ?? emptyRegionDraft;
+  const drawnRoi = roiDrag?.draftKey === regionDraftKey ? [
     Math.min(roiDrag.startX, roiDrag.currentX),
     Math.min(roiDrag.startY, roiDrag.currentY),
     Math.max(roiDrag.startX, roiDrag.currentX),
     Math.max(roiDrag.startY, roiDrag.currentY),
-  ] as [number, number, number, number] : roiSelection;
+  ] as [number, number, number, number] : regionDraft.drawn;
   const activeSearch = useMemo<FalsePositiveSearch | null>(
     () => selectedCase?.searches.find((search) => search.id === activeSearchId)
       || selectedCase?.searches[selectedCase.searches.length - 1]
@@ -144,6 +153,14 @@ export default function FalsePositiveCaseWorkspace() {
     ? selectedCase?.sources.find((source) => source.id === activeSearchRegion.source_id) || null
     : null;
 
+  function updateRegionDraft(changes: Partial<RegionDraft>) {
+    if (!regionDraftKey) return;
+    setRegionDrafts((current) => ({
+      ...current,
+      [regionDraftKey]: { ...(current[regionDraftKey] ?? emptyRegionDraft), ...changes },
+    }));
+  }
+
   function normalizedRoiPoint(event: React.PointerEvent<HTMLDivElement>) {
     const bounds = event.currentTarget.getBoundingClientRect();
     if (bounds.width <= 0 || bounds.height <= 0) return null;
@@ -154,16 +171,16 @@ export default function FalsePositiveCaseWorkspace() {
   }
 
   function startRoiDrawing(event: React.PointerEvent<HTMLDivElement>) {
-    if (!roiDrawing || event.button !== 0) return;
+    if (!roiDrawing || !regionDraftKey || busy || event.button !== 0) return;
     const point = normalizedRoiPoint(event);
     if (!point) return;
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
-    setRoiDrag({ startX: point.x, startY: point.y, currentX: point.x, currentY: point.y });
+    setRoiDrag({ draftKey: regionDraftKey, startX: point.x, startY: point.y, currentX: point.x, currentY: point.y });
   }
 
   function moveRoiDrawing(event: React.PointerEvent<HTMLDivElement>) {
-    if (!roiDrag) return;
+    if (roiDrag?.draftKey !== regionDraftKey) return;
     const point = normalizedRoiPoint(event);
     if (!point) return;
     setRoiDrag((current) => current
@@ -172,7 +189,7 @@ export default function FalsePositiveCaseWorkspace() {
   }
 
   function finishRoiDrawing(event: React.PointerEvent<HTMLDivElement>) {
-    if (!roiDrag) return;
+    if (roiDrag?.draftKey !== regionDraftKey) return;
     const point = normalizedRoiPoint(event);
     if (!point) {
       setRoiDrag(null);
@@ -188,8 +205,7 @@ export default function FalsePositiveCaseWorkspace() {
       return;
     }
     const selectedRoi: [number, number, number, number] = [x1, y1, x2, y2];
-    setRoiSelection(selectedRoi);
-    setRegionRoi(selectedRoi.map((value) => value.toFixed(4)) as [string, string, string, string]);
+    updateRegionDraft({ drawn: selectedRoi, coordinates: [x1.toFixed(4), y1.toFixed(4), x2.toFixed(4), y2.toFixed(4)] });
     setError("");
     setNotice("ROI 已從影像框選；送出前仍可調整座標。");
   }
@@ -260,7 +276,6 @@ export default function FalsePositiveCaseWorkspace() {
       setSelectedCase(created);
       setSelectedSourceId(created.sources[0]?.id || "");
       setSelectedRegionId("");
-      setRoiSelection(null);
       setRoiDrag(null);
       setRoiDrawing(false);
       setActiveSearchId("");
@@ -288,7 +303,6 @@ export default function FalsePositiveCaseWorkspace() {
       setSelectedCase(opened);
       setSelectedSourceId(opened.sources[0]?.id || "");
       setSelectedRegionId(opened.items[0]?.id || "");
-      setRoiSelection(null);
       setRoiDrag(null);
       setRoiDrawing(false);
       setActiveSearchId(opened.searches[opened.searches.length - 1]?.id || "");
@@ -353,6 +367,7 @@ export default function FalsePositiveCaseWorkspace() {
       setSelectedCase(updated);
       const added = updated.sources[updated.sources.length - 1];
       setSelectedSourceId(added?.id || "");
+      setRoiDrag(null);
       if (addSourceFileRef.current) addSourceFileRef.current.value = "";
       await refreshCases();
       setNotice(`${sourceKindLabel(newSourceKind)}已加入案件；原來源仍保留。`);
@@ -370,8 +385,8 @@ export default function FalsePositiveCaseWorkspace() {
     setError("");
     setNotice("");
     try {
-      const roi = regionRoi.map((value) => Number(value));
-      const scoreText = regionScore.trim();
+      const roi = regionDraft.coordinates.map(Number);
+      const scoreText = regionDraft.score.trim();
       const score = scoreText === "" ? null : Number(scoreText);
       if (scoreText && !Number.isFinite(score)) {
         throw new Error("預測分數必須是有限數值；未知時請留空。");
@@ -379,15 +394,17 @@ export default function FalsePositiveCaseWorkspace() {
       const response = await api.addFalsePositiveRegion(selectedCase.id, selectedCase.revision, {
         source_id: selectedSource.id,
         roi,
-        label: regionLabel,
+        label: regionDraft.label,
         score,
       });
       setSelectedCase(response.case);
       setSelectedRegionId(response.item_id);
+      setRegionDrafts((current) => {
+        const next = { ...current };
+        delete next[regionDraftKey];
+        return next;
+      });
       await refreshCases();
-      setRegionLabel("");
-      setRegionScore("");
-      setRoiSelection(null);
       setNotice("爭議區域已加入，狀態為待覆核。");
     } catch (reason) {
       setError(errorMessage(reason));
@@ -509,7 +526,6 @@ export default function FalsePositiveCaseWorkspace() {
     setSelectedCase(null);
     setSelectedSourceId("");
     setSelectedRegionId("");
-    setRoiSelection(null);
     setRoiDrag(null);
     setRoiDrawing(false);
     setActiveSearchId("");
@@ -609,7 +625,7 @@ export default function FalsePositiveCaseWorkspace() {
                       key={source.id}
                       data-testid={`fp-source-${source.id}`}
                       aria-pressed={selectedSource?.id === source.id}
-                      onClick={() => { setSelectedSourceId(source.id); setRoiSelection(null); setRoiDrag(null); }}
+                      onClick={() => { setSelectedSourceId(source.id); setRoiDrag(null); }}
                     >
                       <strong>{sourceKindLabel(source.kind)} · {source.name}</strong>
                       <small>{shortHash(source.sha256)}</small>
@@ -697,15 +713,19 @@ export default function FalsePositiveCaseWorkspace() {
                 <form className="fp-add-region-form" onSubmit={(event) => void addRegion(event)}>
                   <h4>手動加入爭議區域</h4>
                   <label>預測類別／爭議名稱
-                    <input aria-label="預測類別／爭議名稱" value={regionLabel} onChange={(event) => setRegionLabel(event.target.value)} maxLength={256} />
+                    <input aria-label="預測類別／爭議名稱" value={regionDraft.label} onChange={(event) => updateRegionDraft({ label: event.target.value })} maxLength={256} disabled={busy} />
                   </label>
                   <label>預測分數（未知可留空）
-                    <input aria-label="預測分數（未知可留空）" inputMode="decimal" value={regionScore} onChange={(event) => setRegionScore(event.target.value)} />
+                    <input aria-label="預測分數（未知可留空）" inputMode="decimal" value={regionDraft.score} onChange={(event) => updateRegionDraft({ score: event.target.value })} disabled={busy} />
                   </label>
                   <div className="fp-roi-grid" aria-label="Normalized ROI">
-                    {regionRoi.map((value, index) => (
+                    {regionDraft.coordinates.map((value, index) => (
                       <label key={index}>ROI {(["x1", "y1", "x2", "y2"] as const)[index]}
-                        <input aria-label={`ROI ${(["x1", "y1", "x2", "y2"] as const)[index]}`} inputMode="decimal" value={value} onChange={(event) => { setRoiSelection(null); setRegionRoi((current) => current.map((part, position) => position === index ? event.target.value : part) as [string, string, string, string]); }} />
+                        <input aria-label={`ROI ${(["x1", "y1", "x2", "y2"] as const)[index]}`} inputMode="decimal" value={value} disabled={busy} onChange={(event) => {
+                          const coordinates = [...regionDraft.coordinates] as RegionDraft["coordinates"];
+                          coordinates[index] = event.target.value;
+                          updateRegionDraft({ coordinates, drawn: null });
+                        }} />
                       </label>
                     ))}
                   </div>
@@ -714,9 +734,9 @@ export default function FalsePositiveCaseWorkspace() {
 
                 {selectedCase.items.length === 0 ? <div className="fp-empty-regions">尚無爭議區域。可以手動新增，或匯入 YOLO 預測檔。</div> : <>
                   <div className="fp-region-nav" aria-label="區域導航">
-                    <button type="button" className="fp-secondary-button" disabled={selectedRegionIndex <= 0} onClick={() => { setSelectedRegionId(selectedCase.items[selectedRegionIndex - 1]?.id || ""); setRoiSelection(null); }}>上一區域</button>
+                    <button type="button" className="fp-secondary-button" disabled={selectedRegionIndex <= 0} onClick={() => setSelectedRegionId(selectedCase.items[selectedRegionIndex - 1]?.id || "")}>上一區域</button>
                     <span data-testid="fp-region-position">{Math.max(selectedRegionIndex + 1, 1)} / {selectedCase.items.length}</span>
-                    <button type="button" className="fp-secondary-button" disabled={selectedRegionIndex < 0 || selectedRegionIndex >= selectedCase.items.length - 1} onClick={() => { setSelectedRegionId(selectedCase.items[selectedRegionIndex + 1]?.id || ""); setRoiSelection(null); }}>下一區域</button>
+                    <button type="button" className="fp-secondary-button" disabled={selectedRegionIndex < 0 || selectedRegionIndex >= selectedCase.items.length - 1} onClick={() => setSelectedRegionId(selectedCase.items[selectedRegionIndex + 1]?.id || "")}>下一區域</button>
                   </div>
                   <div className="fp-region-tabs" aria-label="選擇案件區域">
                     {selectedCase.items.map((item, index) => (
@@ -725,7 +745,7 @@ export default function FalsePositiveCaseWorkspace() {
                         key={item.id}
                         data-testid={`fp-region-tab-${item.id}`}
                         aria-current={item.id === selectedRegionId ? "step" : undefined}
-                        onClick={() => { setSelectedRegionId(item.id); setRoiSelection(null); }}
+                        onClick={() => setSelectedRegionId(item.id)}
                       >
                         <strong>區域 {index + 1} · {item.label || "未命名"}</strong>
                         <small>{verdictLabels.get(item.review.verdict)}</small>

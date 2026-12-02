@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   api, type VisualizationRun, type VisualizeBucketOne, type VisualizeHealthCard,
   type VisualizePredictionMining, type VisualizePredictionQueue, type VisualizeSamplingInput,
@@ -38,16 +38,17 @@ function useReviewRequest<T>() {
   const [result, setResult] = useState<T>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  useEffect(() => () => { version.current += 1; }, []);
+  const invalidate = useCallback(() => { version.current += 1; }, []);
+  useEffect(() => invalidate, [invalidate]);
 
-  function reset() {
-    version.current += 1;
+  const reset = useCallback(() => {
+    invalidate();
     setResult(undefined);
     setBusy(false);
     setError("");
-  }
+  }, [invalidate]);
 
-  async function perform(operation: () => Promise<T>) {
+  const perform = useCallback(async (operation: () => Promise<T>) => {
     const request = ++version.current;
     setError("");
     setBusy(true);
@@ -60,9 +61,9 @@ function useReviewRequest<T>() {
     } finally {
       if (request === version.current) setBusy(false);
     }
-  }
+  }, []);
 
-  return { result, busy, error, perform, reset };
+  return { result, busy, error, perform, reset, invalidate };
 }
 
 function ReviewStatus({ busy, error }: { busy: boolean; error: string }) {
@@ -171,25 +172,44 @@ function SampleReview(props: ReviewProps) {
   </>;
 }
 
-function HealthReview(props: ReviewProps) {
+function HealthReview({ active, ...props }: ReviewProps & { active: boolean }) {
   const { run, runId, modelId, selectedIndex } = props;
-  const [consistency, setConsistency] = useState(90);
-  const request = useReviewRequest<VisualizeHealthCard>();
+  const [consistency, setConsistency] = useState("90");
+  const [retryCount, setRetryCount] = useState(0);
+  const { result, busy, error, perform, reset, invalidate } = useReviewRequest<{ context: string; card: VisualizeHealthCard }>();
   const html = useReviewRequest<void>();
-  const card = request.result?.index === selectedIndex ? request.result : undefined;
+  const percentage = Number(consistency);
+  const validPercentage = consistency !== "" && Number.isInteger(percentage) && percentage >= 0 && percentage <= 100;
+  const consistencyScore = validPercentage ? percentage / 100 : null;
+  const canAnalyze = run.records.length >= 2;
+  const context = JSON.stringify([runId, modelId, selectedIndex, consistencyScore]);
+  const card = result?.context === context && result.card.index === selectedIndex ? result.card : undefined;
+  const gateScope = card?.gate.source === "config:type" && card.image_type ? `此類型「${card.image_type}」`
+    : card?.gate.source === "config:global" ? "全域" : "預設";
+  useEffect(() => {
+    if (!active || selectedIndex === null || !canAnalyze || consistencyScore === null) {
+      reset();
+      return;
+    }
+    void perform(async () => ({
+      context,
+      card: await api.visualizeHealthCard(runId, selectedIndex, modelId, consistencyScore),
+    }));
+    return invalidate;
+  }, [active, canAnalyze, consistencyScore, context, invalidate, modelId, perform, reset, retryCount, runId, selectedIndex]);
+
   if (selectedIndex === null) return <p>先在散點圖選取一個點，或打開任一結果縮圖。</p>;
-  if (run.records.length < 2) return <p>體檢卡需要至少兩筆原始特徵。</p>;
+  if (!canAnalyze) return <p>體檢卡需要至少兩筆原始特徵。</p>;
   return <>
     <h4>{run.records[selectedIndex]?.filename}</h4>
-    <form className="visualize-review-fields" onSubmit={(event) => {
-      event.preventDefault();
-      void request.perform(() => api.visualizeHealthCard(runId, selectedIndex, modelId, consistency / 100));
-    }}>
+    <div className="visualize-review-fields">
       <label>人類一致性（%）<input type="number" value={consistency} min={0} max={100} required
-        onChange={(event) => { setConsistency(Number(event.target.value)); request.reset(); }} /></label>
-      <button type="submit" className="workspace-primary" disabled={request.busy}>計算體檢卡</button>
-    </form>
-    <ReviewStatus {...request} /><ReviewStatus {...html} />
+        onChange={(event) => setConsistency(event.target.value)} /></label>
+    </div>
+    {!validPercentage && <p>請輸入 0 到 100 的整數百分比。</p>}
+    <ReviewStatus busy={busy} error={error} /><ReviewStatus {...html} />
+    {error && !busy && validPercentage && <button type="button" className="workspace-secondary"
+      onClick={() => setRetryCount((count) => count + 1)}>重試計算體檢卡</button>}
     {card && <>
       <article className="visualize-health-summary">
         <h4>{card.cause}</h4><p><strong>{card.add_data}</strong> · {card.action}</p>
@@ -200,8 +220,9 @@ function HealthReview(props: ReviewProps) {
           <div><dt>S2 命中密度</dt><dd>{card.density} · 半徑 {card.radius.toFixed(4)}</dd></div>
           <div><dt>S3 模型不確定度</dt><dd>{card.uncertainty.toFixed(2)} · {card.uncertainty_source}</dd></div>
         </dl>
-        <p>{card.gate.calibrated ? "已校準門檻" : "使用預設門檻"} · 確無 {card.gate.snr_none} · 明顯 {card.gate.snr_obvious}</p>
-        {card.score !== null && <p>模型分數 {card.score.toFixed(3)}{card.score_threshold !== null && " · 門檻 " + card.score_threshold.toFixed(3)}</p>}
+        <p>桶①閘門檻 · {card.gate.calibrated ? "已校準" : "未校準"}（{gateScope}） · 確無 {card.gate.snr_none} · 明顯 {card.gate.snr_obvious}
+          {card.gate.n !== null && ` · 校準樣本 ${card.gate.n} 筆`}</p>
+        {card.score !== null && <p>模型分數 {card.score.toFixed(3)}{card.score_threshold !== null ? " · 閾值 " + card.score_threshold.toFixed(3) : "（未提供閾值）"}</p>}
       </article>
       <div className="visualize-review-actions"><button type="button" disabled={html.busy} onClick={() => void html.perform(async () =>
         download(await api.visualizeHealthHtml(runId, card.index, modelId, card.consistency, card.radius), "healthcard.html"))}>下載體檢卡 HTML</button></div>
@@ -359,7 +380,7 @@ export default function VisualizeReviewTools(props: ReviewProps) {
     <section id="visualize-review-panel" aria-label={tool && reviewLabels[tool]} hidden={!tool}>
       {tool && <h4>{reviewLabels[tool]}</h4>}
       {visited.has("sampling") && <div hidden={tool !== "sampling"}><SampleReview key={props.predictionFolder} {...props} /></div>}
-      {visited.has("health") && <div hidden={tool !== "health"}><HealthReview {...props} /></div>}
+      {visited.has("health") && <div hidden={tool !== "health"}><HealthReview {...props} active={tool === "health"} /></div>}
       {visited.has("bucket") && <div hidden={tool !== "bucket"}><BucketReview {...props} /></div>}
       {visited.has("prediction") && <div hidden={tool !== "prediction"}><PredictionReview key={props.predictionFolder} {...props} /></div>}
     </section>

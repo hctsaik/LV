@@ -1,5 +1,6 @@
 """Visible review tools use the current detector run and real review engines."""
 
+import json
 import re
 from pathlib import Path
 
@@ -24,8 +25,14 @@ def test_visualize_detector_review_and_mode_undo(tmp_path, monkeypatch):
     predictions.mkdir()
     label = (train / "labels" / "img_00.txt").read_text().strip()
     (predictions / "img_00.txt").write_text(f"{label} 0.30\n", encoding="utf-8")
+    (train / "scores.csv").write_text("filename,score,threshold\nimg_00.png,0.72,0.8\n", encoding="utf-8")
+    calibration = tmp_path / "signal.json"
+    calibration.write_text(json.dumps({
+        "snr_none": 0.5, "snr_obvious": 3.0, "type_from": "label", "calibrated": True,
+        "per_type": {"明點": {"snr_none": 0.65, "snr_obvious": 2.5, "n": 7}},
+    }), encoding="utf-8")
     monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cache"))
-    monkeypatch.setenv("LV_SIGNAL_GATE_CONFIG", str(tmp_path / "signal.json"))
+    monkeypatch.setenv("LV_SIGNAL_GATE_CONFIG", str(calibration))
     monkeypatch.setenv("LV_OUTPUT_DIR", str(tmp_path / "output"))
     monkeypatch.setenv("CIM_LOG_DIR", str(tmp_path / "labeling"))
     app = create_app(model_catalog=lambda: ["fixture-model"], model_loader=_worker_fixture_model)
@@ -94,13 +101,68 @@ def test_visualize_detector_review_and_mode_undo(tmp_path, monkeypatch):
             viewer.get_by_role("button", name="送標", exact=True).click()
             expect(viewer.get_by_role("status")).to_have_text(re.compile("已送出 1 筆樣本"))
 
-            page.get_by_role("button", name="體檢卡", exact=True).click()
-            page.get_by_role("spinbutton", name="人類一致性（%）").fill("50")
-            page.get_by_role("button", name="計算體檢卡").click()
+            health_requests = []
+            health_api = re.compile(r"/health-card/\d+\?")
+            page.on("request", lambda request: health_requests.append(request.url) if health_api.search(request.url) else None)
+            health_panel = page.get_by_role("region", name="體檢卡", exact=True)
+            card = health_panel.locator(".visualize-health-summary")
+            consistency = health_panel.get_by_role("spinbutton", name="人類一致性（%）")
+            with page.expect_response(re.compile(r"/health-card/0\?.*&consistency=0\.9$")):
+                page.get_by_role("button", name="體檢卡", exact=True).click()
+            expect(card.get_by_text("90%", exact=True)).to_be_visible()
+            with page.expect_response(re.compile(r"/health-card/0\?.*&consistency=0\.5$")):
+                consistency.fill("50")
+            expect(card.get_by_text("50%", exact=True)).to_be_visible()
             expect(page.get_by_role("heading", name="H2", exact=False)).to_be_visible()
+            expect(page.get_by_text("模型分數 0.720 · 閾值 0.800", exact=True)).to_be_visible()
+            expect(page.get_by_text("已校準（此類型「明點」） · 確無 0.65 · 明顯 2.5 · 校準樣本 7 筆", exact=False)).to_be_visible()
+            expect(page.get_by_text("0.90 · 模型分數與閾值的距離", exact=True)).to_be_visible()
             with page.expect_download() as health:
                 page.get_by_role("button", name="下載體檢卡 HTML").click()
             assert health.value.suggested_filename == "healthcard.html"
+            report = Path(health.value.path()).read_text(encoding="utf-8")
+            assert "模型分數 0.720 · 閾值 0.800" in report
+            assert "0.900 · 模型分數與閾值的距離" in report
+            assert "已校準（此類型「明點」，來源 config:type，確無 0.65，明顯 2.5，校準樣本 7 筆）" in report
+            assert str(train) not in report and str(calibration) not in report
+            assert len(health_requests) == 2
+
+            delayed = []
+            retry_requests = []
+
+            def delay_or_fail_health(route):
+                if "/health-card/0?" in route.request.url and route.request.url.endswith("consistency=0.51"):
+                    retry_requests.append(route.request.url)
+                    if len(retry_requests) == 1:
+                        route.fulfill(status=503, json={"detail": "體檢卡暫時無法計算"})
+                        return
+                if "/health-card/0?" in route.request.url and route.request.url.endswith("consistency=0.52"):
+                    delayed.append(route)
+                    return
+                route.continue_()
+
+            page.route(health_api, delay_or_fail_health)
+            consistency.fill("51")
+            expect(health_panel.get_by_role("alert")).to_have_text("體檢卡暫時無法計算")
+            health_panel.get_by_role("button", name="重試計算體檢卡").click()
+            expect(card.get_by_text("51%", exact=True)).to_be_visible()
+            assert len(retry_requests) == 2
+            consistency.fill("")
+            expect(health_panel.get_by_text("請輸入 0 到 100 的整數百分比。", exact=True)).to_be_visible()
+            expect(card).to_have_count(0)
+            assert len(health_requests) == 4
+
+            with page.expect_request(re.compile(r"/health-card/0\?.*&consistency=0\.52$")):
+                consistency.fill("52")
+            with page.expect_response(re.compile(r"/health-card/1\?.*&consistency=0\.52$")):
+                points.nth(1).press("Enter")
+            expect(health_panel.get_by_role("heading", name="img_01.png", exact=True)).to_be_visible()
+            expect(card.get_by_text("52%", exact=True)).to_be_visible()
+            with page.expect_response(re.compile(r"/health-card/0\?.*&consistency=0\.52$")):
+                delayed.pop().continue_()
+            expect(card.get_by_text("52%", exact=True)).to_be_visible()
+            expect(card.get_by_text("模型分數 0.720", exact=False)).to_have_count(0)
+            page.unroute(health_api, delay_or_fail_health)
 
             page.get_by_role("button", name="多樣性選樣").click()
             page.get_by_label("策略", exact=True).select_option("hybrid")

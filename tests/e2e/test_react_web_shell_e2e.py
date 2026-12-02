@@ -6123,7 +6123,7 @@ def test_lv_web_04_expl_01_visible_real_dinov2_attention_and_gradcam(
 def test_lv_web_05_case_01_visible_case_intake_source_navigation_and_region_review(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
-    """Visible React intake, source identity, prediction import, review and case reopen."""
+    """Visible intake, source-scoped ROI drawing, prediction import, review and reopen."""
     if not (ROOT / "web" / "dist" / "index.html").is_file():
         pytest.skip("build the web workspace with npm run build before running this E2E")
 
@@ -6216,6 +6216,60 @@ def test_lv_web_05_case_01_visible_case_intake_source_navigation_and_region_revi
             expect(page.locator("[data-testid^='fp-region-tab-']").nth(0)).to_contain_text("確認此區域正常")
             expect(page.locator("[data-testid^='fp-region-tab-']").nth(1)).to_contain_text("確認此區域有瑕疵")
 
+            coordinates = [page.get_by_label(f"ROI {name}", exact=True) for name in ("x1", "y1", "x2", "y2")]
+            region_name = page.get_by_label("預測類別／爭議名稱")
+            region_score = page.get_by_label("預測分數（未知可留空）")
+            screenshot_tab = page.get_by_test_id(f"fp-source-{screenshot_source['id']}")
+            original_tab = page.get_by_test_id(f"fp-source-{original_source['id']}")
+            stage = page.locator(".fp-image-stage")
+            page.get_by_role("button", name="在影像上框選 ROI").click()
+
+            def draw_region(expected_coordinates):
+                stage.evaluate("element => element.scrollIntoView({block: 'center'})")
+                bounds = stage.bounding_box()
+                assert bounds is not None
+                x1, y1, x2, y2 = expected_coordinates
+                page.mouse.move(bounds["x"] + x1 * bounds["width"], bounds["y"] + y1 * bounds["height"])
+                page.mouse.down()
+                page.mouse.move(bounds["x"] + x2 * bounds["width"], bounds["y"] + y2 * bounds["height"], steps=6)
+                page.mouse.up()
+                expect(page.get_by_test_id("fp-drawn-region-roi")).to_be_visible()
+                values = [coordinate.input_value() for coordinate in coordinates]
+                assert [float(value) for value in values] == pytest.approx(expected_coordinates, abs=0.02)
+                return values
+
+            screenshot_roi = draw_region([0.15, 0.25, 0.55, 0.65])
+            region_name.fill("印在截圖上的反光")
+            region_score.fill("0.32")
+            original_tab.click()
+            expect(page.get_by_test_id("fp-source-image")).to_have_js_property("naturalWidth", 120)
+            expect(page.get_by_test_id("fp-drawn-region-roi")).to_have_count(0)
+            expect(region_name).to_have_value("")
+            expect(region_score).to_have_value("")
+            assert [coordinate.input_value() for coordinate in coordinates] == ["0", "0", "1", "1"]
+            original_roi = draw_region([0.30, 0.20, 0.80, 0.55])
+            coordinates[2].fill("0.78")
+            original_roi[2] = "0.78"
+            region_name.fill("原圖區域")
+
+            screenshot_tab.click()
+            expect(page.get_by_test_id("fp-source-image")).to_have_js_property("naturalWidth", 80)
+            expect(page.get_by_test_id("fp-drawn-region-roi")).to_be_visible()
+            expect(region_name).to_have_value("印在截圖上的反光")
+            expect(region_score).to_have_value("0.32")
+            assert [coordinate.input_value() for coordinate in coordinates] == screenshot_roi
+            original_tab.click()
+            expect(region_name).to_have_value("原圖區域")
+            assert [coordinate.input_value() for coordinate in coordinates] == original_roi
+
+            with page.expect_response(lambda response: response.request.method == "POST"
+                                      and response.url.endswith("/regions") and response.ok) as region_response:
+                page.get_by_role("button", name="加入爭議區域", exact=True).click()
+            added_region = region_response.value.json()
+            expect(page.get_by_test_id("fp-region-count")).to_have_text("3 個區域")
+            expect(region_name).to_have_value("")
+            assert [coordinate.input_value() for coordinate in coordinates] == ["0", "0", "1", "1"]
+
             page.get_by_role("button", name="＋ 建立案件").click()
             page.get_by_label("案件名稱（可留空）").fill("Second report")
             page.get_by_label("建立案件圖片").set_input_files(str(original_path))
@@ -6226,12 +6280,20 @@ def test_lv_web_05_case_01_visible_case_intake_source_navigation_and_region_revi
             created_cases.append(second_created_response.value.json())
             expect(page.get_by_test_id("fp-case-title-readback")).to_have_text("Second report")
             assert len(created_cases) == 2
+            expect(region_name).to_have_value("")
+            assert [coordinate.input_value() for coordinate in coordinates] == ["0", "0", "1", "1"]
 
             page.get_by_test_id(f"fp-open-case-{case_id}").click()
             expect(page.get_by_test_id("fp-case-title-readback")).to_have_text("Reflective surface report")
             expect(page.locator("[data-testid^='fp-region-tab-']").nth(0)).to_contain_text("確認此區域正常")
             page.locator("[data-testid^='fp-region-tab-']").nth(1).click()
             expect(page.get_by_test_id("fp-review-verdict")).to_have_value("defect")
+            reopened = page.request.get(f"{base_url}/api/v1/fp-cases/{case_id}").json()
+            stored = next(item for item in reopened["items"] if item["id"] == added_region["item_id"])
+            assert stored["source_id"] == original_source["id"]
+            assert stored["roi"] == [float(value) for value in original_roi]
+            expect(region_name).to_have_value("印在截圖上的反光")
+            assert [coordinate.input_value() for coordinate in coordinates] == screenshot_roi
             assert not page.get_by_test_id("fp-case-error").count()
             browser.close()
     finally:
