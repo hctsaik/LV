@@ -1,0 +1,19 @@
+.diagnostic-preview-image { position: relative; margin-inline: auto; }
+.diagnostic-preview-image .diagnostic-overlay-strength,
+.diagnostic-preview-grid { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.diagnostic-preview-grid path { fill: none; stroke: #fff; stroke-width: 1; }
+.diagnostic-overlay-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 20px; }
+.diagnostic-overlay-controls label { display: inline-flex; align-items: center; gap: 7px; }
+.diagnostic-metadata pre { margin: 8px 0 0; max-height: 320px; overflow: auto; }
+.diagnostic-checks { display: grid; gap: 5px; color: #455773; font-size: 12px; }
+.diagnostic-checks :is(h3, p, ul) { margin: 0; }
+.diagnostic-checks h3 { margin-top: 4px; font-size: 13px; }
+.diagnostic-checks ul { padding-left: 18px; }
+.diagnostic-inline-disclosure { min-width: 0; margin-top: 12px; padding: 8px; border: 1px solid #e4e9f0; border-radius: 7px; }
+.diagnostic-inline-disclosure > summary { cursor: pointer; color: #314767; font-size: 13px; font-weight: 700; }
+.diagnostic-inline-content { min-width: 0; margin-top: 9px; overflow-wrap: anywhere; }
+.diagnostic-inline-content :is(.diagnostic-reference-details, .diagnostic-explanation-controls, .diagnostic-evidence-layout) { grid-template-columns: minmax(0, 1fr); }
+.diagnostic-inline-content :is(.diagnostic-head-panel, .diagnostic-explanation-panel) { padding: 8px; }
+.diagnostic-inline-content .diagnostic-overlay-controls { gap: 6px; }
+.diagnostic-inline-content .diagnostic-overlay-controls label { flex-wrap: wrap; }
+.diagnostic-inline-content .diagnostic-overlay-controls input[type="range"] { width: 100%; }

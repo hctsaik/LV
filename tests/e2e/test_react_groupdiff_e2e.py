@@ -215,7 +215,17 @@ def test_lv_web_08_diff_01_visible_signal_null_heatmap_regions_and_export(tmp_pa
             )
             expect(page.get_by_test_id("groupdiff-good-region-image").first).to_be_visible()
             expect(page.get_by_test_id("groupdiff-bad-region-image").first).to_be_visible()
-            page.get_by_label("熱圖底圖").select_option("good:0")
+            base_image = page.get_by_test_id("groupdiff-heatmap")
+            automatic_base = page.get_by_label("熱圖自動底圖")
+            specific_base = page.get_by_label("指定熱圖底圖")
+            expect(automatic_base).to_have_value("bad")
+            automatic_base.select_option("good")
+            expect(base_image).to_have_attribute("src", re.compile(r"/bases/good/\d+\?"))
+            specific_base.select_option("bad:0")
+            expect(base_image).to_have_attribute("src", re.compile(r"/bases/bad/0\?"))
+            expect(automatic_base).to_have_value("good")
+            specific_base.select_option("")
+            expect(base_image).to_have_attribute("src", re.compile(r"/bases/good/\d+\?"))
             alpha = page.get_by_label("熱力圖濃度")
             alpha.focus()
             alpha.press("ArrowRight")
@@ -226,8 +236,67 @@ def test_lv_web_08_diff_01_visible_signal_null_heatmap_regions_and_export(tmp_pa
             assert page.locator(".groupdiff-heat-images").evaluate(
                 "element => getComputedStyle(element).getPropertyValue('--groupdiff-width').trim()"
             ) == "660px"
-            page.get_by_text("整體旁證（PCA，非監督）", exact=True).click()
-            expect(page.get_by_test_id("groupdiff-pca")).to_be_visible()
+            pca_fold = page.get_by_text("整體旁證（PCA，非監督）", exact=True)
+            pca = page.get_by_test_id("groupdiff-pca")
+            expect(pca).to_be_hidden()
+            pca_fold.click()
+            graph = pca.locator(".js-plotly-plot")
+            expect(graph.get_by_text(re.compile(r"^PC1 \(\d+%\)$"))).to_be_visible()
+            expect(graph.get_by_text(re.compile(r"^PC2 \(\d+%\)$"))).to_be_visible()
+            expect(graph.get_by_role("button", name="Share chart...")).to_have_count(0)
+            initial_range = graph.evaluate("plot => [...plot._fullLayout.xaxis.range]")
+            graph.get_by_role("button", name="Zoom in", exact=True).press("Enter")
+            zoomed_range = graph.evaluate("plot => [...plot._fullLayout.xaxis.range]")
+            assert initial_range[0] < zoomed_range[0] < zoomed_range[1] < initial_range[1]
+            graph.get_by_role("button", name="Pan", exact=True).click()
+            drag_area = graph.locator(".nsewdrag")
+            drag_area.scroll_into_view_if_needed()
+            bounds = drag_area.bounding_box()
+            x = bounds["x"] + bounds["width"] / 2
+            y = bounds["y"] + bounds["height"] / 2
+            page.mouse.move(x, y)
+            page.mouse.down()
+            page.mouse.move(x + 45, y + 30, steps=8)
+            page.mouse.up()
+            panned_range = graph.evaluate("plot => [...plot._fullLayout.xaxis.range]")
+            assert panned_range[0] < zoomed_range[0]
+            assert panned_range[1] - panned_range[0] == pytest.approx(zoomed_range[1] - zoomed_range[0])
+            graph.get_by_role("button", name="Reset axes", exact=True).press("Enter")
+            assert graph.evaluate("plot => plot._fullLayout.xaxis.range") == pytest.approx(initial_range)
+
+            good_trace = graph.locator(".traces").filter(has_text=re.compile(r"^Good$")).locator(".legendtoggle")
+            bad_trace = graph.locator(".traces").filter(has_text=re.compile(r"^Bad$")).locator(".legendtoggle")
+            graph_element = graph.element_handle()
+            good_trace.click()
+            page.wait_for_function("plot => plot._fullData[0].visible === 'legendonly'", arg=graph_element)
+            good_trace.click()
+            page.wait_for_function("plot => plot._fullData[0].visible === true", arg=graph_element)
+            bad_trace.dblclick()
+            page.wait_for_function("plot => plot._fullData[0].visible === 'legendonly' && plot._fullData[1].visible === true", arg=graph_element)
+            bad_trace.dblclick()
+            page.wait_for_function("plot => plot._fullData[0].visible === true", arg=graph_element)
+            assert graph.evaluate("plot => plot._fullData.map(trace => trace.visible)") == [True, True]
+
+            page.get_by_label("Interface language").select_option("zh-Hant")
+            expect(graph.get_by_text("良品", exact=True)).to_be_visible()
+            graph.get_by_role("button", name="放大", exact=True).press("Enter")
+            before_fullscreen = graph.evaluate("plot => [...plot._fullLayout.xaxis.range]")
+            size = graph.evaluate("plot => [plot._fullLayout.width, plot._fullLayout.height]")
+            fullscreen = pca.get_by_role("button", name="全螢幕", exact=True)
+            fullscreen.press("Enter")
+            expect(pca.get_by_role("button", name="離開全螢幕", exact=True)).to_be_focused()
+            page.wait_for_function("plot => plot._fullLayout.height > 380", arg=graph_element)
+            assert graph.evaluate("plot => plot._fullLayout.xaxis.range") == pytest.approx(before_fullscreen)
+            page.keyboard.press("Escape")
+            expect(fullscreen).to_be_focused()
+            page.wait_for_function("plot => plot._fullLayout.height === 380", arg=graph_element)
+            assert graph.evaluate("plot => [plot._fullLayout.width, plot._fullLayout.height]") == size
+            assert graph.evaluate("plot => plot._fullLayout.xaxis.range") == pytest.approx(before_fullscreen)
+            expect(graph.get_by_role("button", name="重設座標軸", exact=True)).to_be_visible()
+            with page.expect_download() as plot_download:
+                graph.get_by_role("button", name="下載圖表為 PNG", exact=True).click()
+            assert plot_download.value.path().read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+            page.get_by_label("介面語言").select_option("en")
 
             page.get_by_label("報告輸出資料夾").fill(str(report_dir))
             page.get_by_role("button", name="匯出報告", exact=True).click()
@@ -235,11 +304,24 @@ def test_lv_web_08_diff_01_visible_signal_null_heatmap_regions_and_export(tmp_pa
             assert (report_dir / "regions.csv").is_file()
             assert (report_dir / "region_01.png").stat().st_size > 0
 
+            good_draft = page.get_by_label("資料夾路徑").first
+            good_draft.fill(str(tmp_path / "missing"))
+            page.get_by_test_id("groupdiff-run").click()
+            expect(page.get_by_role("alert")).to_contain_text("資料夾不存在或無法讀取")
+            expect(page.get_by_test_id("groupdiff-verdict")).to_contain_text("兩群存在穩定的局部差異")
+            good_draft.clear()
+
             for path in (good, bad):
                 page.get_by_role("button", name=f"Remove {path}").click()
             _run_visible(page, null_a, null_b, "未發現穩定差異")
             expect(page.get_by_test_id("groupdiff-verdict")).not_to_contain_text("兩群存在穩定的局部差異")
-            assert page.get_by_test_id("groupdiff-heatmap-details").evaluate("element => element.open") is False
+            fold = page.get_by_test_id("groupdiff-heatmap-details")
+            assert fold.evaluate("element => element.open") is False
+            fold.locator("summary").click()
+            expect(base_image).to_be_visible()
+            expect(automatic_base).to_have_value("good")
+            page.get_by_test_id("groupdiff-run").click()
+            expect(fold).to_have_js_property("open", False)
             browser.close()
     finally:
         server.should_exit = True

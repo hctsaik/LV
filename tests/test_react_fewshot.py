@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import time
@@ -120,6 +121,86 @@ def test_fewshot_imports_legacy_bank_and_reopens_with_head_readiness(monkeypatch
         reopened = next_worker.get(f"/api/v1/fewshot/sample-banks/{imported['sample_bank_id']}")
         assert reopened.status_code == 200 and reopened.json()["sample_bank"] == imported
     assert before == {file.name: file.read_bytes() for file in source.iterdir()}
+
+
+def test_fewshot_reopens_legacy_monitor_with_exact_folder_grants(monkeypatch, tmp_path: Path):
+    import al_service
+    import al_workspace
+    import react_web_shell
+    from sample_bank import save_sample_bank
+
+    targets = _samples(tmp_path / "targets", with_labels=True).resolve()
+    other_targets = _samples(tmp_path / "other-targets", with_labels=True).resolve()
+    legacy_bank = (tmp_path / "streamlit-bank").resolve()
+    other_bank = (tmp_path / "other-bank").resolve()
+    workspace = (tmp_path / "streamlit-monitor").resolve()
+    bank_contents = {
+        "model": "fixture-model", "target_res": 224, "labels": np.array(["scratch", "stain"]),
+        "vectors": np.ones((2, 4), dtype=np.float32), "provenance": [],
+    }
+    save_sample_bank(legacy_bank, bank_contents)
+    save_sample_bank(other_bank, bank_contents)
+    al_service.init_workspace(workspace, name="Streamlit Monitor", watch_folders=[str(targets)],
+                              model_dir="", objective="retrieve", k=30, sample_bank_dir=str(legacy_bank), batch_size=11)
+    allowed_image = targets / "images" / "sample-0.png"
+    outside_image = other_targets / "images" / "sample-0.png"
+    allowed_id = hashlib.sha256(allowed_image.read_bytes()).hexdigest()[:16] + ":0"
+    al_workspace.write_queue(workspace, [
+        {"id": allowed_id, "image_path": str(allowed_image), "suggested_class": "scratch"},
+        {"id": allowed_id.removesuffix("0") + "1", "image_path": str(outside_image), "suggested_class": "scratch"},
+    ])
+    before = {path: path.read_bytes() for path in workspace.iterdir() if path.is_file()}
+    grants = {"bank": legacy_bank, "other-bank": other_bank, "workspace": workspace, "targets": targets, "other": other_targets}
+    monkeypatch.setenv("NATIVEAPP_APP_ID", "visuallatent")
+    monkeypatch.setattr(react_web_shell, "_resolve_nativeapp_folder_grant", lambda grant, _app: grants[grant])
+
+    with _client(monkeypatch, tmp_path) as importer:
+        imported = importer.post("/api/v1/fewshot/sample-banks/import", json={
+            "folder": "@nativeapp-folder:bank", "folder_grant_id": "bank",
+        })
+        assert imported.status_code == 201, imported.text
+        bank_id = imported.json()["sample_bank"]["sample_bank_id"]
+        imported_other = importer.post("/api/v1/fewshot/sample-banks/import", json={
+            "folder": "@nativeapp-folder:other-bank", "folder_grant_id": "other-bank",
+        })
+        assert imported_other.status_code == 201, imported_other.text
+        other_bank_id = imported_other.json()["sample_bank"]["sample_bank_id"]
+
+    location = {
+        "sample_bank_id": bank_id, "target_folders": ["@nativeapp-folder:targets"],
+        "folder_grant_ids": ["targets"], "workspace_dir": "@nativeapp-folder:workspace",
+        "workspace_folder_grant_id": "workspace",
+    }
+    route = "/api/v1/fewshot/monitors/workspaces/open"
+    with _client(monkeypatch, tmp_path) as worker:
+        denied = worker.post(route, json={**location, "workspace_folder_grant_id": None})
+        assert denied.status_code == 403
+        mismatched = worker.post(route, json={**location, "target_folders": ["@nativeapp-folder:other"],
+                                             "folder_grant_ids": ["other"]})
+        assert mismatched.status_code == 422
+        wrong_bank = worker.post(route, json={**location, "sample_bank_id": other_bank_id})
+        assert wrong_bank.status_code == 422
+        assert str(tmp_path) not in denied.text + mismatched.text + wrong_bank.text
+        opened = worker.post(route, json=location)
+        assert opened.status_code == 200, opened.text
+        assert str(tmp_path) not in opened.text
+        monitor = opened.json()["monitor"]
+        assert monitor["k"] == 30 and monitor["queue_len"] == 2
+        root = f"/api/v1/fewshot/monitors/workspaces/{monitor['monitor_workspace_id']}"
+        assert worker.get(root + "/queue/0/preview.jpg").status_code == 200
+        assert worker.get(root + "/queue/1/preview.jpg").status_code == 409
+        assert worker.get(root + "/profile.yaml").content == before[workspace / "profile.yaml"]
+        assert before == {path: path.read_bytes() for path in workspace.iterdir() if path.is_file()}
+
+        # The selected legacy bank was imported once. Subsequent scans use its managed copy.
+        (legacy_bank / "emb.npz").unlink()
+        scan = worker.post("/api/v1/fewshot/monitors/scans/jobs", json={
+            "monitor_workspace_id": monitor["monitor_workspace_id"],
+        })
+        assert scan.status_code == 202, scan.text
+        job = _wait_job(worker, scan.json()["job_id"])
+        assert job["state"] == "completed", job
+        assert (workspace / "profile.yaml").read_bytes() == before[workspace / "profile.yaml"]
 
 
 def test_fewshot_whole_image_mode_needs_no_yolo_labels(monkeypatch, tmp_path: Path):
@@ -363,6 +444,16 @@ def test_fewshot_export_respects_acceptance_theta_relabel_and_c6(monkeypatch, tm
         assert rejected.status_code == 422
         assert str(tmp_path) not in rejected.text
         assert not unsafe_dir.exists()
+
+        with monkeypatch.context() as unsafe_cache:
+            unsafe_cache.setenv("LV_CACHE_DIR", str(targets))
+            rejected_default = worker.post("/api/v1/fewshot/scans/exports", json={
+                "sample_bank_id": bank["sample_bank_id"],
+                "scan_id": scan["scan_id"],
+                "accepted_item_ids": accepted,
+            })
+        assert rejected_default.status_code == 422
+        assert not list(targets.glob("*/fewshot_out"))
 
     assert {path: path.read_bytes() for path in source_hashes} == source_hashes
 

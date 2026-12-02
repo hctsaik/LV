@@ -321,7 +321,7 @@ def _fixture(root: Path) -> Path:
 def _detector_fixture(root: Path, *, with_classes: bool = True) -> list[Path]:
     root.mkdir(parents=True, exist_ok=True)
     if with_classes:
-        (root / "classes.txt").write_text("scratch\nstain\n", encoding="utf-8")
+        (root / "classes.txt").write_bytes(b"scratch\r\nstain\r\n")
     folders = [root / "train", root / "test"]
     samples = [
         (folders[0], "01.png", "0 0.5 0.5 0.4 0.4\n"),
@@ -333,7 +333,7 @@ def _detector_fixture(root: Path, *, with_classes: bool = True) -> list[Path]:
         (folder / "images").mkdir(parents=True, exist_ok=True)
         (folder / "labels").mkdir(parents=True, exist_ok=True)
         Image.new("RGB", (32, 32), (30 + index * 30, 70, 160)).save(folder / "images" / filename)
-        (folder / "labels" / (Path(filename).stem + ".txt")).write_text(label_text, encoding="utf-8")
+        (folder / "labels" / (Path(filename).stem + ".txt")).write_bytes(label_text.replace("\n", "\r\n").encode("utf-8"))
     return folders
 
 
@@ -538,6 +538,7 @@ def test_lv_web_01_ic_01_ic_02_real_model(tmp_path: Path, monkeypatch: pytest.Mo
             expect(page.get_by_test_id("embedding-point")).to_have_count(1)
             page.get_by_label("Filter by split").select_option(label="All splits")
             page.get_by_test_id("embedding-point").nth(2).click()
+            page.get_by_test_id("selection-thumbnail").click()
             expect(page.get_by_test_id("selected-image-name")).to_have_text("image-03.png")
             page.get_by_label("Display method").select_option("tsne")
             expect(page.get_by_test_id("embedding-point")).to_have_count(4)
@@ -768,6 +769,103 @@ def test_lv_web_01_ic_01_nativeapp_folder_grant_visible_react_journey(
         path.relative_to(dataset).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
         for path in dataset.rglob("*") if path.is_file()
     }
+
+
+def test_visualize_setup_reload_and_native_worker_relaunch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    """Native reload restores current grants, while worker relaunch prompts reauthorization."""
+    if not (ROOT / "web" / "dist" / "index.html").is_file():
+        pytest.skip("build the web workspace with npm run build before running this E2E")
+
+    from fastapi import HTTPException
+    from playwright.sync_api import expect, sync_playwright
+    import react_web_shell
+
+    stable_state = tmp_path / "ui_state.json"
+    monkeypatch.setenv("LV_UI_STATE", str(stable_state))
+    monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "first-worker"))
+    monkeypatch.setenv("NATIVEAPP_APP_ID", "visuallatent")
+    first_grant = "hostgrant_before_restart"
+    second_grant = "hostgrant_after_restart"
+    selected_folder = tmp_path / "private" / "dataset"
+    selected_folder.mkdir(parents=True)
+    calls = []
+    active = {first_grant}
+
+    def resolve(grant_id, app_id):
+        calls.append((grant_id, app_id))
+        if grant_id not in active:
+            raise HTTPException(status_code=403, detail="expired")
+        return selected_folder
+
+    monkeypatch.setattr(react_web_shell, "_resolve_nativeapp_folder_grant", resolve)
+
+    def saved_setup(response):
+        if not response.ok or not response.url.endswith("/api/v1/visualize/setup") or response.request.method != "PUT":
+            return False
+        settings = response.request.post_data_json
+        return settings["methods"] == ["pca"] and any(folder["name"] == "dataset" for folder in settings["folders"])
+
+    first = second = None
+    try:
+        first = _start_api(create_app(model_catalog=lambda: ["dinov2_vits14"]))
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.add_init_script(script=f"""
+                window.cimHost = {{ chooseFile: async () => ({{
+                    grant_id: window.location.origin === {json.dumps(first[2])}
+                        ? {json.dumps(first_grant)} : {json.dumps(second_grant)},
+                    display_name: 'dataset',
+                }}) }};
+            """)
+            page.goto(first[2], wait_until="networkidle")
+            choose_folder = page.get_by_role("button", name="Choose folder from device")
+            selected = page.get_by_role("list", name="Selected folders")
+            reauthorize = page.get_by_test_id("visualize-reauthorize-folders")
+            run_button = page.get_by_role("button", name="Run analysis")
+            with page.expect_response(saved_setup):
+                choose_folder.click()
+                page.get_by_label("Supervised UMAP").uncheck()
+                page.get_by_label("PCA").check()
+            expect(selected).to_contain_text("dataset")
+            expect(run_button).to_be_enabled()
+            assert first_grant not in stable_state.with_suffix(".react.json").read_text()
+
+            page.reload(wait_until="networkidle")
+            expect(selected).to_contain_text("dataset")
+            expect(reauthorize).to_have_count(0)
+            expect(page.get_by_label("PCA")).to_be_checked()
+            expect(page.get_by_label("Supervised UMAP")).not_to_be_checked()
+            expect(run_button).to_be_enabled()
+            assert calls == [(first_grant, "visuallatent")]
+
+            first[0].should_exit = True
+            first[1].join(timeout=10)
+            calls.clear()
+            active.clear()
+            active.add(second_grant)
+            monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "second-worker"))
+            second = _start_api(create_app(model_catalog=lambda: ["dinov2_vits14"]))
+            page.goto(second[2], wait_until="networkidle")
+            expect(selected).to_have_count(0)
+            expect(reauthorize).to_contain_text("dataset")
+            expect(page.get_by_label("PCA")).to_be_checked()
+            expect(page.get_by_label("Supervised UMAP")).not_to_be_checked()
+            expect(run_button).to_be_disabled()
+            assert not calls
+            with page.expect_response(saved_setup):
+                choose_folder.click()
+            expect(selected).to_contain_text("dataset")
+            expect(reauthorize).to_have_count(0)
+            expect(run_button).to_be_enabled()
+            browser.close()
+    finally:
+        for process in (first, second):
+            if process is not None:
+                process[0].should_exit = True
+                process[1].join(timeout=10)
 
 
 def test_lv_web_01_cs_01_visible_class_similarity_evidence(
@@ -1081,6 +1179,7 @@ def test_lv_web_01_ic_02_multi_model_projections_visible_journey(
             page.get_by_label("Filter by split").select_option("all")
 
             page.get_by_test_id("embedding-point").nth(2).click()
+            page.get_by_test_id("selection-thumbnail").click()
             expect(page.get_by_test_id("selected-image-name")).to_have_text("image-03.png")
             page.get_by_label("Display model").select_option("resnet50")
             expect(page.get_by_test_id("selected-image-name")).to_have_text("image-03.png")
@@ -1157,17 +1256,40 @@ def test_lv_web_01_rank_01_visible_ranking_viewer_and_csv(
             rows = page.get_by_test_id("ranked-result")
             expect(rows).to_have_count(4)
             run_id = next(iter(application.state.runs))
-            assert "not determine image quality" in page.get_by_test_id("ranking-interpretation").inner_text()
+            expect(page.get_by_test_id("ranking-interpretation")).to_contain_text("Verify them against the source image and label")
 
             outlier_names = page.locator("[data-testid='ranked-result'] strong").all_inner_texts()
             rows.first.locator("button[aria-label^='Open rank']").click()
             expect(page.get_by_test_id("selected-image-name")).to_have_text(outlier_names[0])
             expect(page.get_by_test_id("selected-image-navigation")).to_contain_text("1 / 4 ranked")
+            first_original = next(dataset.rglob(outlier_names[0]))
+            manifest = page.locator(".selected-image-manifest")
+            expect(manifest).to_have_js_property("open", False)
+            manifest.locator("summary").click()
+            expect(manifest).to_contain_text(hashlib.sha256(first_original.read_bytes()).hexdigest())
+            expect(manifest).to_contain_text("Embedding row")
+            page.get_by_role("button", name="Add image to curation", exact=True).click()
+            expect(page.get_by_role("button", name="Remove image from curation", exact=True)).to_be_enabled()
+            expect(page.get_by_test_id("selection-count")).to_have_text("0 selected")
+            curation_url = base_url + "/api/v1/curation/items"
+            assert [item["filename"] for item in page.request.get(curation_url).json()["items"]] == [outlier_names[0]]
             page.get_by_role("button", name="Next ranked image").click()
             expect(page.get_by_test_id("selected-image-name")).to_have_text(outlier_names[1])
             expect(page.get_by_test_id("selected-image-navigation")).to_contain_text("2 / 4 ranked")
+            expect(page.get_by_role("button", name="Add image to curation", exact=True)).to_be_enabled()
+            page.get_by_role("button", name="Previous ranked image").click()
+            page.get_by_role("button", name="Remove image from curation", exact=True).click()
+            expect(page.get_by_role("button", name="Add image to curation", exact=True)).to_be_enabled()
+            assert page.request.get(curation_url).json()["items"] == []
 
-            page.get_by_label("Ranking criterion").select_option("disagreement")
+            pending_rankings = []
+            ranking_url = re.compile(r"/rankings\?.*metric=disagreement")
+            page.route(ranking_url, lambda route: pending_rankings.append(route))
+            with page.expect_request(ranking_url):
+                page.get_by_label("Ranking criterion").select_option("disagreement")
+            expect(rows).to_have_count(0)
+            pending_rankings.pop().continue_()
+            expect(page.get_by_test_id("ranking-status")).to_have_attribute("data-metric", "disagreement")
             expect(page.get_by_test_id("ranking-status")).to_contain_text("highest first")
             expect(page.get_by_test_id("ranked-result")).to_have_count(4)
             disagreement_names = page.locator("[data-testid='ranked-result'] strong").all_inner_texts()
@@ -1296,9 +1418,7 @@ def test_lv_web_01_rank_01_real_dinov2_visible_streamlit_parity(
 
             outlier_indices = assert_metric_matches_streamlit("outlier")
             assert_visible_rows("outlier", outlier_indices)
-            assert "not determine image quality" in page.get_by_test_id(
-                "ranking-interpretation"
-            ).inner_text()
+            expect(page.get_by_test_id("ranking-interpretation")).to_contain_text("Verify them against the source image and label")
 
             with page.expect_response(
                 lambda response: "/rankings?" in response.url
@@ -1412,11 +1532,29 @@ def test_lv_web_01_ic_04_kmeans_drilldown_and_multiselection(
             expect(page.get_by_test_id("kmeans-status")).to_contain_text("4 個區塊", timeout=30_000)
             page.get_by_test_id("cluster-block-select").select_option(index=0)
             expect(page.get_by_test_id("block-point")).to_have_count(3, timeout=30_000)
+            page.get_by_label("Interface language").select_option("zh-Hant")
+            accessible_block = page.get_by_role("group", name="可用鍵盤選取的 2D 資料點")
+            expect(accessible_block.get_by_test_id("block-point").first).to_have_accessible_name(
+                re.compile(r"^選取 .+\.png，類別 .+，資料分割 .+")
+            )
+            page.get_by_label("介面語言").select_option("en")
+
+            page.get_by_text("Add to selection by point number", exact=True).click()
+            point_numbers = page.get_by_label("Point numbers", exact=True)
+            point_numbers.fill("invalid")
+            point_numbers.press("Enter")
+            expect(page.get_by_text("No valid point numbers.", exact=True)).to_be_visible()
+            expect(page.get_by_test_id("selection-count")).to_have_text("2 selected")
+            point_numbers.fill("#8, 8，9, 99")
+            point_numbers.press("Enter")
+            expect(page.get_by_test_id("selection-count")).to_have_text("4 selected")
+            expect(page.locator('[data-testid="selection-thumbnail"][data-index="8"]')).to_be_visible()
+            expect(page.locator('[data-testid="selection-thumbnail"][data-index="9"]')).to_be_visible()
 
             page.get_by_test_id("block-selection-mode-box").click()
             box_plot = page.locator("[data-testid='block-plot'] .js-plotly-plot")
             _drag_plot_surface(page, box_plot)
-            expect(page.get_by_test_id("selection-count")).not_to_have_text("2 selected")
+            expect(page.get_by_test_id("selection-count")).not_to_have_text("4 selected")
 
             page.get_by_role("button", name="Clear selection").click()
             expect(page.get_by_test_id("selection-count")).to_have_text("0 selected")
@@ -1669,7 +1807,7 @@ def test_lv_web_01_search_01_similar_images_chain_model_switch_and_csv(
             run_id = next(iter(application.state.runs))
 
             page.get_by_test_id("embedding-point").nth(0).click()
-            page.get_by_test_id("similar-start").click()
+            page.get_by_test_id("find-selection-similar").click()
             panel = page.get_by_test_id("similar-panel")
             expect(panel.get_by_test_id("similar-result")).to_have_count(4)
             initial_order = [int(item.get_attribute("data-index")) for item in panel.get_by_test_id("similar-result").all()]
@@ -1677,7 +1815,7 @@ def test_lv_web_01_search_01_similar_images_chain_model_switch_and_csv(
 
             page.get_by_role("button", name="Use image-01.png as query").click()
             expect(panel.get_by_test_id("similar-query-chip")).to_have_count(2)
-            expect(panel).to_contain_text("Query: image-01.png")
+            expect(panel).to_contain_text("Query image: image-01.png")
             page.get_by_label("Display model").select_option("fixture-model-b")
             expect(panel.get_by_test_id("similar-result")).to_have_count(4)
             switched_order = [int(item.get_attribute("data-index")) for item in panel.get_by_test_id("similar-result").all()]
@@ -1733,7 +1871,6 @@ def test_lv_web_01_search_01_real_model_visible_streamlit_parity(
         model_loader=lambda model_id: load_model(model_id, models_dir=models_dir),
     )
     server = server_thread = None
-    similar_responses: list[dict] = []
     try:
         server, server_thread, base_url = _start_api(application)
         from playwright.sync_api import expect, sync_playwright
@@ -1743,15 +1880,13 @@ def test_lv_web_01_search_01_real_model_visible_streamlit_parity(
             page = browser.new_page(viewport={"width": 1500, "height": 1100})
             page.set_default_timeout(15_000)
 
-            def capture_similar(response):
-                if (
+            def is_similar_result(response):
+                return (
                     response.ok
                     and response.request.method == "POST"
                     and urlparse(response.url).path.endswith("/similar")
-                ):
-                    similar_responses.append(response.json())
+                )
 
-            page.on("response", capture_similar)
             page.goto(base_url, wait_until="networkidle")
             page.get_by_test_id("model-choice-dinov2_vits14").check()
             page.get_by_label("Supervised UMAP").uncheck()
@@ -1771,7 +1906,7 @@ def test_lv_web_01_search_01_real_model_visible_streamlit_parity(
             assert raw_embeddings.shape == (4, 384)
             assert np.isfinite(raw_embeddings).all() and np.any(raw_embeddings != 0)
 
-            def assert_visible_search_matches_streamlit(query_index: int) -> list[int]:
+            def assert_visible_search_matches_streamlit(query_index: int, payload: dict) -> list[int]:
                 class ExactCosineIndex:
                     """Deterministic exact adapter for the optional HNSW query seam."""
 
@@ -1803,10 +1938,7 @@ def test_lv_web_01_search_01_real_model_visible_streamlit_parity(
                     k=len(raw_embeddings) - 1,
                     nn_index=ExactCosineIndex(),
                 )
-                payload = next(
-                    item for item in reversed(similar_responses)
-                    if item["query_index"] == query_index
-                )
+                assert payload["query_index"] == query_index
                 assert payload["model_id"] == "dinov2_vits14"
                 actual_indices = [item["index"] for item in payload["results"]]
                 actual_distances = [item["distance"] for item in payload["results"]]
@@ -1828,11 +1960,12 @@ def test_lv_web_01_search_01_real_model_visible_streamlit_parity(
                 return expected_indices
 
             page.get_by_test_id("embedding-point").nth(0).click()
-            page.get_by_test_id("similar-start").click()
+            with page.expect_response(is_similar_result) as first_response:
+                page.get_by_test_id("find-selection-similar").click()
             panel = page.get_by_test_id("similar-panel")
             expect(panel.get_by_test_id("similar-status")).to_contain_text("3 result(s)")
             first_query = int(page.get_by_test_id("embedding-point").nth(0).get_attribute("data-index"))
-            first_indices = assert_visible_search_matches_streamlit(first_query)
+            first_indices = assert_visible_search_matches_streamlit(first_query, first_response.value.json())
 
             expected_records = [
                 {**record, "path": path}
@@ -1847,15 +1980,11 @@ def test_lv_web_01_search_01_real_model_visible_streamlit_parity(
             assert actual_csv == expected_csv
 
             next_query = first_indices[0]
-            previous_response_count = len(similar_responses)
             next_filename = run["records"][next_query]["filename"]
-            panel.get_by_role("button", name=f"Use {next_filename} as query").click()
-            expect(panel).to_contain_text(f"Query: {next_filename}")
-            deadline = time.monotonic() + 15
-            while len(similar_responses) <= previous_response_count and time.monotonic() < deadline:
-                time.sleep(0.05)
-            assert len(similar_responses) > previous_response_count
-            assert_visible_search_matches_streamlit(next_query)
+            with page.expect_response(is_similar_result) as next_response:
+                panel.get_by_role("button", name=f"Use {next_filename} as query").click()
+            expect(panel).to_contain_text(f"Query image: {next_filename}")
+            assert_visible_search_matches_streamlit(next_query, next_response.value.json())
             browser.close()
     finally:
         if server is not None:
@@ -2212,10 +2341,37 @@ def test_lv_web_01_view_01_selected_gallery_navigation_and_yolo_overlay(
             expect(page.get_by_test_id("job-status")).to_contain_text("Completed", timeout=180_000)
             expect(page.get_by_test_id("embedding-point")).to_have_count(4)
 
-            page.get_by_test_id("embedding-point").nth(0).click()
-            page.get_by_test_id("embedding-point").nth(1).click()
-            expect(page.get_by_test_id("selection-gallery")).to_be_visible()
+            first_point, second_point = [page.get_by_test_id("embedding-point").nth(i) for i in (0, 1)]
             thumbs = page.get_by_test_id("selection-thumbnail")
+            image_name = page.get_by_test_id("selected-image-name")
+            first_point.click()
+            expect(thumbs).to_have_count(1)
+            expect(thumbs.first).to_have_attribute("data-index", "0")
+            expect(image_name).to_have_count(0)
+            thumbs.first.click()
+            expect(image_name).to_have_text("01.png")
+            first_point.click()
+            expect(image_name).to_have_text("01.png")
+            second_point.click()
+            expect(page.get_by_test_id("selection-gallery")).to_be_visible()
+            expect(thumbs).to_have_count(1)
+            expect(thumbs.first).to_have_attribute("data-index", "1")
+            expect(image_name).to_have_count(0)
+            thumbs.first.click()
+            expect(image_name).to_have_text("02.png")
+            second_point.click(modifiers=["Shift"])
+            expect(thumbs).to_have_count(1)
+            expect(image_name).to_have_text("02.png")
+            first_point.click(modifiers=["Shift"])
+            expect(thumbs).to_have_count(2)
+            expect(image_name).to_have_count(0)
+            page.locator('[data-testid="selection-thumbnail"][data-index="0"]').click()
+            expect(image_name).to_have_text("01.png")
+            first_point.click(modifiers=["Shift"])
+            expect(thumbs).to_have_count(1)
+            expect(image_name).to_have_count(0)
+            first_point.click(modifiers=["Shift"])
+            page.get_by_label("Sort selected images").select_option("filename")
             expect(thumbs).to_have_count(2)
             assert [int(thumb.get_attribute("data-index")) for thumb in thumbs.all()] == [0, 1]
             assert page.request.get(base_url + thumbs.nth(0).locator("img").get_attribute("src")).status == 200
@@ -2238,7 +2394,7 @@ def test_lv_web_01_view_01_selected_gallery_navigation_and_yolo_overlay(
             page.get_by_label("Show annotation boxes").check()
             expect(selected_image).to_have_attribute("src", overlay_url)
 
-            for mode, point_index, expected_count in (("box", 2, 3), ("lasso", 3, 4)):
+            for mode, point_index in (("box", 2), ("lasso", 3)):
                 page.get_by_test_id("embedding-selection-mode-" + mode).click()
                 point_bounds = page.locator(f'[data-testid="embedding-point"][data-index="{point_index}"]').bounding_box()
                 assert point_bounds is not None
@@ -2253,8 +2409,40 @@ def test_lv_web_01_view_01_selected_gallery_navigation_and_yolo_overlay(
                     page.mouse.move(x0 - 10, y0 + 10, steps=3)
                     page.mouse.move(x0 - 10, y0 - 10, steps=3)
                 page.mouse.up()
-                expect(page.get_by_test_id("selection-count")).to_have_text(f"{expected_count} selected")
+                expect(page.get_by_test_id("selection-count")).to_have_text("1 selected")
+                expect(thumbs).to_have_count(1)
+                expect(thumbs.first).to_have_attribute("data-index", str(point_index))
+                expect(page.get_by_test_id("selected-image")).to_have_count(0)
+                thumbs.first.click()
+                expect(image_name).to_have_text(f"0{point_index + 1}.png")
 
+            page.get_by_test_id("embedding-selection-mode-box").click()
+            plot_bounds = page.locator("svg.visualize-scatter").bounding_box()
+            assert plot_bounds is not None
+            page.mouse.move(plot_bounds["x"] + 4, plot_bounds["y"] + 4)
+            page.mouse.down()
+            page.mouse.move(plot_bounds["x"] + 20, plot_bounds["y"] + 12, steps=4)
+            page.mouse.up()
+            expect(thumbs).to_have_count(1)
+            expect(thumbs.first).to_have_attribute("data-index", "3")
+            expect(image_name).to_have_text("04.png")
+
+            keyboard_point = page.locator('[data-testid="embedding-point"][data-index="1"]')
+            keyboard_point.press("Enter")
+            expect(page.get_by_test_id("selection-count")).to_have_text("2 selected")
+            expect(page.get_by_test_id("selected-image-name")).to_have_text("02.png")
+            keyboard_point.press("Space")
+            expect(thumbs).to_have_count(1)
+            expect(thumbs.first).to_have_attribute("data-index", "3")
+
+            page.get_by_role("button", name="Clear selection", exact=True).click()
+            expect(page.get_by_test_id("selection-count")).to_have_text("0 selected")
+            expect(page.get_by_test_id("default-ranking-gallery")).to_be_visible()
+            expect(image_name).to_have_count(0)
+
+            keyboard_point.press("Enter")
+            expect(image_name).to_have_text("02.png")
+            page.get_by_role("button", name="Show run setup").click()
             page.get_by_label("Analysis mode").select_option("classifier")
             expect(page.get_by_test_id("selected-image")).to_have_count(0)
             expect(page.get_by_test_id("selection-gallery")).to_have_count(0)
@@ -2269,7 +2457,7 @@ def test_lv_web_01_view_01_selected_gallery_navigation_and_yolo_overlay(
 def test_lv_web_03_img_01_visible_coverage_projection_box_selection_and_clear(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
-    """Coverage runs independently, colors classes, switches projection and reads selected images back."""
+    """Coverage runs independently, inspects selected images, and curates the visible gallery."""
     if not (ROOT / "web" / "dist" / "index.html").is_file():
         pytest.skip("build the web workspace with npm run build before running this E2E")
 
@@ -2311,6 +2499,21 @@ def test_lv_web_03_img_01_visible_coverage_projection_box_selection_and_clear(
             page.set_default_timeout(10_000)
             page.goto(base_url, wait_until="networkidle")
             page.get_by_role("button", name="Coverage", exact=True).click()
+            setup = page.locator("#coverage-setup")
+            setup_toggle = page.get_by_test_id("coverage-toggle-setup")
+            results = page.locator(".coverage-results")
+            expect(setup).to_be_visible()
+            expect(setup_toggle).to_have_attribute("aria-expanded", "true")
+            expanded_setup_width = results.bounding_box()["width"]
+
+            missing_folder = tmp_path / "missing-coverage-input"
+            page.get_by_label("Coverage image folder").fill(str(missing_folder))
+            page.get_by_role("button", name="Add coverage folder").click()
+            page.get_by_role("button", name="Run coverage analysis").click()
+            expect(results.get_by_role("alert")).to_be_visible(timeout=30_000)
+            expect(setup_toggle).to_have_attribute("aria-expanded", "true")
+            page.get_by_role("button", name=f"Remove coverage folder {missing_folder}").click()
+
             for folder in folders:
                 page.get_by_label("Coverage image folder").fill(str(folder))
                 page.get_by_role("button", name="Add coverage folder").click()
@@ -2319,6 +2522,17 @@ def test_lv_web_03_img_01_visible_coverage_projection_box_selection_and_clear(
             page.get_by_role("button", name="Run coverage analysis").click()
             expect(page.get_by_test_id("coverage-job-status")).to_contain_text("Completed", timeout=60_000)
             expect(page.get_by_test_id("coverage-point")).to_have_count(4)
+            expect(setup_toggle).to_have_attribute("aria-expanded", "false")
+            expect(setup_toggle).to_be_focused()
+            expect(setup).to_be_hidden()
+            assert results.bounding_box()["width"] >= expanded_setup_width + 250
+            expect(results.get_by_test_id("coverage-projection-controls")).to_be_visible()
+            expect(results.get_by_test_id("coverage-candidate-controls")).to_be_visible()
+            setup_toggle.press("Enter")
+            expect(setup).to_be_visible()
+            assert abs(results.bounding_box()["width"] - expanded_setup_width) < 2
+            setup_toggle.press("Enter")
+            expect(setup).to_be_hidden()
             expect(page.get_by_test_id("coverage-image-count")).to_have_text("4")
             expect(page.get_by_test_id("coverage-class-legend-item")).to_have_count(2)
             legend = page.get_by_test_id("coverage-class-legend-item")
@@ -2331,15 +2545,34 @@ def test_lv_web_03_img_01_visible_coverage_projection_box_selection_and_clear(
             expect(page.get_by_test_id("coverage-class-legend-item")).to_have_count(0)
             page.locator("input[name='coverage-color-mode'][value='class']").check()
 
+            gallery_limit = page.get_by_label("Thumbnail limit")
+            sparse_gallery = page.get_by_test_id("coverage-sparse-image")
+            main_cart = page.get_by_test_id("coverage-add-main-to-curation")
+            expect(gallery_limit).to_have_value("12")
+            expect(sparse_gallery).to_have_count(4)
+            gallery_limit.fill("3")
+            expect(sparse_gallery).to_have_count(3)
             page.get_by_test_id("coverage-selection-mode-box").click()
             plot = page.locator("[data-testid='coverage-plot'] .js-plotly-plot")
             _drag_plot_surface(page, plot)
-            expect(page.get_by_test_id("coverage-selected-count")).not_to_have_text("0 selected")
-            expect(page.get_by_test_id("coverage-selected-image")).not_to_have_count(0)
-            selected = page.get_by_test_id("coverage-selected-image").first
+            expect(page.get_by_test_id("coverage-selected-count")).to_have_text("4 selected")
+            selected_gallery = page.get_by_test_id("coverage-selected-image")
+            expect(selected_gallery).to_have_count(3)
+            selected = selected_gallery.first
             thumbnail_src = selected.locator("img").get_attribute("src")
             assert thumbnail_src
             assert page.request.get(base_url + thumbnail_src).status == 200
+            coverage_url = base_url + thumbnail_src.split("/images/", 1)[0]
+            run_scores = page.request.get(coverage_url).json()["sparsity"]
+            selected_indices = [int(card.get_attribute("data-index")) for card in selected_gallery.all()]
+            expect(main_cart).to_have_text("Add 3 to curation")
+            with page.expect_response(lambda response: response.url == coverage_url + "/curation/items"
+                                      and response.request.method == "POST" and response.ok) as selected_saved:
+                main_cart.click()
+            selected_items = selected_saved.value.json()["items"]
+            assert {item["index"] for item in selected_items} == set(selected_indices)
+            assert all(item["source"] == "sparse" and item["level"] == "image"
+                       and item["score"] == pytest.approx(run_scores[item["index"]]) for item in selected_items)
 
             with page.expect_response(lambda response: "/coverage/runs/" in response.url
                                       and response.url.endswith("/projections")
@@ -2418,6 +2651,22 @@ def test_lv_web_03_img_01_visible_coverage_projection_box_selection_and_clear(
             expect(page.get_by_test_id("coverage-selected-count")).to_have_text("0 selected")
             expect(page.get_by_test_id("coverage-selected-image")).to_have_count(0)
             assert page.get_by_test_id("coverage-clear-selection").is_disabled()
+            expect(sparse_gallery).to_have_count(3)
+            ranked_scores = page.request.get(coverage_url).json()["sparsity"]
+            ranked_indices = [int(card.get_attribute("data-index")) for card in sparse_gallery.all()]
+            assert ranked_indices == np.argsort(ranked_scores)[::-1][:3].tolist()
+            expect(main_cart).to_have_text("Add 3 to curation")
+            with page.expect_response(lambda response: response.url == coverage_url + "/curation/items"
+                                      and response.request.method == "POST" and response.ok) as ranked_saved:
+                main_cart.click()
+            ranked_request = ranked_saved.value.request.post_data_json
+            assert ranked_request["indices"] == ranked_indices
+            assert ranked_request["scores"] == pytest.approx({str(index): ranked_scores[index] for index in ranked_indices})
+            curated_indices = set(selected_indices) | set(ranked_indices)
+            expect(page.get_by_role("status").filter(has_text="main dataset record(s) to curation")).to_be_visible()
+            page.get_by_role("button", name=re.compile(r"^Curation\b")).click()
+            expect(page.get_by_test_id("curation-item")).to_have_count(len(curated_indices))
+            page.get_by_role("button", name="Coverage", exact=True).click()
             expect(page.get_by_text("Top 20% sparsity candidates")).to_be_visible()
             page.get_by_test_id("coverage-root-causes").locator("summary").click()
             page.get_by_test_id("coverage-root-run").click()
@@ -2425,7 +2674,17 @@ def test_lv_web_03_img_01_visible_coverage_projection_box_selection_and_clear(
 
             page.get_by_role("button", name="Visualize", exact=True).click()
             page.get_by_role("button", name="Coverage", exact=True).click()
+            expect(setup_toggle).to_have_attribute("aria-expanded", "true")
+            expect(setup).to_be_visible()
             expect(page.get_by_test_id("coverage-image-count")).to_have_text("4")
+            page.set_viewport_size({"width": 768, "height": 1000})
+            page.evaluate("window.scrollTo(0, 0)")
+            narrow_open_y = results.bounding_box()["y"]
+            setup_toggle.click()
+            expect(setup).to_be_hidden()
+            page.evaluate("window.scrollTo(0, 0)")
+            assert results.bounding_box()["y"] < narrow_open_y - 200
+            expect(results.get_by_test_id("coverage-dimension-2d")).to_be_visible()
             browser.close()
     finally:
         if server is not None:
@@ -2851,10 +3110,16 @@ def test_lv_web_03_attr_01_visible_attribute_grid_calibration_and_candidate_mini
             for folder in folders:
                 page.get_by_label("Coverage image folder").fill(str(folder))
                 page.get_by_role("button", name="Add coverage folder").click()
+            page.get_by_test_id("coverage-unit").select_option("object")
             page.get_by_label("Projection method").select_option("pca")
+            page.get_by_test_id("coverage-view-attributes").click()
+            expect(page.get_by_test_id("coverage-unit")).to_have_value("image")
+            expect(page.get_by_test_id("coverage-unit")).to_be_disabled()
+            expect(page.get_by_test_id("coverage-object-policy")).to_have_count(0)
             page.get_by_role("button", name="Run coverage analysis").click()
             expect(page.get_by_test_id("coverage-job-status")).to_contain_text("Completed", timeout=60_000)
-            page.get_by_test_id("coverage-view-attributes").click()
+            expect(page.get_by_test_id("coverage-toggle-setup")).to_have_attribute("aria-expanded", "false")
+            expect(page.get_by_test_id("coverage-view-attributes")).to_have_attribute("aria-pressed", "true")
             expect(page.get_by_role("heading", name="Attribute completeness grid")).to_be_visible()
             expect(page.get_by_test_id("completeness-health")).to_be_visible()
             expect(page.get_by_test_id("completeness-uncalibrated")).to_be_visible()
@@ -3038,6 +3303,17 @@ def test_lv_web_03_obj_01_visible_object_coverage_filters_blocks_and_crop_readba
             expect(image).to_have_js_property("naturalWidth", 64)
             page.get_by_test_id("coverage-full-context").uncheck()
             expect(image).to_have_attribute("src", thumbnail_src)
+            coverage_url = base_url + thumbnail_src.split("/images/", 1)[0]
+            with page.expect_response(lambda response: response.url == coverage_url + "/curation/items"
+                                      and response.request.method == "POST" and response.ok) as object_saved:
+                page.get_by_test_id("coverage-add-main-to-curation").click()
+            [curated_object] = object_saved.value.json()["items"]
+            source_record = page.request.get(coverage_url).json()["records"][curated_object["index"]]
+            assert curated_object["source"] == "sparse" and curated_object["level"] == "object"
+            assert curated_object["index"] == int(selected.get_attribute("data-index"))
+            assert curated_object["obj_index"] == source_record["obj_index"]
+            assert curated_object["bbox"] == source_record["bbox"]
+            page.get_by_test_id("coverage-toggle-setup").click()
             page.get_by_test_id("coverage-object-mode").select_option("blocks")
             expect(page.get_by_test_id("coverage-method")).to_have_value("pca")
             expect(page.get_by_test_id("coverage-k")).to_have_value("8")
@@ -3159,6 +3435,7 @@ def test_lv_web_03_obj_01_crop_policy_controls_match_manual_and_autotune_request
                 first_run = next(iter(application.state.coverage_runs.values()))
                 assert first_run["object_policy"] == manual_policy
 
+            page.get_by_test_id("coverage-toggle-setup").click()
             page.get_by_test_id("coverage-object-policy-autotune").click()
             expect(page.get_by_text(
                 "Applied the best object crop policy. Run coverage analysis to use it."
@@ -3428,6 +3705,7 @@ def test_lv_web_03_ref_01_visible_candidate_pool_reference_and_curation_journey(
             page.get_by_role("button", name="Run coverage analysis").click()
             expect(page.get_by_test_id("coverage-job-status")).to_contain_text("Completed", timeout=60_000)
             expect(page.get_by_test_id("coverage-point")).to_have_count(8)
+            expect(page.get_by_test_id("coverage-toggle-setup")).to_have_attribute("aria-expanded", "false")
 
             for folder in candidate_folders:
                 page.get_by_test_id("coverage-candidate-folder-path").fill(str(folder))
@@ -3467,6 +3745,70 @@ def test_lv_web_03_ref_01_visible_candidate_pool_reference_and_curation_journey(
             page.get_by_test_id("coverage-top-n").fill("3")
 
             pool_point = page.get_by_test_id("coverage-candidate-point")
+            main_count = page.get_by_test_id("coverage-selected-count")
+            candidate_count = page.get_by_test_id("coverage-selected-candidate-count")
+            clear_map = page.get_by_test_id("coverage-clear-selection")
+            pool_point.nth(0).press("Enter")
+            expect(clear_map).to_have_text("Clear selection (1)")
+            page.get_by_test_id("coverage-point").first.press("Enter")
+            expect(clear_map).to_have_text("Clear selection (2)")
+            clear_map.click()
+            expect(main_count).to_have_text("0 selected")
+            expect(candidate_count).to_have_text("0 selected")
+
+            joint_plot = page.locator("[data-testid='coverage-plot'] .js-plotly-plot")
+            surface = joint_plot.locator(".nsewdrag").first
+
+            def draw_plot_selection(*, group=None, lasso=False):
+                surface.scroll_into_view_if_needed()
+                positions = joint_plot.evaluate("""plot => {
+                    const frame = plot.getBoundingClientRect();
+                    const { xaxis, yaxis } = plot._fullLayout;
+                    return plot.data.flatMap((trace, group) => trace.x.map((x, i) => ({
+                        group, x: frame.left + xaxis._offset + xaxis.d2p(x),
+                        y: frame.top + yaxis._offset + yaxis.d2p(trace.y[i]),
+                    })));
+                }""")
+                bounds = surface.bounding_box()
+                assert bounds is not None
+                corners = [(bounds["x"] + x, bounds["y"] + y)
+                           for x in (18, bounds["width"] - 18) for y in (18, bounds["height"] - 18)]
+                targets = corners if group is None else [(point["x"], point["y"]) for point in positions if point["group"] == group]
+
+                def clearance(target):
+                    x, y = target
+                    distances = [max(abs(point["x"] - x), abs(point["y"] - y)) for point in positions
+                                 if (point["x"], point["y"]) != target]
+                    return min(distances)
+
+                x, y = target = max(targets, key=clearance)
+                assert clearance(target) > 12
+                assert sum((point["x"], point["y"]) == target for point in positions) == (0 if group is None else 1)
+                left, right, top, bottom = x - 10, x + 10, y - 10, y + 10
+                path = [(right, top), (right, bottom), (left, bottom), (left, top)] if lasso else [(right, bottom)]
+                page.mouse.move(left, top)
+                page.mouse.down()
+                for end_x, end_y in path:
+                    page.mouse.move(end_x, end_y, steps=8)
+                page.mouse.up()
+
+            pool_point.nth(0).press("Enter")
+            page.get_by_test_id("coverage-selection-mode-box").click()
+            draw_plot_selection(group=0)
+            expect(main_count).to_have_text("1 selected")
+            expect(candidate_count).to_have_text("0 selected")
+            page.get_by_test_id("coverage-selection-mode-lasso").click()
+            draw_plot_selection(group=1, lasso=True)
+            expect(main_count).to_have_text("0 selected")
+            expect(candidate_count).to_have_text("1 selected")
+            expect(clear_map).to_have_text("Clear selection (1)")
+            page.get_by_test_id("coverage-selection-mode-box").click()
+            draw_plot_selection()
+            expect(candidate_count).to_have_text("1 selected")
+            clear_map.click()
+            expect(candidate_count).to_have_text("0 selected")
+            expect(clear_map).to_be_disabled()
+
             pool_point.nth(0).focus()
             pool_point.nth(0).press("Enter")
             expect(page.get_by_test_id("coverage-selected-candidate-count")).to_have_text("1 selected")
@@ -3615,7 +3957,11 @@ def test_lv_web_01_cart_01_visible_curation_exports_and_new_pid_readback(
         for index in (0, 1):
             point = points.nth(index)
             centre = point.evaluate("point => new DOMPoint(0, 0).matrixTransform(point.getScreenCTM()).toJSON()")
+            if index == 1:
+                page.keyboard.down("Shift")
             page.mouse.click(centre["x"], centre["y"])
+            if index == 1:
+                page.keyboard.up("Shift")
             expect(point).to_have_attribute("aria-pressed", "true")
         expect(page.get_by_test_id("selection-count")).to_have_text("2 selected")
 
@@ -3640,10 +3986,19 @@ def test_lv_web_01_cart_01_visible_curation_exports_and_new_pid_readback(
         expect(page.locator(".alert-info")).to_contain_text("Saved 2 image(s) to the local Labeling inbox")
         expect(page.get_by_test_id("curation-labeling-preview")).to_contain_text("0 sendable · 0 new · 2 already handled")
         expect(page.get_by_test_id("curation-send-labeling")).to_be_disabled()
-        page.get_by_label("Include previously handled samples").check()
-        expect(page.get_by_test_id("curation-labeling-preview")).to_contain_text("2 sendable · 0 new · 2 already handled")
-        page.get_by_test_id("curation-send-labeling").click()
-        expect(page.locator(".alert-info")).to_contain_text("Saved 2 image(s) to the local Labeling inbox")
+        page.get_by_label("Interface language").select_option("zh-Hant")
+        send_panel = page.get_by_test_id("curation-labeling-handoff")
+        preview = send_panel.get_by_test_id("curation-labeling-preview")
+        expect(page.get_by_test_id("curation-item").first).to_contain_text("手動選取")
+        expect(page.get_by_test_id("active-learning-round").first).to_contain_text("已送出 2 筆")
+        expect(send_panel).to_contain_text("清單內有 2 筆")
+        expect(preview).to_contain_text("預設會略過 2 張已處理影像")
+        send_panel.get_by_label("納入已處理的樣本").check()
+        expect(preview).to_contain_text("可送標 2 張 · 新增 0 張 · 已處理 2 張")
+        expect(preview).to_contain_text("來源影像 2 張（不重複）")
+        send_panel.get_by_role("button", name="送 2 張影像到 Labeling").click()
+        expect(page.locator(".alert-info")).to_contain_text("已將 2 張影像送到本機 Labeling 收件匣")
+        page.get_by_label("介面語言").select_option("en")
 
         rounds = page.request.get(base_url + "/api/v1/rounds").json()["rounds"]
         assert len(rounds) == 2
@@ -3789,7 +4144,7 @@ def test_lv_web_01_cart_01_visible_curation_exports_and_new_pid_readback(
 
 @pytest.mark.parametrize("handoff_flow", ["curation-item", "duplicate-pair"])
 def test_lv_web_10_send_readback_cross_repo_react_browser_journey(
-    tmp_path: Path, handoff_flow: str,
+    tmp_path: Path, handoff_flow: str, monkeypatch: pytest.MonkeyPatch,
 ):
     """Round-trip relabel and duplicate-pair decisions through both React apps."""
     annotation_root_value = os.environ.get("ANNOTATION_REPO_ROOT")
@@ -3822,6 +4177,7 @@ def test_lv_web_10_send_readback_cross_repo_react_browser_journey(
         for path in dataset.rglob("*") if path.is_file()
     }
     cache_root = tmp_path / "cross-repo-lv-cache"
+    monkeypatch.setenv("CIM_LOG_DIR", str(cache_root / "labeling-inbox"))
     annotation_data = tmp_path / "cross-repo-annotation-data"
     annotation_data.mkdir(parents=True)
     annotation_log = tmp_path / "annotation-service.log"
@@ -3974,6 +4330,25 @@ def test_lv_web_10_send_readback_cross_repo_react_browser_journey(
             annotation_page.get_by_role("button", name=re.compile(re.escape(image_path.name))).click()
             expect(annotation_page.get_by_label("第 1 個框選類別")).to_have_value("reviewed-label")
             expect(annotation_page.get_by_text("已同步")).to_be_visible()
+            workflow.get_by_role("button", name=re.compile("審核")).click()
+            annotation_page.get_by_label("我已完成必要抽查與異常處理").check()
+            workflow.get_by_role("button", name=re.compile("匯出")).click()
+            export_folder = tmp_path / "annotation-export"
+            annotation_page.get_by_label("資料夾路徑").fill(str(export_folder))
+            with annotation_page.expect_response(lambda response: response.request.method == "POST"
+                    and response.url.endswith("/exports")) as delivered:
+                annotation_page.get_by_role("button", name=re.compile("檢查並開始匯出")).click()
+            result = delivered.value.json()
+            assert delivered.value.ok and result["mode"] == "done", result
+            expect(annotation_page.get_by_role("heading", name="匯出完成")).to_be_visible()
+            assert result["total_items"] == 1
+            coco = json.loads((export_folder / "coco_json" / "all.json").read_text(encoding="utf-8"))
+            assert len(coco["annotations"]) == 1
+            category = coco["annotations"][0]["category_id"]
+            assert next(row["name"] for row in coco["categories"] if row["id"] == category) == "reviewed-label"
+            pending = json.loads((handoff_spec_path.parent.parent / "_pending.json").read_text(encoding="utf-8"))
+            assert pending[handoff_id]["status"] == "read_back"
+            assert not pending[handoff_id].get("applied_shas")
         else:
             pair_row = annotation_page.get_by_test_id("handoff-review-pair")
             pair_row.get_by_test_id("handoff-pair-left").click()
@@ -3999,6 +4374,8 @@ def test_lv_web_10_send_readback_cross_repo_react_browser_journey(
         expect(lv_page.get_by_test_id("labeling-handoff-row")).to_contain_text(
             f"{expected_labeled}/{expected_labeled} labeled"
         )
+        if handoff_flow == "curation-item":
+            expect(lv_page.get_by_test_id("labeling-handoff-row")).to_contain_text("Exported, ready for read-back")
         lv_page.get_by_test_id(f"labeling-readback-{handoff_id}").click()
         expect(lv_page.locator(".alert-info")).to_contain_text(
             f"Applied {expected_labeled} labeled image(s)"
@@ -4101,12 +4478,14 @@ def test_lv_web_01_ic_03_umap_reference_visible_journey(
             )
             expect(page.get_by_test_id("embedding-point")).to_have_count(4)
 
+            page.get_by_role("button", name="Show run setup").click()
             page.get_by_role("button", name="Run analysis").click()
             expect(page.get_by_test_id("job-status")).to_contain_text("Completed", timeout=60_000)
             expect(page.get_by_test_id("umap-reference-result")).to_contain_text(
                 "UMAP reference reused for fixture-model; 0 new point(s) transformed."
             )
 
+            page.get_by_role("button", name="Show run setup").click()
             Image.new("RGB", (64, 64), (180, 90, 35)).save(image_folder / "image-99.png")
             page.get_by_role("button", name="Run analysis").click()
             expect(page.get_by_test_id("job-status")).to_contain_text("Completed", timeout=60_000)
@@ -4115,6 +4494,7 @@ def test_lv_web_01_ic_03_umap_reference_visible_journey(
             )
             expect(page.get_by_test_id("embedding-point")).to_have_count(5)
 
+            page.get_by_role("button", name="Show run setup").click()
             (image_folder / "image-99.png").unlink()
             page.get_by_role("button", name="Run analysis").click()
             expect(page.get_by_test_id("job-status")).to_contain_text("Completed", timeout=60_000)
@@ -4123,6 +4503,7 @@ def test_lv_web_01_ic_03_umap_reference_visible_journey(
             )
             expect(page.get_by_test_id("embedding-point")).to_have_count(4)
 
+            page.get_by_role("button", name="Show run setup").click()
             page.get_by_role("button", name="Rebuild UMAP reference next run").click()
             expect(page.locator(".umap-rebuild-pending")).to_contain_text("next analysis will refit")
             page.get_by_role("button", name="Run analysis").click()
@@ -4214,6 +4595,7 @@ def test_lv_web_01_edge_01_single_unicode_path_and_unreadable_file_visible(
             assert all(np.isfinite([point["x"], point["y"]]).all() for point in run_payloads[-1]["points"])
             expect(page.locator(".alert-info")).to_contain_text("Skipped 1 unreadable image(s).")
             page.get_by_test_id("embedding-point").click()
+            page.get_by_test_id("selection-thumbnail").click()
             expect(page.get_by_test_id("selected-image-name")).to_have_text(image_path.name)
             image = page.get_by_test_id("selected-image")
             expect(image).to_be_visible()
@@ -4365,6 +4747,7 @@ def test_lv_web_01_od_01_detector_runs_through_visible_react_ui(
             page.goto(base_url, wait_until="networkidle")
             page.get_by_label("Analysis mode").select_option("detector")
             page.get_by_label("Detection unit").select_option("image")
+            page.get_by_test_id("visualize-class-source").locator("summary").click()
             page.get_by_label("Detector class names fallback").fill("manual-wrong-name")
             page.get_by_test_id("model-choice-resnet50").check()
             page.get_by_label("Supervised UMAP").uncheck()
@@ -4384,6 +4767,7 @@ def test_lv_web_01_od_01_detector_runs_through_visible_react_ui(
             expect(page.get_by_test_id("embedding-point")).to_have_count(1)
             page.get_by_label("Filter by class").select_option(label="All classes")
             page.get_by_test_id("embedding-point").nth(2).click()
+            page.get_by_test_id("selection-thumbnail").click()
             expect(page.get_by_test_id("selected-image-name")).to_have_text("03.png")
             browser.close()
     finally:
@@ -4439,6 +4823,7 @@ def test_lv_web_01_od_02_object_flow_through_visible_react_ui(
     if not (ROOT / "web" / "dist" / "index.html").is_file():
         pytest.skip("build the web workspace with npm run build before running this E2E")
     folders = _detector_fixture(tmp_path / "detector-object-fixture")
+    (folders[0] / "labels" / "01.txt").write_text("0 0.5 0.5 0.4 0.4 0.20\n", encoding="utf-8")
     selected_image = folders[0] / "images" / "02.png"
     selected_yolo = folders[0] / "labels" / "02.txt"
     selected_sidecar = selected_image.with_suffix(".json")
@@ -4506,21 +4891,7 @@ def test_lv_web_01_od_02_object_flow_through_visible_react_ui(
                 + " window.cimHost = {chooseFile: async () => curationFolderChoices["
                 + "Math.min(curationFolderIndex++, curationFolderChoices.length - 1)]};"
             )
-            run_payloads = []
             subset_requests = []
-            subset_export_results = []
-            page.on(
-                "response",
-                lambda response: run_payloads.append(response.json())
-                if _is_run_summary_response(response) and response.ok
-                else None,
-            )
-            page.on(
-                "response",
-                lambda response: subset_export_results.append(response.json())
-                if response.url.endswith("/api/v1/curation/subset/export") and response.ok
-                else None,
-            )
             page.on(
                 "request",
                 lambda request: subset_requests.append(json.loads(request.post_data or "{}"))
@@ -4533,6 +4904,7 @@ def test_lv_web_01_od_02_object_flow_through_visible_react_ui(
             page.goto(base_url, wait_until="networkidle")
             page.get_by_label("Analysis mode").select_option("detector")
             page.get_by_label("Detection unit").select_option("object")
+            page.get_by_test_id("visualize-class-source").locator("summary").click()
             page.get_by_label("Detector class names fallback").fill("wrong-fallback")
             page.get_by_test_id("model-choice-dinov2_vits14").check()
             page.get_by_label("Supervised UMAP").uncheck()
@@ -4540,12 +4912,15 @@ def test_lv_web_01_od_02_object_flow_through_visible_react_ui(
             for folder in folders:
                 page.get_by_label("Image folder").fill(str(folder))
                 page.get_by_role("button", name="Add folder").click()
-            page.get_by_role("button", name="Run analysis").click()
+            with page.expect_response(
+                lambda response: _is_run_summary_response(response) and response.ok,
+                timeout=30_000,
+            ) as run_response:
+                page.get_by_role("button", name="Run analysis").click()
             expect(page.get_by_test_id("job-status")).to_contain_text("Completed", timeout=30_000)
             expect(page.get_by_test_id("embedding-point")).to_have_count(5)
 
-            assert run_payloads
-            run = run_payloads[-1]
+            run = run_response.value.json()
             assert run["unit"] == "object"
             assert run["object_policy"] == {"pad": 0.12, "target_res": 224, "head": "cls"}
             assert [(record["filename"], record["label"], record["obj_index"]) for record in run["records"]] == [
@@ -4555,23 +4930,60 @@ def test_lv_web_01_od_02_object_flow_through_visible_react_ui(
                 ("03.png", "stain", 0),
                 ("04.png", "class_8", 0),
             ]
+            assert run["records"][0]["score"] == pytest.approx(0.20)
+            assert run["records"][0]["short_px"] == 13
+            legend = page.get_by_role("group", name="Classes by color")
+            legend.get_by_role("button", name="scratch", exact=True).click()
+            expect(page.get_by_test_id("embedding-point")).to_have_count(3)
+            legend.get_by_role("button", name="Hide all classes").click()
+            expect(page.get_by_test_id("embedding-point")).to_have_count(0)
+            legend.get_by_role("button", name="Show all classes").click()
+            expect(page.get_by_test_id("embedding-point")).to_have_count(5)
+            size = page.get_by_test_id("visualize-min-short-px")
+            confidence = page.get_by_test_id("visualize-confidence-min")
+            size.press("ArrowRight")
+            size.press("ArrowRight")
+            expect(page.get_by_test_id("embedding-point")).to_have_count(3)
+            confidence.press("End")
+            expect(page.get_by_test_id("embedding-point")).to_have_count(2)
+            page.get_by_test_id("dimension-3d").click()
+            expect(page.get_by_test_id("block-point")).to_have_count(1)
+            block_dropdown = page.get_by_test_id("cluster-block-select")
+            expect(block_dropdown.locator("option")).to_have_count(2)
+            page.get_by_test_id("dimension-2d").click()
+            confidence.press("Home")
+            size.press("Home")
+            expect(page.get_by_test_id("embedding-point")).to_have_count(5)
 
             page.get_by_label("Filter by class").select_option(label="stain")
             expect(page.get_by_test_id("embedding-point")).to_have_count(2)
             page.get_by_test_id("embedding-point").nth(0).click()
+            page.get_by_test_id("selection-thumbnail").click()
             expect(page.get_by_role("heading", name="Selected object")).to_be_visible()
             expect(page.get_by_test_id("selected-image-name")).to_have_text("02.png")
             expect(page.get_by_test_id("selected-object-index")).to_have_text("2")
             expect(page.get_by_test_id("selected-object-box")).to_have_text("0.500, 0.500, 0.200, 0.200")
+            expect(page.get_by_role("button", name="Object crop", exact=True)).to_have_attribute("aria-pressed", "true")
+            expect(page.get_by_test_id("selected-image")).to_have_attribute("src", re.compile(r"/images/2/crop$"))
+            expect(page.get_by_test_id("selected-object-bbox")).to_have_count(0)
+            page.get_by_role("button", name="Original image", exact=True).click()
+            expect(page.get_by_test_id("selected-image")).to_have_attribute("src", re.compile(r"/images/2/overlay$"))
             expect(page.get_by_test_id("selected-object-bbox")).to_be_visible()
             expect(page.get_by_test_id("selected-image")).to_have_js_property("naturalWidth", 32)
+            show_boxes = page.get_by_role("checkbox", name="Show annotation boxes")
+            show_boxes.uncheck()
+            expect(page.get_by_test_id("selected-image")).to_have_attribute("src", re.compile(r"/images/2$"))
+            expect(page.get_by_test_id("selected-object-bbox")).to_have_count(0)
+            show_boxes.check()
 
             page.get_by_test_id("dimension-3d").click()
             expect(page.get_by_test_id("embedding-plot-3d")).to_be_visible()
             points_3d = page.get_by_test_id("embedding-point")
             expect(points_3d).to_have_count(2)
             expect(points_3d.nth(0)).to_have_attribute("aria-pressed", "true")
-            expect(points_3d.nth(0)).to_have_attribute("aria-label", "Select 02.png, object 2, stain, train")
+            expect(points_3d.nth(0)).to_have_attribute(
+                "aria-label", "Select 02.png, Dataset · stain · train · Object 2, point 1 of 2"
+            )
 
             points_3d.nth(1).focus()
             page.keyboard.press("Enter")
@@ -4584,6 +4996,9 @@ def test_lv_web_01_od_02_object_flow_through_visible_react_ui(
             expect(page.get_by_test_id("selected-image-name")).to_have_text("03.png")
             expect(page.get_by_test_id("selected-object-index")).to_have_text("1")
 
+            expect(page.get_by_test_id("selection-count")).to_have_text("2 selected")
+            page.get_by_role("button", name="Close image inspection").click()
+            expect(page.get_by_test_id("selected-image")).to_have_count(0)
             expect(page.get_by_test_id("selection-count")).to_have_text("2 selected")
             page.get_by_test_id("add-selection-to-curation").click()
             expect(page.locator(".alert-info")).to_contain_text(
@@ -4637,12 +5052,17 @@ def test_lv_web_01_od_02_object_flow_through_visible_react_ui(
             expect(page.get_by_test_id("curation-subset-preview")).to_contain_text(
                 "2 YOLO label file(s) · 2 object selection(s)"
             )
-            page.get_by_test_id("curation-subset-export-button").click()
+            with page.expect_response(
+                lambda response: response.url.endswith("/api/v1/curation/subset/export")
+                and response.ok
+            ) as subset_export_response:
+                page.get_by_test_id("curation-subset-export-button").click()
             expect(page.locator(".alert-info")).to_contain_text(
                 "YOLO subset exported: 2 image(s)"
             )
-            assert subset_export_results[-1]["exported"] == 2
-            assert subset_export_results[-1]["errors"] == 0
+            subset_export_result = subset_export_response.value.json()
+            assert subset_export_result["exported"] == 2
+            assert subset_export_result["errors"] == 0
             assert [request["destination_folder_grant_id"] for request in subset_requests] == [
                 "hostgrant_subset", "hostgrant_subset",
             ]
@@ -4847,12 +5267,17 @@ def test_lv_web_01_od_02_real_model_object_embeddings_on_arm64(
             stain_points = page.get_by_test_id("embedding-point")
             expect(stain_points).to_have_count(2)
             stain_points.nth(0).click()
+            page.get_by_test_id("selection-thumbnail").click()
             expect(page.get_by_test_id("selected-image-name")).to_have_text("02.png")
             expect(page.get_by_test_id("selected-object-index")).to_have_text("2")
+            expect(page.get_by_test_id("selected-image")).to_have_attribute("src", re.compile(r"/images/2/crop$"))
+            crop_url = page.get_by_test_id("selected-image").get_attribute("src")
+            assert page.request.get(base_url + crop_url).body() == Path(legacy_records[2]["path"]).read_bytes()
+            page.get_by_role("button", name="Original image", exact=True).click()
             expect(page.get_by_test_id("selected-object-bbox")).to_be_visible()
             expect(page.get_by_test_id("selected-image")).to_have_js_property("naturalWidth", 32)
 
-            stain_points.nth(1).click()
+            stain_points.nth(1).click(modifiers=["Shift"])
             expect(page.get_by_test_id("selection-count")).to_have_text("2 selected")
             page.get_by_test_id("add-selection-to-curation").click()
             expect(page.locator(".alert-info")).to_contain_text(
@@ -5007,6 +5432,7 @@ def test_lv_web_01_od_01_real_model_visible_detector_ui(
             page.goto(base_url, wait_until="networkidle")
             page.get_by_label("Analysis mode").select_option("detector")
             page.get_by_label("Detection unit").select_option("image")
+            page.get_by_test_id("visualize-class-source").locator("summary").click()
             page.get_by_label("Detector class names fallback").fill("manual-wrong-name")
             page.get_by_test_id("model-choice-dinov2_vits14").check()
             page.get_by_label("Supervised UMAP").uncheck()
@@ -5037,6 +5463,7 @@ def test_lv_web_01_od_01_real_model_visible_detector_ui(
             expect(page.get_by_test_id("embedding-point")).to_have_count(1)
             page.get_by_label("Filter by class").select_option(label="All classes")
             page.get_by_test_id("embedding-point").nth(2).click()
+            page.get_by_test_id("selection-thumbnail").click()
             expect(page.get_by_test_id("selected-image-name")).to_have_text("03.png")
             expect(page.get_by_test_id("selected-image")).to_have_js_property("naturalWidth", 32)
 
@@ -5117,7 +5544,7 @@ def test_lv_web_04_ctx_01_diagnostics_reference_stale_and_run_incompatible_visib
         return embed
 
     application = create_app(
-        model_catalog=lambda: ["fixture-model"],
+        model_catalog=lambda: ["dinov2_vits14"],
         model_loader=fixture_loader,
         diagnostic_model_loader=diagnostic_loader,
     )
@@ -5142,11 +5569,10 @@ def test_lv_web_04_ctx_01_diagnostics_reference_stale_and_run_incompatible_visib
             page.get_by_role("button", name="Run analysis").click()
             expect(page.get_by_test_id("job-status")).to_contain_text("Completed", timeout=180_000)
             expect(page.get_by_test_id("embedding-point")).to_have_count(4)
-            page.get_by_test_id("embedding-point").nth(0).click()
 
             with page.expect_response(lambda response: response.url.endswith("/api/v1/diagnostic-references")
                                       and response.request.method == "POST") as created_response:
-                page.get_by_test_id("open-diagnostics-reference").click()
+                page.get_by_test_id("embedding-point").first.press("Enter")
             created = created_response.value
             assert created.status == 201
             assert str(dataset) not in (created.request.post_data or "")
@@ -5154,7 +5580,8 @@ def test_lv_web_04_ctx_01_diagnostics_reference_stale_and_run_incompatible_visib
             assert reference["status"] == "current"
             assert reference["source_sha256"]
             assert str(dataset) not in created.text()
-            expect(page.get_by_test_id("diagnostic-reference-status")).to_contain_text("Context current")
+            expect(page.get_by_test_id("inline-diagnostics").get_by_test_id("diagnostic-reference-status")).to_contain_text("Context current")
+            page.get_by_test_id("open-diagnostics-reference").click()
             expect(page.get_by_test_id("diagnostics-no-auto-inference")).to_be_visible()
             expect(page.get_by_test_id("diagnostic-head-status")).to_contain_text("Head not prepared")
             expect(page.get_by_test_id("diagnostic-head-build")).to_be_enabled()
@@ -5179,6 +5606,10 @@ def test_lv_web_04_ctx_01_diagnostics_reference_stale_and_run_incompatible_visib
             # Preparing 224 reuses the matching Visualize vectors. Higher
             # resolutions build their own features only after an explicit click.
             page.get_by_test_id("diagnostic-head-build").click()
+            expect(page.get_by_test_id("diagnostic-head-status")).to_contain_text("Head ready: 224×224")
+            context_url = f"/diagnostic-references/{reference['context_id']}"
+            with page.expect_response(lambda response: response.request.method == "GET" and response.url.split("?")[0].endswith(context_url)):
+                page.get_by_test_id("diagnostic-recheck").click()
             expect(page.get_by_test_id("diagnostic-head-status")).to_contain_text("Head ready: 224×224")
             assert diagnostic_attempts == []
             assert len(inference_calls) == inference_calls_at_handoff
@@ -5298,9 +5729,17 @@ def test_lv_web_04_expl_01_visible_attention_and_gradcam_journey(
     monkeypatch.setattr(dino_explain, "attention_map", fake_attention)
     monkeypatch.setattr(gradcam_explain, "token_gradcam_map", fake_gradcam)
 
+    detector = tmp_path / "one-class-context"
+    (detector / "images").mkdir(parents=True)
+    (detector / "labels").mkdir()
+    Image.new("RGB", (80, 48), (40, 60, 80)).save(detector / "images" / "part.png")
+    (detector / "classes.txt").write_text("part\n", encoding="utf-8")
+    (detector / "labels" / "part.txt").write_text("0 0.3 0.5 0.25 0.5\n", encoding="utf-8")
+
     application = create_app(
-        model_catalog=lambda: ["fixture-model"],
+        model_catalog=lambda: ["dinov2_vits14"],
         model_loader=fixture_loader,
+        object_model_loader=lambda _model, **_policy: lambda image: np.asarray(image).mean(axis=(0, 1)).astype(np.float32) / 255.0,
         diagnostic_model_loader=diagnostic_loader,
     )
     server = server_thread = None
@@ -5328,18 +5767,49 @@ def test_lv_web_04_expl_01_visible_attention_and_gradcam_journey(
             page.get_by_role("button", name="Run analysis").click()
             expect(page.get_by_test_id("job-status")).to_contain_text("Completed", timeout=180_000)
             expect(page.get_by_test_id("embedding-point")).to_have_count(4)
-            page.get_by_test_id("embedding-point").nth(0).click()
-            page.get_by_test_id("open-diagnostics-reference").click()
+            points = page.get_by_test_id("embedding-point")
+            delayed_record = int(points.first.get_attribute("data-index"))
+            context_endpoint = "**/api/v1/diagnostic-references"
+            delayed_contexts = []
+            requested_records = []
+
+            def defer_first_context(route):
+                index = route.request.post_data_json["record_index"]
+                requested_records.append(index)
+                if index == delayed_record:
+                    delayed_contexts.append(route)
+                else:
+                    route.continue_()
+
+            page.route(context_endpoint, defer_first_context)
+            with page.expect_request(context_endpoint):
+                points.first.press("Enter")
+            inline = page.get_by_test_id("inline-diagnostics")
+            inline_summary = inline.locator(":scope > summary")
+            expect(inline).to_have_js_property("open", True)
+            expect(inline.get_by_text("Verifying the selected image…")).to_be_visible()
+            selected_point = points.nth(1)
+            selected_point.press("Enter")
+            original_filename = page.get_by_test_id("selected-image-name").inner_text()
+            expect(inline.get_by_test_id("diagnostic-reference-image")).to_have_text(original_filename)
+            with page.expect_response(lambda response: response.url.endswith("/api/v1/diagnostic-references") and response.request.post_data_json["record_index"] == delayed_record) as late_context:
+                delayed_contexts.pop().continue_()
+            late_context.value.finished()
+            page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+            expect(inline.get_by_test_id("diagnostic-reference-image")).to_have_text(original_filename)
+            assert requested_records == [delayed_record, int(selected_point.get_attribute("data-index"))]
+            page.unroute(context_endpoint, defer_first_context)
+            visualize = page.get_by_role("navigation", name="LV tools").get_by_role("button", name="Visualize", exact=True)
+            expect(visualize).to_have_attribute("aria-current", "page")
             expect(page.get_by_test_id("diagnostic-reference-status")).to_contain_text("Context current")
             expect(page.get_by_test_id("diagnostic-head-status")).to_contain_text("Head not prepared")
             expect(page.get_by_test_id("diagnostics-no-auto-inference")).to_be_visible()
+            method = page.get_by_test_id("diagnostic-method")
+            method.select_option("gradcam")
             expect(page.get_by_test_id("diagnostic-explain-run")).to_be_disabled()
-            assert not attention_calls and not gradcam_calls and not explanation_responses
-
-            page.get_by_test_id("diagnostic-head-build").click()
-            expect(page.get_by_test_id("diagnostic-head-status")).to_contain_text("Head ready: 224×224")
+            method.select_option("attention")
             expect(page.get_by_test_id("diagnostic-explain-run")).to_be_enabled()
-            assert not attention_calls and not gradcam_calls
+            assert not attention_calls and not gradcam_calls and not explanation_responses
 
             with page.expect_response(
                 lambda response: response.url.endswith("/explanations")
@@ -5349,13 +5819,34 @@ def test_lv_web_04_expl_01_visible_attention_and_gradcam_journey(
             attention_payload = attention_response.value.json()
             assert attention_payload["method"] == "attention"
             assert attention_payload["attention_method"] == "last_layer_head_mean"
+            assert attention_payload["predicted_class"] is None
             assert str(dataset) not in attention_response.value.text()
-            expect(page.get_by_test_id("diagnostic-evidence-grid")).to_be_visible()
+            expect(inline.get_by_test_id("diagnostic-evidence-grid")).to_be_visible()
             expect(page.get_by_test_id("diagnostic-evidence-grid").locator("span")).to_have_count(4)
             expect(page.get_by_test_id("diagnostic-explanation-result")).to_contain_text("not a defect mask")
+            expect(page.get_by_test_id("selected-image-name")).to_have_text(original_filename)
+            expect(selected_point).to_have_attribute("aria-pressed", "true")
             assert len(attention_calls) == 1
+            inline_summary.click()
+            expect(inline).to_have_js_property("open", False)
+            expect(inline.get_by_test_id("diagnostic-evidence-grid")).to_have_count(0)
 
-            page.get_by_test_id("diagnostic-method").select_option("gradcam")
+            page.get_by_test_id("open-diagnostics-reference").click()
+            expect(page.get_by_role("heading", name="Diagnostics reference", exact=True)).to_be_visible()
+            expect(page.get_by_test_id("diagnostic-evidence-grid")).to_be_visible()
+            expect(page.get_by_test_id("diagnostic-reference-image")).to_have_text(original_filename)
+            page.get_by_role("button", name="Return to Visualize", exact=True).click()
+            expect(inline).to_have_js_property("open", False)
+            inline_summary.click()
+            expect(inline.get_by_test_id("diagnostic-evidence-grid")).to_be_visible()
+            expect(selected_point).to_have_attribute("aria-pressed", "true")
+            assert len(attention_calls) == 1
+            page.get_by_test_id("open-diagnostics-reference").click()
+            method.select_option("gradcam")
+            expect(page.get_by_test_id("diagnostic-explain-run")).to_be_disabled()
+            page.get_by_test_id("diagnostic-head-build").click()
+            expect(page.get_by_test_id("diagnostic-head-status")).to_contain_text("Head ready: 224×224")
+            expect(page.get_by_test_id("diagnostic-explain-run")).to_be_enabled()
             page.get_by_test_id("diagnostic-target-class").select_option("banana")
             page.get_by_test_id("diagnostic-display-mode").select_option("signed")
             with page.expect_response(
@@ -5374,19 +5865,61 @@ def test_lv_web_04_expl_01_visible_attention_and_gradcam_journey(
             expect(page.get_by_test_id("diagnostic-faithfulness")).to_contain_text("supported")
             expect(page.get_by_test_id("diagnostic-model-input-image")).to_be_visible()
             expect(page.get_by_test_id("diagnostic-overlay-image")).to_have_js_property("naturalWidth", 64)
+            page.get_by_role("slider", name="Overlay opacity").press("End")
+            expect(page.get_by_test_id("diagnostic-overlay-strength")).to_have_css("opacity", "1")
+            page.get_by_role("checkbox", name="Show patch grid").check()
+            expect(page.get_by_test_id("diagnostic-preview-grid")).to_have_count(2)
             with page.expect_download() as png_download:
                 page.get_by_test_id("diagnostic-download-png").click()
             png_file = png_download.value.path()
-            assert png_file and Image.open(png_file).format == "PNG"
+            assert png_file
+            with Image.open(png_file) as downloaded_png:
+                assert downloaded_png.format == "PNG"
+                assert downloaded_png.convert("RGB").getpixel((32, 32)) == (255, 255, 255)
             with page.expect_download() as json_download:
                 page.get_by_test_id("diagnostic-download-json").click()
             json_file = json_download.value.path()
             assert json_file
             downloaded_metadata = json.loads(Path(json_file).read_text(encoding="utf-8"))
             assert downloaded_metadata["target_class"] == "banana"
-            assert "overlay_png_base64" not in downloaded_metadata
+            assert downloaded_metadata["overlay_opacity"] == 1 and downloaded_metadata["show_patch_grid"] is True
+            assert not any(key.endswith("_png_base64") for key in downloaded_metadata)
             assert str(dataset) not in Path(json_file).read_text(encoding="utf-8")
             assert len(gradcam_calls) == 1 and gradcam_calls[0][1] == "banana"
+
+            page.get_by_role("button", name="Visualize", exact=True).click()
+            page.get_by_test_id("analysis-mode").select_option("detector")
+            page.get_by_test_id("detector-unit").select_option("object")
+            page.get_by_label("Image folder", exact=True).fill(str(detector))
+            page.get_by_role("button", name="Add folder", exact=True).click()
+            page.get_by_test_id("visualize-object-policy").locator("summary").click()
+            page.get_by_label("Object crop resolution", exact=True).select_option("280")
+            page.get_by_role("button", name="Run analysis", exact=True).click()
+            expect(page.locator("#visualize-heading")).to_be_focused()
+            expect(page.get_by_test_id("job-status")).to_contain_text("Completed", timeout=30_000)
+            point = page.get_by_test_id("embedding-point")
+            expect(point).to_have_count(1)
+            point.focus()
+            expect(point).to_be_focused()
+            point.press("Enter")
+            expect(point).to_have_attribute("aria-pressed", "true")
+            expect(inline).to_have_js_property("open", True)
+            method.select_option("attention")
+            expect(page.get_by_test_id("diagnostic-resolution")).to_have_value("280")
+            scope = page.get_by_test_id("diagnostic-scope")
+            expect(scope).to_have_value("object_crop")
+            page.get_by_test_id("diagnostic-explain-run").click()
+            expect(page.get_by_test_id("diagnostic-model-input-image")).to_have_js_property("naturalWidth", 36)
+            assert attention_calls[-1].scope == "object_crop" and attention_calls[-1].target_res == 280
+            scope.select_option("whole_image")
+            expect(page.get_by_test_id("diagnostic-context-only")).to_be_visible()
+            expect(page.get_by_test_id("diagnostic-explanation-result")).to_have_count(0)
+            assert len(attention_calls) == 2
+            page.get_by_test_id("diagnostic-explain-run").click()
+            expect(page.get_by_test_id("diagnostic-model-input-image")).to_have_js_property("naturalWidth", 80)
+            assert attention_calls[-1].scope == "whole_image" and attention_calls[-1].crop_bbox_px is None
+            expect(page.get_by_test_id("selected-image-name")).to_have_text("part.png")
+            expect(page.get_by_test_id("embedding-point").first).to_have_attribute("aria-pressed", "true")
             browser.close()
     finally:
         if server is not None:
@@ -5602,16 +6135,13 @@ def test_lv_web_04_expl_01_visible_real_dinov2_attention_and_gradcam(
             expect(page.get_by_test_id("embedding-point")).to_have_count(4)
 
             page.get_by_test_id("embedding-point").nth(0).click()
+            page.get_by_test_id("selection-thumbnail").click()
             page.get_by_test_id("open-diagnostics-reference").click()
             expect(page.get_by_test_id("diagnostic-reference-status")).to_contain_text(
                 "Context current"
             )
             expect(page.get_by_test_id("diagnostics-no-auto-inference")).to_be_visible()
-            expect(page.get_by_test_id("diagnostic-explain-run")).to_be_disabled()
-            page.get_by_test_id("diagnostic-head-build").click()
-            expect(page.get_by_test_id("diagnostic-head-status")).to_contain_text(
-                "Head ready: 224×224", timeout=180_000
-            )
+            expect(page.get_by_test_id("diagnostic-explain-run")).to_be_enabled()
 
             with page.expect_response(
                 lambda response: response.url.endswith("/explanations")
@@ -5621,6 +6151,7 @@ def test_lv_web_04_expl_01_visible_real_dinov2_attention_and_gradcam(
                 page.get_by_test_id("diagnostic-explain-run").click()
             attention_payload = attention_response.value.json()
             assert attention_payload["method"] == "attention"
+            assert attention_payload["predicted_class"] is None
             assert attention_payload["grid"] == [16, 16]
             assert np.isfinite(
                 np.asarray(attention_payload["display_scores"], dtype=np.float32)
@@ -5632,6 +6163,11 @@ def test_lv_web_04_expl_01_visible_real_dinov2_attention_and_gradcam(
             ).to_have_count(256)
 
             page.get_by_test_id("diagnostic-method").select_option("gradcam")
+            expect(page.get_by_test_id("diagnostic-explain-run")).to_be_disabled()
+            page.get_by_test_id("diagnostic-head-build").click()
+            expect(page.get_by_test_id("diagnostic-head-status")).to_contain_text(
+                "Head ready: 224×224", timeout=180_000
+            )
             page.get_by_test_id("diagnostic-target-class").select_option("banana")
             page.get_by_test_id("diagnostic-display-mode").select_option("signed")
             with page.expect_response(
@@ -5684,7 +6220,7 @@ def test_lv_web_04_expl_01_visible_real_dinov2_attention_and_gradcam(
 def test_lv_web_05_case_01_visible_case_intake_source_navigation_and_region_review(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
-    """Visible React intake, source identity, prediction import, review and case reopen."""
+    """Visible intake, source-scoped ROI drawing, prediction import, review and reopen."""
     if not (ROOT / "web" / "dist" / "index.html").is_file():
         pytest.skip("build the web workspace with npm run build before running this E2E")
 
@@ -5777,6 +6313,60 @@ def test_lv_web_05_case_01_visible_case_intake_source_navigation_and_region_revi
             expect(page.locator("[data-testid^='fp-region-tab-']").nth(0)).to_contain_text("確認此區域正常")
             expect(page.locator("[data-testid^='fp-region-tab-']").nth(1)).to_contain_text("確認此區域有瑕疵")
 
+            coordinates = [page.get_by_label(f"ROI {name}", exact=True) for name in ("x1", "y1", "x2", "y2")]
+            region_name = page.get_by_label("預測類別／爭議名稱")
+            region_score = page.get_by_label("預測分數（未知可留空）")
+            screenshot_tab = page.get_by_test_id(f"fp-source-{screenshot_source['id']}")
+            original_tab = page.get_by_test_id(f"fp-source-{original_source['id']}")
+            stage = page.locator(".fp-image-stage")
+            page.get_by_role("button", name="在影像上框選 ROI").click()
+
+            def draw_region(expected_coordinates):
+                stage.evaluate("element => element.scrollIntoView({block: 'center'})")
+                bounds = stage.bounding_box()
+                assert bounds is not None
+                x1, y1, x2, y2 = expected_coordinates
+                page.mouse.move(bounds["x"] + x1 * bounds["width"], bounds["y"] + y1 * bounds["height"])
+                page.mouse.down()
+                page.mouse.move(bounds["x"] + x2 * bounds["width"], bounds["y"] + y2 * bounds["height"], steps=6)
+                page.mouse.up()
+                expect(page.get_by_test_id("fp-drawn-region-roi")).to_be_visible()
+                values = [coordinate.input_value() for coordinate in coordinates]
+                assert [float(value) for value in values] == pytest.approx(expected_coordinates, abs=0.02)
+                return values
+
+            screenshot_roi = draw_region([0.15, 0.25, 0.55, 0.65])
+            region_name.fill("印在截圖上的反光")
+            region_score.fill("0.32")
+            original_tab.click()
+            expect(page.get_by_test_id("fp-source-image")).to_have_js_property("naturalWidth", 120)
+            expect(page.get_by_test_id("fp-drawn-region-roi")).to_have_count(0)
+            expect(region_name).to_have_value("")
+            expect(region_score).to_have_value("")
+            assert [coordinate.input_value() for coordinate in coordinates] == ["0", "0", "1", "1"]
+            original_roi = draw_region([0.30, 0.20, 0.80, 0.55])
+            coordinates[2].fill("0.78")
+            original_roi[2] = "0.78"
+            region_name.fill("原圖區域")
+
+            screenshot_tab.click()
+            expect(page.get_by_test_id("fp-source-image")).to_have_js_property("naturalWidth", 80)
+            expect(page.get_by_test_id("fp-drawn-region-roi")).to_be_visible()
+            expect(region_name).to_have_value("印在截圖上的反光")
+            expect(region_score).to_have_value("0.32")
+            assert [coordinate.input_value() for coordinate in coordinates] == screenshot_roi
+            original_tab.click()
+            expect(region_name).to_have_value("原圖區域")
+            assert [coordinate.input_value() for coordinate in coordinates] == original_roi
+
+            with page.expect_response(lambda response: response.request.method == "POST"
+                                      and response.url.endswith("/regions") and response.ok) as region_response:
+                page.get_by_role("button", name="加入爭議區域", exact=True).click()
+            added_region = region_response.value.json()
+            expect(page.get_by_test_id("fp-region-count")).to_have_text("3 個區域")
+            expect(region_name).to_have_value("")
+            assert [coordinate.input_value() for coordinate in coordinates] == ["0", "0", "1", "1"]
+
             page.get_by_role("button", name="＋ 建立案件").click()
             page.get_by_label("案件名稱（可留空）").fill("Second report")
             page.get_by_label("建立案件圖片").set_input_files(str(original_path))
@@ -5787,12 +6377,20 @@ def test_lv_web_05_case_01_visible_case_intake_source_navigation_and_region_revi
             created_cases.append(second_created_response.value.json())
             expect(page.get_by_test_id("fp-case-title-readback")).to_have_text("Second report")
             assert len(created_cases) == 2
+            expect(region_name).to_have_value("")
+            assert [coordinate.input_value() for coordinate in coordinates] == ["0", "0", "1", "1"]
 
             page.get_by_test_id(f"fp-open-case-{case_id}").click()
             expect(page.get_by_test_id("fp-case-title-readback")).to_have_text("Reflective surface report")
             expect(page.locator("[data-testid^='fp-region-tab-']").nth(0)).to_contain_text("確認此區域正常")
             page.locator("[data-testid^='fp-region-tab-']").nth(1).click()
             expect(page.get_by_test_id("fp-review-verdict")).to_have_value("defect")
+            reopened = page.request.get(f"{base_url}/api/v1/fp-cases/{case_id}").json()
+            stored = next(item for item in reopened["items"] if item["id"] == added_region["item_id"])
+            assert stored["source_id"] == original_source["id"]
+            assert stored["roi"] == [float(value) for value in original_roi]
+            expect(region_name).to_have_value("印在截圖上的反光")
+            assert [coordinate.input_value() for coordinate in coordinates] == screenshot_roi
             assert not page.get_by_test_id("fp-case-error").count()
             browser.close()
     finally:
@@ -6707,6 +7305,7 @@ def test_lv_web_06_bank_01_real_dinov2_normal_bank_build(
             bundle_id = application.state.current_anomaly_model_id
             react_model_dir = tmp_path / "cache" / "react_anomaly_models" / bundle_id
 
+            page.get_by_test_id("anomaly-step-apply").click()
             page.get_by_test_id("anomaly-target-folders").fill(str(target_root))
             page.get_by_test_id("anomaly-score").click()
             expect(page.get_by_test_id("anomaly-run-summary")).to_contain_text("16", timeout=300000)
@@ -7276,13 +7875,13 @@ def test_lv_web_06_bank_01_real_dinov2_normal_bank_build(
                         ".st-key-anomaly_prelabel_min_conf",
                     ).get_by_role("slider")
                     assert slider.count() == 1, f"{case_id}: expected one min-confidence slider"
-                    current = float(slider.get_attribute("aria-valuenow"))
-                    steps = round((min_conf - current) / 0.05)
-                    key = "ArrowRight" if steps > 0 else "ArrowLeft"
-                    for _ in range(abs(steps)):
-                        slider.press(key)
-                    wait_idle(legacy_page)
-                    _open_prelabel(legacy_page)
+                    for _ in range(24):
+                        current = float(slider.get_attribute("aria-valuenow"))
+                        if abs(min_conf - current) < 1e-5:
+                            break
+                        slider.press("ArrowRight" if current < min_conf else "ArrowLeft")
+                        wait_idle(legacy_page)
+                        _open_prelabel(legacy_page)
                     assert float(slider.get_attribute("aria-valuenow")) == pytest.approx(
                         min_conf, abs=1e-5,
                     )
@@ -7338,7 +7937,9 @@ def test_lv_web_06_bank_01_real_dinov2_normal_bank_build(
                     _open_prelabel(legacy_page)
                     legacy_page.locator('.st-key-anomaly_prelabel_export_btn button').click()
                     legacy_page.wait_for_function(
-                        "() => (document.querySelector('[data-testid=\"stMain\"]')?.innerText || '').includes('預標匯出完成')",
+                        """output => [...document.querySelectorAll('[data-testid="stMain"] [data-testid="stAlert"]')]
+                            .some(alert => alert.innerText.includes('預標匯出完成') && alert.innerText.includes(output))""",
+                        arg=str(case_output.resolve()),
                         timeout=60000,
                     )
                     wait_idle(legacy_page)
@@ -7354,7 +7955,7 @@ def test_lv_web_06_bank_01_real_dinov2_normal_bank_build(
                     }, ensure_ascii=False)
                     expect(legacy_page.locator('[data-testid="stException"]')).to_have_count(0)
 
-                for case_id, min_conf, target_classes in prelabel_cases:
+                for case_id, min_conf, target_classes in sorted(prelabel_cases, key=lambda case: case[1]):
                     run_legacy_prelabel_case(case_id, min_conf, target_classes)
 
                 assert source_hashes == {
@@ -7376,7 +7977,7 @@ def test_lv_web_06_bank_01_real_dinov2_normal_bank_build(
 def test_lv_web_06_review_01_visible_anomaly_candidate_cart_exports_original_image(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
-    """React sends a scored object to curation and ZIP exports the untouched source image."""
+    """The anomaly steps retain state, and the full candidate list can be exported on the review page."""
     if not (ROOT / "web" / "dist" / "index.html").is_file():
         pytest.skip("build the web workspace with npm run build before running this E2E")
 
@@ -7389,27 +7990,32 @@ def test_lv_web_06_review_01_visible_anomaly_candidate_cart_exports_original_ima
     training.mkdir()
     target = tmp_path / "target"
     (target / "images").mkdir(parents=True)
-    source_image = target / "images" / "panel.png"
-    Image.new("RGB", (128, 96), (145, 80, 55)).save(source_image)
-    source_bytes = source_image.read_bytes()
-    source_sha256 = hashlib.sha256(source_bytes).hexdigest()
+    sources = [target / "images" / f"panel-{index:02}.png" for index in range(45)]
+    for index, path in enumerate(sources):
+        Image.new("RGB", (128, 96), (145, 80, index)).save(path)
+    source_bytes = {path.name: path.read_bytes() for path in sources}
+    outside_cart = tmp_path / "manual.png"
+    Image.new("RGB", (24, 24), "green").save(outside_cart)
 
     def score_candidate(request: dict, bundle: dict, *, progress=None) -> dict:
         if progress:
             progress(90, 100, "Fixture anomaly candidate ready")
         return {
             "records": [{
-                "image_path": str(source_image),
+                "image_path": str(path),
                 "bbox": [0.25, 0.2, 0.75, 0.8],
                 "label": "part",
                 "split": "test",
                 "obj_index": 0,
+            } for path in sources] + [{
+                "image_path": str(sources[0]), "bbox": [0.5, 0.5, 0.3, 0.3],
+                "label": "part", "split": "test", "obj_index": 1,
             }],
-            "scores": np.asarray([0.95], dtype=np.float64),
-            "labels": np.asarray(["bad"], dtype=object),
-            "ranking": [0],
+            "scores": np.asarray([*np.linspace(0.95, 0.45, len(sources)), 0.6]),
+            "labels": np.asarray(["bad"] * 43 + ["good"] * 2 + ["bad"], dtype=object),
+            "ranking": [*range(31), 45, *range(31, 45)],
             "threshold": 0.5,
-            "n_bad": 1,
+            "n_bad": 44,
             "auroc": None,
             "score_mode": "patch",
             "model_id": bundle["meta"]["model"],
@@ -7431,6 +8037,10 @@ def test_lv_web_06_review_01_visible_anomaly_candidate_cart_exports_original_ima
         anomaly_model_builder=_fixture_anomaly_model_builder,
         anomaly_scorer=score_candidate,
     )
+    application.state.curation_store.add([{
+        "path": str(outside_cart), "filename": outside_cart.name, "source": "manual",
+        "level": "image", "split": "test", "label": "manual",
+    }])
     server, server_thread, base_url = _start_api(application)
     try:
         with sync_playwright() as playwright:
@@ -7440,36 +8050,121 @@ def test_lv_web_06_review_01_visible_anomaly_candidate_cart_exports_original_ima
             page.goto(base_url, wait_until="networkidle")
             page.get_by_role("button", name=re.compile(r"^More tools")).click()
             page.get_by_test_id("open-anomaly-bank").click()
+            build = page.get_by_test_id("anomaly-step-build")
+            apply = page.get_by_test_id("anomaly-step-apply")
+            sample = page.get_by_test_id("anomaly-step-sample")
+            expect(build).to_have_attribute("aria-current", "step")
+            expect(page.get_by_test_id("anomaly-score-workspace")).to_be_hidden()
+            apply.click()
+            expect(page.get_by_text("請先在「建模／載入模型」建立或載入模型。", exact=True)).to_be_visible()
+            expect(page.get_by_test_id("anomaly-target-folders")).to_have_count(0)
+            sample.click()
+            expect(page.get_by_text("請先建立或載入模型，再套用偵測。", exact=True)).to_be_visible()
+            build.click()
             page.get_by_test_id("anomaly-train-folders").fill(str(training))
             page.get_by_test_id("anomaly-build").click()
             expect(page.get_by_test_id("anomaly-model-status")).to_contain_text("模型已建立")
 
+            apply.click()
+            expect(page.get_by_test_id("anomaly-train-folders")).to_be_hidden()
             page.get_by_test_id("anomaly-target-folders").fill(str(target))
             page.get_by_test_id("anomaly-score").click()
             expect(page.get_by_test_id("anomaly-review-workspace")).to_be_visible()
             candidate = page.get_by_test_id("anomaly-object-0")
             expect(candidate).to_be_visible()
-            candidate.get_by_label("選取 panel.png 物件 1 加入策展清單").check()
+            expect(page.get_by_test_id("anomaly-export-originals")).to_be_disabled()
+            candidate.get_by_label("選取 panel-00.png 物件 1 加入策展清單").check()
             page.get_by_test_id("anomaly-add-selected-curation").click()
-            expect(page.get_by_test_id("anomaly-notice")).to_contain_text("已加入策展清單 1 個原圖候選")
-            expect(page.get_by_test_id("open-curation")).to_contain_text("Curation (1)")
+            expect(page.get_by_test_id("anomaly-notice")).to_contain_text("Added 1 original-image candidates")
 
-            page.get_by_test_id("open-curation").click()
-            expect(page.get_by_test_id("curation-item")).to_contain_text("panel.png")
+            sample.click()
+            expect(page.get_by_test_id("anomaly-interactive-sampling")).to_be_visible()
+            expect(page.get_by_test_id("anomaly-review-workspace")).to_be_hidden()
+            apply.click()
+            expect(page.get_by_test_id("anomaly-target-folders")).to_have_value(str(target))
+            expect(page.get_by_test_id("anomaly-object-42")).to_have_count(0)
+            page.get_by_test_id("anomaly-add-all-bad").click()
+            expect(page.get_by_test_id("anomaly-notice")).to_contain_text("Added 43 original-image candidates")
+            expect(page.get_by_test_id("open-curation")).to_contain_text("Curation (45)")
+            expect(page.get_by_test_id("anomaly-export-originals")).to_contain_text("(43)")
+
             with page.expect_download() as download:
-                page.get_by_test_id("curation-export-zip").click()
+                page.get_by_test_id("anomaly-export-originals").click()
+            assert download.value.suggested_filename == "anomaly_subset.zip"
             with zipfile.ZipFile(download.value.path()) as archive:
-                exported = [name for name in archive.namelist() if name.lower().endswith(".png")]
-                assert len(exported) == 1
-                exported_bytes = archive.read(exported[0])
-            assert hashlib.sha256(exported_bytes).hexdigest() == source_sha256
-            with Image.open(BytesIO(exported_bytes)) as image:
-                assert image.size == (128, 96)
-            assert source_image.read_bytes() == source_bytes
+                exported = {Path(name).name: archive.read(name) for name in archive.namelist() if name.endswith(".png")}
+            assert exported == {path.name: source_bytes[path.name] for path in sources[:43]}
+            assert {path.name: path.read_bytes() for path in sources} == source_bytes
+
+            page.get_by_test_id("anomaly-add-all-bad").click()
+            expect(page.get_by_test_id("anomaly-notice")).to_contain_text("Skipped 44 duplicates")
+            assert page.request.get(base_url + "/api/v1/curation/items").json()["total"] == 45
             browser.close()
     finally:
         server.should_exit = True
         server_thread.join(timeout=10)
+
+
+@pytest.mark.react_default_locale
+def test_anomaly_class_file_and_whole_image_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from playwright.sync_api import expect, sync_playwright
+    from react_anomaly import MissingYoloTrainingObjects
+
+    if not (ROOT / "web" / "dist" / "index.html").is_file():
+        pytest.skip("build the web workspace with npm run build before running this E2E")
+    monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cache"))
+    training = tmp_path / "training"
+    training.mkdir()
+    Image.new("RGB", (24, 24), "green").save(training / "source.png")
+
+    def build_fixture(request, *, progress=None):
+        if request["object_source"] == "yolo":
+            raise MissingYoloTrainingObjects("找不到可用的 YOLO 標註框。可改用整張影像建立模型。")
+        result = _fixture_anomaly_model_builder(request, progress=progress)
+        result["meta"]["object_source"] = request["object_source"]
+        return result
+
+    application = create_app(model_catalog=lambda: ["fixture-model"], anomaly_model_builder=build_fixture)
+    server, thread, base_url = _start_api(application)
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 1440, "height": 1000})
+            page.goto(base_url)
+            page.get_by_role("button", name="功能地圖").click()
+            page.get_by_test_id("open-anomaly-bank").click()
+            page.get_by_test_id("anomaly-train-folders").fill(str(training))
+            page.get_by_test_id("anomaly-score-mode").select_option("object")
+            expect(page.get_by_test_id("anomaly-resolution")).to_have_count(0)
+            page.get_by_test_id("anomaly-score-mode").select_option("patch")
+            expect(page.get_by_test_id("anomaly-resolution")).to_have_value("224")
+            page.get_by_test_id("anomaly-label-semantic").select_option("defect")
+            expect(page.get_by_label("分類頭最小樣本數")).to_be_hidden()
+            class_source = page.get_by_test_id("anomaly-class-source")
+            expect(class_source.locator("input[type=file]")).to_be_hidden()
+            class_source.locator("summary").click()
+            class_source.get_by_label("瑕疵偵測手動類別").fill("手動備用")
+            class_source.locator("input[type=file]").set_input_files({
+                "name": "classes.txt", "mimeType": "text/plain", "buffer": "刮痕\n污漬\n".encode(),
+            })
+            expect(class_source.get_by_role("button", name="清除 classes.txt")).to_be_visible()
+            endpoint = "**/api/v1/anomaly/models/jobs"
+            with page.expect_request(endpoint) as yolo:
+                page.get_by_test_id("anomaly-build").click()
+            assert yolo.value.post_data_json["class_names"] == ["刮痕", "污漬"]
+            expect(page.get_by_test_id("anomaly-error")).to_contain_text("找不到可用的 YOLO 標註框")
+            with page.expect_request(endpoint) as whole_image:
+                page.get_by_test_id("anomaly-retry-whole-image").click()
+            inputs = whole_image.value.post_data_json
+            assert inputs["object_source"] == "whole_image" and inputs["label_semantic"] == "object"
+            assert inputs["class_names"] == [] and inputs["train_folders"] == [str(training)]
+            expect(page.get_by_test_id("anomaly-model-status")).to_contain_text("模型已建立")
+            expect(page.get_by_test_id("anomaly-label-semantic")).to_have_count(0)
+            expect(page.get_by_test_id("anomaly-error")).to_have_count(0)
+            browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
 
 
 def test_visible_anomaly_score_charts_use_worker_vectors_and_reviewed_costs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -7515,6 +8210,7 @@ def test_visible_anomaly_score_charts_use_worker_vectors_and_reviewed_costs(tmp_
             page.get_by_test_id("anomaly-train-folders").fill(str(tmp_path))
             page.get_by_test_id("anomaly-build").click()
             expect(page.get_by_test_id("anomaly-model-status")).to_contain_text("模型已建立", timeout=30_000)
+            page.get_by_test_id("anomaly-step-apply").click()
             page.get_by_test_id("anomaly-target-folders").fill(str(tmp_path))
             with page.expect_response(lambda response: "/projection?" in response.url and response.ok) as projection_call:
                 page.get_by_test_id("anomaly-score").click()
@@ -7593,6 +8289,185 @@ def test_visible_anomaly_score_charts_use_worker_vectors_and_reviewed_costs(tmp_
     finally:
         server.should_exit = True
         thread.join(timeout=10)
+
+
+def test_anomaly_patch_predictions_keep_scoring_scope_through_visualize_and_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    """A rejected rescore and an in-flight unrelated analysis preserve the valid handoff and review scope."""
+    if not (ROOT / "web" / "dist" / "index.html").is_file():
+        pytest.skip("build the web workspace with npm run build before running this E2E")
+
+    from playwright.sync_api import expect, sync_playwright
+    import anomaly_score
+    import patch_features
+    import react_web_shell
+
+    original, scored = tmp_path / "previous-dataset", tmp_path / "scored-dataset"
+    for root in [original, scored]:
+        (root / "images").mkdir(parents=True)
+        (root / "labels").mkdir()
+        (root / "classes.txt").write_text("defect\n", encoding="utf-8")
+        for index, color in enumerate([(17, 89, 120), (90, 45, 56), (92, 75, 29)]):
+            Image.new("RGB", (64, 64), color).save(root / "images" / f"panel-{index}.png")
+            (root / "labels" / f"panel-{index}.txt").write_text("0 0.5 0.5 0.7 0.7\n", encoding="utf-8")
+    source_hashes = {path: hashlib.sha256(path.read_bytes()).hexdigest()
+                     for root in [original, scored] for path in root.rglob("*") if path.is_file()}
+    monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("NATIVEAPP_APP_ID", "visuallatent")
+
+    def resolve_grant(grant_id, app_id):
+        assert app_id == "visuallatent"
+        if grant_id == "hostgrant_expired":
+            raise react_web_shell._folder_permission_error(403, "FOLDER_GRANT_REJECTED", "Fixture grant expired.")
+        return {"hostgrant_original": original, "hostgrant_scored": scored}[grant_id].resolve()
+
+    monkeypatch.setattr(react_web_shell, "_resolve_nativeapp_folder_grant", resolve_grant)
+    monkeypatch.setattr(patch_features, "embed_objects_patch", lambda records, **_: [
+        {"feats": np.ones((2, 3)), "grid": (1, 2)} for _ in records
+    ])
+    monkeypatch.setattr(anomaly_score, "score_object", lambda *_: (0.9, np.asarray([[0.1, 0.9]])))
+
+    def score_fixture(request, bundle, **_):
+        assert request["target_folders"] == [str(scored.resolve())]
+        return {
+            "records": [{"image_path": str(path), "bbox": [0.5, 0.5, 0.7, 0.7], "label": "defect",
+                         "split": scored.name, "obj_index": 0} for path in sorted((scored / "images").glob("*.png"))],
+            "obj_emb": np.asarray([[1, 0], [0, 1], [1, 1]], dtype=np.float32),
+            "scores": np.asarray([0.2, 0.7, 0.9]), "labels": ["good", "bad", "bad"], "ranking": [2, 1, 0],
+            "threshold": 0.5, "n_bad": 2, "auroc": None, "score_mode": "patch", "object_source": "yolo",
+            "model_id": bundle["meta"]["model"], "model_meta": bundle["meta"], "model_bank_sha256": "a" * 64,
+            "bank": object(), "confirmed": {}, "contamination": request["contamination"], "created_at": 1_798_000_000.0,
+        }
+
+    application = create_app(model_catalog=lambda: ["fixture-model"], model_loader=_worker_fixture_model,
+                             anomaly_model_builder=_fixture_anomaly_model_builder, anomaly_scorer=score_fixture)
+    server, thread, base_url = _start_api(application)
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 1440, "height": 1000})
+            page.add_init_script("window.cimHost = { chooseFile: async () => window.testChosenFolder };")
+            page.goto(base_url, wait_until="networkidle")
+
+            def choose_grant(grant_id, display_name, button):
+                page.evaluate("choice => { window.testChosenFolder = choice; }", {
+                    "grant_id": grant_id, "display_name": display_name,
+                })
+                page.get_by_role("button", name=button, exact=True).click()
+
+            def open_anomaly():
+                page.get_by_role("button", name=re.compile(r"^More tools")).click()
+                page.get_by_test_id("open-anomaly-bank").click()
+
+            def run_visualize(grant_id):
+                def finished(response):
+                    return re.search(r"/api/v1/jobs/[a-f0-9]+$", response.url) and response.ok and response.json()["state"] in {
+                        "completed", "failed", "cancelled",
+                    }
+
+                with page.expect_response(finished, timeout=30_000) as status:
+                    with page.expect_response("**/api/v1/visualize/jobs") as submission:
+                        page.get_by_role("button", name="Run analysis", exact=True).click()
+                    assert submission.value.ok, submission.value.text()
+                    data = submission.value.request.post_data_json
+                    assert data["folder_grant_ids"] == [grant_id]
+                    assert data["folders"] == [f"@nativeapp-folder:{grant_id}"]
+                status_data = status.value.json()
+                assert status_data["state"] == "completed", status_data
+                expect(page.get_by_test_id("job-status")).to_contain_text("Completed")
+                expect(page.get_by_test_id("embedding-point")).to_have_count(3)
+                return status_data["run_id"]
+
+            page.get_by_test_id("analysis-mode").select_option("detector")
+            page.get_by_test_id("detector-unit").select_option("image")
+            choose_grant("hostgrant_original", "Original fixture", "Choose folder from device")
+            expect(page.get_by_role("list", name="Selected folders")).to_contain_text("Original fixture")
+            page.get_by_test_id("model-choice-fixture-model").check()
+            page.get_by_label("Supervised UMAP").uncheck()
+            page.get_by_label("PCA").check()
+            original_run_id = run_visualize("hostgrant_original")
+
+            open_anomaly()
+            choose_grant("hostgrant_scored", "Scored fixture", "選擇訓練／參考資料夾")
+            page.get_by_test_id("anomaly-build").click()
+            expect(page.get_by_test_id("anomaly-model-status")).to_contain_text("模型已建立", timeout=30_000)
+            page.get_by_test_id("anomaly-step-apply").click()
+            choose_grant("hostgrant_scored", "Scored fixture", "選擇目標資料夾")
+            page.get_by_test_id("anomaly-score").click()
+            expect(page.get_by_test_id("anomaly-run-summary")).to_be_visible(timeout=30_000)
+            previous_review = page.get_by_test_id("anomaly-object-0").get_by_label("panel-0.png 人工確認")
+            previous_review.select_option("bad")
+            choose_grant("hostgrant_expired", "Expired fixture", "選擇目標資料夾")
+            expect(page.get_by_test_id("anomaly-notice")).to_contain_text("Expired fixture")
+            with page.expect_response(lambda response: response.url.endswith("/anomaly/score-jobs") and response.status == 403):
+                page.get_by_test_id("anomaly-score").click()
+            expect(page.get_by_test_id("anomaly-error")).to_contain_text("Fixture grant expired.")
+            expect(page.get_by_test_id("anomaly-notice")).to_have_text("Showing the last completed scoring result.")
+            expect(page.get_by_test_id("anomaly-run-summary")).to_be_visible()
+            expect(previous_review).to_have_value("bad")
+
+            patch_predictions = page.get_by_test_id("anomaly-patch-predictions")
+            patch_predictions.locator("summary").click()
+            patch_predictions.get_by_role("button", name="Generate predictions", exact=True).click()
+            expect(patch_predictions.get_by_test_id("anomaly-patch-to-visualize")).to_be_visible(timeout=15_000)
+
+            page.get_by_role("button", name="Visualize", exact=True).click()
+            active_job_status = re.compile(r"/api/v1/jobs/[a-f0-9]+$")
+            held_status = []
+            page.route(active_job_status, lambda route: held_status.append(route))
+            with page.expect_request(active_job_status):
+                page.get_by_role("button", name="Run analysis", exact=True).click()
+            open_anomaly()
+            patch_predictions.get_by_test_id("anomaly-patch-to-visualize").click(timeout=15_000)
+            expect(page.get_by_test_id("analysis-mode")).to_have_value("detector")
+            prediction_folder = page.locator("#prediction-folder")
+            expect(prediction_folder).to_have_value(re.compile(r"^lv-anomaly-predictions:[a-f0-9]+$"))
+            token = prediction_folder.input_value()
+            folders = page.get_by_role("list", name="Selected folders").get_by_role("listitem")
+            expect(folders).to_have_count(1)
+            expect(folders).to_contain_text("Scored fixture")
+            expect(page.get_by_test_id("embedding-point")).to_have_count(0)
+            expect(page.get_by_role("button", name="預測挖錯", exact=True)).to_have_count(0)
+            stale = page.request.post(f"{base_url}/api/v1/runs/{original_run_id}/prediction-mining", data={
+                "prediction_folder": token, "iou": 0.5, "low_conf": 0.5,
+            })
+            assert stale.status == 422 and "請用產生此預標時的目標資料夾進行 Visualize 分析" in stale.text()
+
+            expect(page.get_by_role("button", name="Analysis running", exact=True)).to_be_disabled()
+            expect(page.get_by_role("button", name="Cancel analysis", exact=True)).to_be_enabled()
+            assert len(held_status) == 1
+            held_status[0].continue_()
+            page.unroute(active_job_status)
+            expect(page.get_by_role("button", name="Run analysis", exact=True)).to_be_enabled(timeout=30_000)
+            expect(page.get_by_test_id("embedding-point")).to_have_count(0)
+            scoped_run_id = run_visualize("hostgrant_scored")
+            assert scoped_run_id != original_run_id
+            page.get_by_role("button", name="預測挖錯", exact=True).click()
+            with page.expect_response(f"**/runs/{scoped_run_id}/prediction-mining") as mining:
+                page.get_by_role("button", name="比對標註與預測", exact=True).click()
+            assert mining.value.ok
+            review = mining.value.json()
+            assert review["scanned"] == review["compared"] == 3
+            assert review["totals"]["fn"] == review["totals"]["fp"] == 3
+            expect(page.get_by_role("button", name="漏抓（3）", exact=True)).to_be_visible()
+            page.locator(".visualize-review-thumbnails").get_by_role("button", name=re.compile(r"^panel-0.png")).click()
+            expect(page.get_by_alt_text("原圖與標註、預測框")).to_have_js_property("naturalWidth", 64)
+            page.get_by_role("button", name="開啟原圖詳情", exact=True).click()
+            expect(page.get_by_test_id("selected-image-name")).to_have_text("panel-0.png")
+
+            open_anomaly()
+            patch_predictions.get_by_test_id("anomaly-patch-to-visualize").click()
+            expect(prediction_folder).to_have_value(token)
+            expect(page.get_by_test_id("embedding-point")).to_have_count(3)
+            expect(page.get_by_test_id("selected-image-name")).to_have_text("panel-0.png")
+            browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+
+    assert source_hashes == {path: hashlib.sha256(path.read_bytes()).hexdigest()
+                             for root in [original, scored] for path in root.rglob("*") if path.is_file()}
 
 
 def test_lv_web_10_prelabel_01_visible_preview_safe_export_and_no_head_message(
@@ -7705,15 +8580,18 @@ def test_lv_web_10_prelabel_01_visible_preview_safe_export_and_no_head_message(
             # No classification head: friendly message and no export control.
             page.get_by_test_id("anomaly-build").click()
             expect(page.get_by_test_id("anomaly-model-status")).to_contain_text("只做異常偵測")
+            page.get_by_test_id("anomaly-step-apply").click()
             page.get_by_test_id("anomaly-target-folders").fill(str(target))
             page.get_by_test_id("anomaly-score").click()
             expect(page.get_by_test_id("anomaly-prelabel-unavailable")).to_contain_text("沒有瑕疵分類頭")
             expect(page.get_by_test_id("anomaly-prelabel-export")).to_have_count(0)
 
             # A defect head enables M11 preview and safe export.
+            page.get_by_test_id("anomaly-step-build").click()
             page.get_by_test_id("anomaly-label-semantic").select_option("defect")
             page.get_by_test_id("anomaly-build").click()
             expect(page.get_by_test_id("anomaly-model-status")).to_contain_text("能分辨瑕疵種類")
+            page.get_by_test_id("anomaly-step-apply").click()
             page.get_by_test_id("anomaly-score").click()
             expect(page.get_by_test_id("anomaly-prelabel-workspace")).to_be_visible()
             page.get_by_label("預標類別 stain").uncheck()
@@ -7730,6 +8608,12 @@ def test_lv_web_10_prelabel_01_visible_preview_safe_export_and_no_head_message(
                 "document.querySelector('[data-testid=\"anomaly-prelabel-item-0\"] img')?.naturalWidth > 0",
                 timeout=15000,
             )
+            from object_eval import dataset_cache_dir
+
+            page.get_by_test_id("anomaly-prelabel-export").click()
+            expect(page.get_by_test_id("anomaly-notice")).to_contain_text("至應用程式快取")
+            cached_output = dataset_cache_dir(target, "prelabel_out")
+            assert (cached_output / "labels" / "panel.txt").is_file()
             page.get_by_test_id("anomaly-prelabel-output-dir").fill(str(output))
             page.get_by_test_id("anomaly-prelabel-export").click()
             expect(page.get_by_test_id("anomaly-notice")).to_contain_text("預標匯出完成")
@@ -7817,6 +8701,7 @@ def test_lv_web_07_scan_01_visible_reviews_and_appends_fewshot_candidates(
             expect(page.get_by_test_id("fewshot-bank-summary")).to_contain_text("3 個樣本", timeout=60_000)
             bank_id = page.get_by_test_id("fewshot-bank-id").input_value()
 
+            page.get_by_test_id("fewshot-step-scan").click()
             page.get_by_test_id("fewshot-target-folders").fill(str(target_root))
             page.get_by_test_id("fewshot-theta").fill("0.9")
             page.get_by_test_id("fewshot-scan").click()
@@ -7980,6 +8865,7 @@ def test_lv_web_07_scan_01_real_dinov2_visible_reviews_and_appends_candidates(
             page.get_by_test_id("fewshot-reload-bank").click()
             expect(page.get_by_test_id("fewshot-notice")).to_contain_text("重新讀回", timeout=15_000)
             expect(page.get_by_test_id("fewshot-bank-summary")).to_contain_text("D=384")
+            page.get_by_test_id("fewshot-step-scan").click()
             page.get_by_test_id("fewshot-target-folders").fill(str(target_root))
             page.get_by_test_id("fewshot-theta").fill("0.95")
             page.get_by_test_id("fewshot-scan").click()
@@ -8020,9 +8906,11 @@ def test_lv_web_07_scan_01_real_dinov2_visible_reviews_and_appends_candidates(
             expect(page.get_by_test_id("fewshot-bank-summary")).to_contain_text("4 個樣本", timeout=30_000)
             assert add_responses and add_responses[-1]["sample_bank"]["sample_count"] == 4
             assert add_responses[-1]["sample_bank"]["feature_dimension"] == 384
+            page.get_by_test_id("fewshot-step-samples").click()
             page.get_by_test_id("fewshot-reload-bank").click()
             expect(page.get_by_test_id("fewshot-notice")).to_contain_text("重新讀回", timeout=15_000)
             expect(page.get_by_test_id("fewshot-bank-summary")).to_contain_text("4 個樣本")
+            page.get_by_test_id("fewshot-step-scan").click()
             page.get_by_test_id("fewshot-scan").click()
             expect(page.get_by_test_id("fewshot-scan-summary")).to_contain_text("候選 2", timeout=300_000)
             assert [request["sample_bank_id"] for request in scan_requests] == [bank_id, bank_id]
@@ -8043,7 +8931,7 @@ def test_lv_web_07_scan_01_real_dinov2_visible_reviews_and_appends_candidates(
 def test_lv_web_07_export_01_visible_monitor_queue_without_anomaly_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
-    """Initialize and run the local monitor, review queue items, and download its profile."""
+    """Scan, review, and reopen a saved queue and its profile in a new worker."""
     if not (ROOT / "web" / "dist" / "index.html").is_file():
         pytest.skip("build the web workspace with npm run build before running this E2E")
 
@@ -8074,7 +8962,9 @@ def test_lv_web_07_export_01_visible_monitor_queue_without_anomaly_model(
     source_files = [path for root in (sample_root, target_root) for path in root.rglob("*") if path.is_file()]
     source_hashes = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in source_files}
 
-    monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cache"))
+    cache_root = tmp_path / "cache"
+    monitor_root = tmp_path / "fewshot-monitor"
+    monkeypatch.setenv("LV_CACHE_DIR", str(cache_root))
     application = create_app(
         model_catalog=lambda: ["fixture-model"],
         model_loader=lambda _model: lambda crop: np.asarray(
@@ -8082,7 +8972,7 @@ def test_lv_web_07_export_01_visible_monitor_queue_without_anomaly_model(
             dtype=np.float32,
         ),
     )
-    server = server_thread = None
+    server = server_thread = reopened_worker = None
     try:
         server, server_thread, base_url = _start_api(application)
         from playwright.sync_api import expect, sync_playwright
@@ -8101,9 +8991,14 @@ def test_lv_web_07_export_01_visible_monitor_queue_without_anomaly_model(
             page.get_by_test_id("fewshot-object-source").select_option("yolo")
             page.get_by_test_id("fewshot-build-bank").click()
             expect(page.get_by_test_id("fewshot-bank-summary")).to_contain_text("3 個樣本", timeout=60_000)
+            bank_id = page.get_by_test_id("fewshot-bank-id").input_value()
+            assert bank_id.startswith("fsb_")
 
+            page.get_by_test_id("fewshot-step-scan").click()
             page.get_by_test_id("fewshot-target-folders").fill(str(target_root))
-            page.get_by_test_id("fewshot-monitor-directory").fill(str(tmp_path / "fewshot-monitor"))
+            page.get_by_test_id("fewshot-step-monitor").click()
+            page.get_by_test_id("fewshot-monitor-directory").fill(str(monitor_root))
+            page.get_by_test_id("fewshot-monitor-top-k").fill("20")
             page.get_by_test_id("fewshot-monitor-scan").click()
             expect(page.get_by_test_id("fewshot-monitor-summary")).to_contain_text("待確認 3 項", timeout=60_000)
             items = page.get_by_test_id("fewshot-monitor-queue-item")
@@ -8126,8 +9021,45 @@ def test_lv_web_07_export_01_visible_monitor_queue_without_anomaly_model(
             profile_path = Path(profile_download.value.path())
             assert "objective: retrieve" in profile_path.read_text(encoding="utf-8")
             assert anomaly_model_build_requests == []
+
+            saved_files = {path: path.read_bytes() for path in monitor_root.rglob("*") if path.is_file()}
+            page.close()
+            server.should_exit = True
+            server_thread.join(timeout=10)
+            assert not server_thread.is_alive()
+            reopened_worker, reopened_url = _start_anomaly_worker(cache_root)
+            assert reopened_worker.pid != os.getpid()
+            reopened = browser.new_page(viewport={"width": 1440, "height": 1100}, accept_downloads=True)
+            monitor_writes: list[str] = []
+            reopened.on("request", lambda request: monitor_writes.append(request.url)
+                        if request.method == "POST" and request.url.endswith(("/monitors/workspaces", "/monitors/scans/jobs")) else None)
+            reopened.goto(reopened_url, wait_until="networkidle")
+            reopened.get_by_role("button", name=re.compile(r"^More tools")).click()
+            reopened.get_by_test_id("open-fewshot-samples").click()
+            reopened.get_by_test_id("fewshot-bank-id").fill(bank_id)
+            reopened.get_by_test_id("fewshot-reload-bank").click()
+            expect(reopened.get_by_test_id("fewshot-bank-summary")).to_contain_text("3 個樣本")
+            reopened.get_by_test_id("fewshot-step-scan").click()
+            reopened.get_by_test_id("fewshot-target-folders").fill(str(target_root))
+            reopened.get_by_test_id("fewshot-step-monitor").click()
+            reopened.get_by_test_id("fewshot-monitor-directory").fill(str(monitor_root))
+            with reopened.expect_response(lambda response: response.url.endswith("/monitors/workspaces/open")) as restored:
+                reopened.get_by_test_id("fewshot-monitor-open").click()
+            assert restored.value.status == 200 and str(tmp_path) not in restored.value.text()
+            expect(reopened.get_by_test_id("fewshot-monitor-top-k")).to_have_value("20")
+            expect(reopened.get_by_test_id("fewshot-monitor-summary")).to_contain_text("待確認 3 項")
+            items = reopened.get_by_test_id("fewshot-monitor-queue-item")
+            expect(items.nth(0)).to_contain_text("已採納 stain")
+            expect(items.nth(1)).to_contain_text("已略過（下輪仍保留）")
+            with reopened.expect_download() as restored_download:
+                reopened.get_by_test_id("fewshot-monitor-export-profile").click()
+            assert Path(restored_download.value.path()).read_bytes() == saved_files[monitor_root / "profile.yaml"]
+            assert monitor_writes == []
+            assert {path: path.read_bytes() for path in monitor_root.rglob("*") if path.is_file()} == saved_files
             browser.close()
     finally:
+        if reopened_worker is not None:
+            _stop_worker(reopened_worker)
         if server is not None:
             server.should_exit = True
         if server_thread is not None:
@@ -8197,6 +9129,7 @@ def test_lv_web_07_export_01_visible_yolo_csv_export_tracks_unchecked_candidates
             page.get_by_test_id("fewshot-build-bank").click()
             expect(page.get_by_test_id("fewshot-bank-summary")).to_contain_text("3 個樣本", timeout=60_000)
 
+            page.get_by_test_id("fewshot-step-scan").click()
             page.get_by_test_id("fewshot-target-folders").fill(str(target_root))
             page.get_by_test_id("fewshot-theta").fill("0.9")
             page.get_by_test_id("fewshot-scan").click()
@@ -8287,7 +9220,9 @@ def test_lv_web_10_eval_01_visible_react_detection_evaluation_and_escape_export(
 
             page.get_by_label("Dataset folder path").fill(str(dataset))
             page.get_by_role("button", name="Add dataset folder").click()
-            expect(page.get_by_test_id("evaluation-folder-list")).to_contain_text(str(dataset))
+            selected_dataset = page.get_by_test_id("evaluation-folder-list").get_by_role("listitem")
+            expect(selected_dataset).to_contain_text(dataset.name)
+            expect(selected_dataset).to_have_attribute("title", str(dataset))
 
             page.get_by_test_id("run-detection-evaluation").click()
             expect(page.get_by_role("alert")).to_contain_text("predictions.csv")

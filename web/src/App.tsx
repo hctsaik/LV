@@ -2,6 +2,7 @@ import {
   lazy,
   Suspense,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -19,6 +20,8 @@ import {
   type DiagnosticExplanationResult,
   type DiagnosticHeadStatus,
   type DiagnosticReference,
+  type DiagnosticResolution,
+  type DiagnosticScope,
   type DuplicateScanInput,
   type DuplicateScanResult,
   type DuplicateLabelingHandoffResult,
@@ -33,17 +36,24 @@ import {
   type RankingResult,
   type SimilarSearchResult,
   type TextSearchResult,
+  type VisualizeSetupFolder,
+  type VisualizeSetupPreferences,
   type VisualizeUnit,
   type VisualizationRun,
 } from "./api";
 import SourceImagePreview from "./SourceImagePreview";
+import SelectedImageActions from "./SelectedImageActions";
+import DiagnosticImagePreview, { defaultDiagnosticOpacity, exportDiagnosticOverlay } from "./DiagnosticImagePreview";
 import VisualizeStart from "./VisualizeStart";
 import VisualizeReviewTools from "./VisualizeReviewTools";
 import VisualizeLabelingAction from "./VisualizeLabelingAction";
+import SelectionGallery, { useSelectionGallery } from "./SelectionGallery";
 import { useUiLanguage } from "./UiLanguage";
 import CurationJournal from "./CurationJournal";
 import WorkspaceNavigation, { isRunReview, RunReviewNavigation, type WorkerStatus, type Workspace } from "./WorkspaceNavigation";
 import { disagreementColor, disagreementColorscale, projectionAxis, splitSymbol, visibleDisagreementPairs, visualizeAxisTitles, visualizeClassPalette, visualizeSceneTitles } from "./visualizeChartPresentation";
+import { boxProjectionViewport, clampPlotPosition, isUsableProjectionViewport, panProjectionViewport, zoomProjectionViewport,
+  type PlotPosition, type ProjectionViewport } from "./projectionViewport";
 import { useChartWidth } from "./useChartWidth";
 import "./chartParity.css";
 const LazyScatterPlot2D = lazy(() => import("./ScatterPlot2D"));
@@ -55,16 +65,57 @@ const LazyEvaluationWorkspace = lazy(() => import("./EvaluationWorkspace"));
 const LazyFalsePositiveCaseWorkspace = lazy(() => import("./FalsePositiveCaseWorkspace"));
 const LazyLabelQualityWorkspace = lazy(() => import("./LabelQualityWorkspace"));
 const LazyGroupDiffWorkspace = lazy(() => import("./GroupDiffWorkspace"));
+const dinoDiagnosticHeads: Record<string, number> = { dinov2_vits14: 6, dinov2_vitb14: 12, dinov2_vitl14: 16, dinov2_vitg14: 24 };
 const LazyCoverageWorkspace = lazy(() => import("./CoverageWorkspace"));
 const LazyAnomalyBankWorkspace = lazy(() => import("./AnomalyBankWorkspace"));
 const LazyFewshotSampleBankWorkspace = lazy(() => import("./FewshotSampleBankWorkspace"));
+const compactSetupQuery = "(max-width: 768px)";
 const retainedWorkspaces = new Set<Workspace>(["compare", "coverage", "groupdiff", "anomaly", "fewshot"]);
+
+function traditionalRunWarning(warning: string) {
+  return warning
+    .replace(/^Skipped (\d+) unreadable image\(s\)\.$/, "已略過 $1 張無法讀取的影像。")
+    .replace("skipped because at least four images are required.", "至少需要四張影像，已略過此投影。")
+    .replace("skipped because at least two classes are required.", "至少需要兩種類別，已略過此投影。")
+    .replace("skipped because the labels have one class.", "目前只有一種類別，已略過此投影。")
+    .replace("did not return one coordinate row per image.", "未為每張影像產生對應座標。")
+    .replace("returned invalid coordinates.", "產生了無效座標。")
+    .replace("is unavailable in this local runtime.", "在目前的本機環境無法使用。")
+    .replace("could not be computed: ", "無法計算投影。詳細資訊：")
+    .replace("PCA was used because none of the selected projections were available.", "選取的投影方式皆無法執行，已改用 PCA。");
+}
 
 function WorkspaceLoading({ title }: { title: string }) {
   const { t } = useUiLanguage();
   return <main className="workspace-loading" aria-busy="true">
     <h1>{title}</h1><p role="status">{t("Loading workspace…", "正在載入工具…")}</p>
   </main>;
+}
+
+function NumberedPointSelection({ recordCount, onAdd }: { recordCount: number; onAdd: (indices: number[]) => void }) {
+  const { t } = useUiLanguage();
+  const [draft, setDraft] = useState("");
+  const [invalid, setInvalid] = useState(false);
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const tokens = draft.split(/[,，]/).map((value) => value.trim().replace(/^#/, "")).filter(Boolean);
+    const indices = tokens.every((value) => /^[+-]?\d+$/.test(value))
+      ? tokens.map(Number).filter((index) => index >= 0 && index < recordCount) : [];
+    setInvalid(!indices.length);
+    if (indices.length) onAdd(indices);
+  }
+
+  return <details className="visualize-advanced-settings">
+    <summary>{t("Add to selection by point number", "依編號加選資料點")}</summary>
+    <form className="visualize-point-number-form" onSubmit={submit}>
+      <label className="field-label" htmlFor="visualize-point-numbers">{t("Point numbers", "資料點編號")}</label>
+      <input id="visualize-point-numbers" placeholder="#12, #45, #88" maxLength={4096} value={draft}
+        onChange={(event) => { setDraft(event.target.value); setInvalid(false); }} />
+      <button className="workspace-secondary" type="submit">{t("Add points", "加選資料點")}</button>
+      {invalid && <p className="alert alert-error" role="alert">{t("No valid point numbers.", "沒有有效的資料點編號。")}</p>}
+    </form>
+  </details>;
 }
 
 const projectionOptions: { value: ProjectionMethod; label: string; zhLabel?: string }[] = [
@@ -94,49 +145,88 @@ function evidenceGridColor(value: number, scoreMode: DiagnosticExplanationResult
 }
 
 function DiagnosticEvidenceGrid({ result }: { result: DiagnosticExplanationResult }) {
+  const { t } = useUiLanguage();
   const [rows, columns] = result.grid;
   return <div
     className="diagnostic-evidence-grid"
     data-testid="diagnostic-evidence-grid"
     role="img"
-    aria-label={`${result.method === "gradcam" ? "Signed Grad-CAM" : "DINO attention"} patch evidence, ${rows} by ${columns}`}
+    aria-label={t(`${result.method === "gradcam" ? "Signed Grad-CAM" : "DINO attention"} patch evidence, ${rows} by ${columns}`, `${result.method === "gradcam" ? "Grad-CAM" : "DINO Attention"} 區塊歸因，${rows} 列、${columns} 欄`)}
     style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }}
   >
     {result.display_scores.flatMap((line, row) => line.map((score, column) => {
       const value = Number.isFinite(score) ? Math.max(-1, Math.min(1, score)) : 0;
       return <span
         key={`${row}-${column}`}
-        title={`Patch ${row + 1}, ${column + 1}: ${value.toFixed(4)}`}
+        title={t(`Patch ${row + 1}, ${column + 1}: ${value.toFixed(4)}`, `區塊第 ${row + 1} 列、第 ${column + 1} 欄，分數 ${value.toFixed(4)}`)}
         style={{ backgroundColor: evidenceGridColor(value, result.score_mode) }}
       />;
     }))}
   </div>;
 }
 
-function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices, onToggleSelection, onAddSelection }: {
+function DiagnosticGradcamChecks({ result }: { result: DiagnosticExplanationResult }) {
+  const { t } = useUiLanguage();
+  const head = result.head_diagnostics;
+  const sample = result.sample_oof;
+  const faithfulness = result.faithfulness;
+  const marginDrops = faithfulness?.margin_drops as Record<string, unknown> | undefined;
+  const percent = (value: unknown) => typeof value === "number" ? `${(value * 100).toFixed(1)}%` : "—";
+  const score = (value: unknown) => typeof value === "number" ? value.toFixed(4) : "—";
+  return <section className="diagnostic-checks" aria-label={t("Model improvement evidence", "模型改善判讀")}>
+    {result.runner_up_class && <p>{t("Runner-up", "次高分")} {result.runner_up_class} {percent(result.runner_up_probability)} · {t("Probability gap", "機率差")} {percent(result.probability_margin)}</p>}
+    {head?.available === true && <p>{t("Classifier OOF", "分類頭交叉驗證（OOF）")} · {t("Balanced accuracy", "平衡準確率")} {percent(head.balanced_accuracy)} · macro-F1 {percent(head.macro_f1)} · {String(head.n_splits ?? "—")} {t("folds", "折")}</p>}
+    {sample && <p>{t("Selected image OOF", "本影像交叉驗證（OOF）")} · {t("Actual", "標註類別")} {String(sample.actual ?? "—")} · {t("Predicted", "預測類別")} {String(sample.predicted ?? "—")} · {percent(sample.confidence)}</p>}
+    {faithfulness && <p className="diagnostic-faithfulness" data-testid="diagnostic-faithfulness">
+      {t("Occlusion faithfulness:", "遮罩驗證")} {t(String(faithfulness.status || "not available"), faithfulness.status === "supported" ? "通過" : faithfulness.status === "weak" ? "證據偏弱" : "未能驗證")}
+      {marginDrops && <> · {t("Highest red / random / lowest blue margin drops", "最紅區塊／隨機／最藍區塊的分數差降幅")} {score(marginDrops.top)} / {score(marginDrops.random)} / {score(marginDrops.bottom)}</>}
+    </p>}
+    <h3>{t("Model improvement guidance", "模型改善判讀")}</h3>
+    <ul>
+      {result.is_predicted_target === false && <li>{t("The selected class is a counterfactual hypothesis. Select the actual top-1 class to explain the recorded decision.", "目前目標是反事實假說。若要解釋模型這次的實際決策，請選擇最高分類別。")}</li>}
+      {typeof result.probability_margin === "number" && result.probability_margin < 0.05 && <li>{t("The two top classes are close. Review boundary samples, labels, and class definitions for both classes.", "前兩個類別的分數接近。先覆核兩類的邊界樣本、標註與類別定義。")}</li>}
+      {head?.available === true && typeof head.balanced_accuracy === "number" && head.balanced_accuracy < 0.60 && <li>{t("Classifier generalization is weak. Review class balance, near-duplicates, and held-out acquisition groups.", "分類頭的泛化表現偏弱。先檢查類別平衡、近重複，並以不同取得來源的獨立資料驗證。")}</li>}
+      {typeof sample?.predicted === "string" && sample.predicted !== result.predicted_class && <li>{t("The prediction changed when this image was held out. The explanation is unstable.", "排除這張圖後，預測類別改變。這次歸因的穩定性偏低。")}</li>}
+      <li>{faithfulness?.status === "supported"
+        ? t("The local occlusion check supports the highlighted patches. Check whether they represent a meaningful signal or a background cue.", "局部遮罩驗證支持這些熱點。可檢查它們是否對應有意義的影像訊號，或只是背景線索。")
+        : t("The highlighted patches need further validation before using the map to guide model changes.", "先用其他樣本確認熱點的判讀，再據此調整模型。")}</li>
+    </ul>
+  </section>;
+}
+
+type ScatterMode = "pan" | "zoom" | "box" | "lasso";
+
+function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices, onToggleSelection, onPointerSelect, onSelectArea }: {
   points: EmbeddingPoint[];
   classColors: ReadonlyMap<string, string>;
   disagreement?: LabelDisagreementView;
   selectedIndices: number[];
   onToggleSelection: (index: number) => void;
-  onAddSelection: (indices: number[]) => void;
+  onPointerSelect: (index: number, additive: boolean) => void;
+  onSelectArea: (indices: number[]) => void;
 }) {
   const { t } = useUiLanguage();
-  const [selectionMode, setSelectionMode] = useState<false | "box" | "lasso">(false);
-  const [drag, setDrag] = useState<{
-    start: { x: number; y: number };
-    current: { x: number; y: number };
-    path: Array<{ x: number; y: number }>;
-  } | null>(null);
+  const clipId = useId();
+  const [mode, setMode] = useState<ScatterMode>(disagreement ? "box" : "pan");
+  const [viewport, setViewport] = useState<ProjectionViewport | null>(null);
+  const [drag, setDrag] = useState<{ start: PlotPosition; current: PlotPosition; path: PlotPosition[] } | null>(null);
+  const pointer = useRef<{ id: number; mode: ScatterMode; start: PlotPosition; viewport: ProjectionViewport; path: PlotPosition[] } | null>(null);
+  const panned = useRef(false);
   const { ref: plotRef, width } = useChartWidth(720);
   const [keyboardIndex, setKeyboardIndex] = useState<number | null>(null);
-  const tabbableIndex = points.some((point) => point.index === keyboardIndex) ? keyboardIndex : points[0]?.index;
   const height = Math.max(310, Math.min(420, Math.round(width * 0.69)));
   const left = 65, right = width - 18, top = 16, bottom = height - 55;
-  const xAxis = useMemo(() => projectionAxis(points.map((point) => point.x), width < 450 ? 4 : 6), [points, width]);
-  const yAxis = useMemo(() => projectionAxis(points.map((point) => point.y)), [points]);
+  const plotBounds = { left, right, top, bottom };
+  const xTickCount = width < 450 ? 4 : 6;
+  const fittedX = useMemo(() => projectionAxis(points.map((point) => point.x), xTickCount), [points, xTickCount]);
+  const fittedY = useMemo(() => projectionAxis(points.map((point) => point.y)), [points]);
+  const xAxis = viewport ? projectionAxis([], xTickCount, viewport.x) : fittedX;
+  const yAxis = viewport ? projectionAxis([], 5, viewport.y) : fittedY;
   const xAt = (value: number) => left + ((value - xAxis.min) / (xAxis.max - xAxis.min)) * (right - left);
   const yAt = (value: number) => bottom - ((value - yAxis.min) / (yAxis.max - yAxis.min)) * (bottom - top);
+  const visiblePoints = useMemo(() => viewport ? points.filter((point) =>
+    point.x >= viewport.x.min && point.x <= viewport.x.max && point.y >= viewport.y.min && point.y <= viewport.y.max) : points, [points, viewport]);
+  const tabbableIndex = visiblePoints.some((point) => point.index === keyboardIndex) ? keyboardIndex : visiblePoints[0]?.index;
   const selected = useMemo(() => new Set(selectedIndices), [selectedIndices]);
   const neighborEdges = useMemo(() => disagreement ? visibleDisagreementPairs(points, disagreement.pairs) : [], [points, disagreement]);
 
@@ -147,21 +237,21 @@ function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices,
   function onPointKeyDown(event: ReactKeyboardEvent<SVGGElement>, position: number) {
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
-      onToggleSelection(points[position].index);
+      onToggleSelection(visiblePoints[position].index);
       return;
     }
     let next: number;
     switch (event.key) {
       case "ArrowRight":
-      case "ArrowDown": next = Math.min(points.length - 1, position + 1); break;
+      case "ArrowDown": next = Math.min(visiblePoints.length - 1, position + 1); break;
       case "ArrowLeft":
       case "ArrowUp": next = Math.max(0, position - 1); break;
       case "Home": next = 0; break;
-      case "End": next = points.length - 1; break;
+      case "End": next = visiblePoints.length - 1; break;
       default: return;
     }
     event.preventDefault();
-    focusPoint(points[next].index);
+    focusPoint(visiblePoints[next].index);
   }
 
   function position(event: ReactMouseEvent<SVGSVGElement>) {
@@ -173,7 +263,7 @@ function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices,
   }
 
   function selectPoint(event: ReactMouseEvent<SVGSVGElement>) {
-    if (selectionMode || !(event.target instanceof SVGElement)) return;
+    if (mode !== "pan" || !(event.target instanceof SVGElement)) return;
     const target = event.target.closest<SVGGElement>("[data-index]");
     if (!target) return;
     const targetIndex = Number(target.dataset.index);
@@ -181,10 +271,11 @@ function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices,
       onToggleSelection(targetIndex);
       return;
     }
+    if (panned.current) return;
     const cursor = position(event);
     let nearestIndex = targetIndex;
     let nearestDistance = Infinity;
-    for (const point of points) {
+    for (const point of visiblePoints) {
       const distance = Math.hypot(cursor.x - xAt(point.x), cursor.y - yAt(point.y));
       if (distance < nearestDistance || (distance === nearestDistance && point.index === targetIndex)) {
         nearestIndex = point.index;
@@ -192,31 +283,64 @@ function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices,
       }
     }
     focusPoint(nearestIndex);
-    onToggleSelection(nearestIndex);
+    onPointerSelect(nearestIndex, event.shiftKey);
   }
 
-  function startSelection(event: ReactPointerEvent<SVGSVGElement>) {
-    if (!selectionMode) return;
+  function updateViewport(next: ProjectionViewport) {
+    if (isUsableProjectionViewport(next, { x: fittedX, y: fittedY })) setViewport(next);
+  }
+
+  function zoomBy(factor: number) {
+    updateViewport(zoomProjectionViewport({ x: xAxis, y: yAxis }, factor));
+  }
+
+  function startDrag(event: ReactPointerEvent<SVGSVGElement>) {
+    if (event.button !== 0 || !event.isPrimary) return;
+    panned.current = false;
+    const point = position(event);
+    const start = mode === "zoom" ? clampPlotPosition(point, plotBounds) : point;
+    pointer.current = { id: event.pointerId, mode, start, viewport: { x: xAxis, y: yAxis }, path: [start] };
+    if (mode === "pan") return; // Keep short point clicks on their original marker.
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
-    const point = position(event);
-    setDrag({ start: point, current: point, path: [point] });
+    setDrag({ start, current: start, path: [start] });
   }
 
-  function updateSelection(event: ReactPointerEvent<SVGSVGElement>) {
-    if (!drag) return;
+  function moveDrag(event: ReactPointerEvent<SVGSVGElement>) {
+    const active = pointer.current;
+    if (!active || active.id !== event.pointerId) return;
     const point = position(event);
-    setDrag((current) => current ? {
-      ...current,
-      current: point,
-      path: selectionMode === "lasso" ? [...current.path, point] : current.path,
-    } : current);
+    if (active.mode === "pan") {
+      const dx = point.x - active.start.x, dy = point.y - active.start.y;
+      if (!panned.current) {
+        if (Math.hypot(dx, dy) < 4) return;
+        panned.current = true;
+        event.currentTarget.setPointerCapture(event.pointerId);
+      }
+      updateViewport(panProjectionViewport(active.viewport, plotBounds, active.start, point));
+      return;
+    }
+    if (active.mode === "lasso") active.path.push(point);
+    setDrag({ start: active.start, current: active.mode === "zoom" ? clampPlotPosition(point, plotBounds) : point, path: [...active.path] });
   }
 
-  function finishSelection(event: ReactPointerEvent<SVGSVGElement>) {
-    if (!drag || !selectionMode) return;
+  function cancelDrag() {
+    pointer.current = null;
+    setDrag(null);
+  }
+
+  function finishDrag(event: ReactPointerEvent<SVGSVGElement>) {
+    const active = pointer.current;
+    if (!active || active.id !== event.pointerId) return;
+    cancelDrag();
+    if (active.mode === "pan") return;
     const end = position(event);
-    const path = selectionMode === "lasso" ? [...drag.path, end] : [];
+    if (active.mode === "zoom") {
+      const next = boxProjectionViewport(active.viewport, plotBounds, active.start, end);
+      if (next) updateViewport(next);
+      return;
+    }
+    const path = [...active.path, end];
     const insidePolygon = (x: number, y: number) => {
       let inside = false;
       for (let i = 0, j = path.length - 1; i < path.length; j = i++) {
@@ -227,38 +351,49 @@ function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices,
       }
       return inside;
     };
-    const picked = points.filter((point) => {
+    const picked = visiblePoints.filter((point) => {
       const x = xAt(point.x);
       const y = yAt(point.y);
-      if (selectionMode === "lasso") return path.length >= 3 && insidePolygon(x, y);
-      return x >= Math.min(drag.start.x, end.x) && x <= Math.max(drag.start.x, end.x) &&
-        y >= Math.min(drag.start.y, end.y) && y <= Math.max(drag.start.y, end.y);
+      if (active.mode === "lasso") return path.length >= 3 && insidePolygon(x, y);
+      return x >= Math.min(active.start.x, end.x) && x <= Math.max(active.start.x, end.x) &&
+        y >= Math.min(active.start.y, end.y) && y <= Math.max(active.start.y, end.y);
     }).map((point) => point.index);
-    if (picked.length) onAddSelection(picked);
-    setDrag(null);
+    if (picked.length) onSelectArea(picked);
   }
 
   return (
     <div className="plot-frame visualize-plot-frame" data-testid="embedding-plot">
-      <div className="selection-mode" role="group" aria-label={t("2D selection mode", "2D 選取模式")}>
-        <button type="button" data-testid="embedding-selection-mode-box" aria-pressed={selectionMode === "box"} onClick={() => setSelectionMode((mode) => mode === "box" ? false : "box")}>{t("Box select", "框選")}</button>
-        <button type="button" data-testid="embedding-selection-mode-lasso" aria-pressed={selectionMode === "lasso"} onClick={() => setSelectionMode((mode) => mode === "lasso" ? false : "lasso")}>{t("Lasso", "套索")}</button>
+      <div className="selection-mode visualize-2d-controls" role="group" aria-label={t("2D chart controls", "2D 圖表操作")}>
+        <button type="button" aria-pressed={mode === "pan"} onClick={() => setMode("pan")}>{t("Pan", "平移")}</button>
+        <button type="button" aria-pressed={mode === "zoom"} onClick={() => setMode("zoom")}>{t("Zoom to area", "框選縮放")}</button>
+        <button type="button" data-testid="embedding-selection-mode-box" aria-pressed={mode === "box"} onClick={() => setMode(mode === "box" ? "pan" : "box")}>{t("Box select", "框選")}</button>
+        <button type="button" data-testid="embedding-selection-mode-lasso" aria-pressed={mode === "lasso"} onClick={() => setMode(mode === "lasso" ? "pan" : "lasso")}>{t("Lasso", "套索")}</button>
+        <button type="button" aria-label={t("Zoom in", "放大")} title={t("Zoom in", "放大")} onClick={() => zoomBy(0.5)}>+</button>
+        <button type="button" aria-label={t("Zoom out", "縮小")} title={t("Zoom out", "縮小")} onClick={() => zoomBy(2)}>−</button>
+        <button type="button" onClick={() => setViewport(null)}>{t("Reset axes", "重設座標軸")}</button>
       </div>
       <p className="chart-sr-only" id="embedding-plot-keyboard-help">{t("Use the arrow keys to move between points. Press Enter or Space to select one.", "使用方向鍵移動，按 Enter 或空白鍵選取資料點。")}</p>
       <svg
         ref={plotRef}
-        className={`scatter visualize-scatter ${selectionMode ? "scatter-selecting" : ""}`}
+        className={`scatter visualize-scatter ${mode === "pan" ? "scatter-pannable" : "scatter-selecting"}`}
         viewBox={`0 0 ${width} ${height}`}
         preserveAspectRatio="none"
         role="group"
         aria-label={t("Image embedding scatter plot", "影像特徵散點圖")}
         aria-describedby="embedding-plot-keyboard-help"
         onClick={selectPoint}
-        onPointerDown={startSelection}
-        onPointerMove={updateSelection}
-        onPointerUp={finishSelection}
-        onPointerCancel={() => setDrag(null)}
+        onDoubleClick={(event) => {
+          if (event.target instanceof SVGElement && !event.target.closest("[data-index]")) setViewport(null);
+        }}
+        onPointerDown={startDrag}
+        onPointerMove={moveDrag}
+        onPointerUp={finishDrag}
+        onPointerCancel={cancelDrag}
+        onPointerLeave={(event) => {
+          if (!event.currentTarget.hasPointerCapture(event.pointerId)) cancelDrag();
+        }}
       >
+        <defs><clipPath id={clipId}><rect x={left} y={top} width={right - left} height={bottom - top} /></clipPath></defs>
         <rect x={left} y={top} width={right - left} height={bottom - top} className="visualize-plot-background" />
         {xAxis.ticks.map((tick) => <g key={tick} aria-hidden="true">
           <line x1={xAt(tick)} x2={xAt(tick)} y1={top} y2={bottom} className={tick === 0 ? "visualize-zero-line" : "visualize-grid-line"} />
@@ -270,46 +405,55 @@ function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices,
         </g>)}
         <text x={(left + right) / 2} y={height - 12} textAnchor="middle" className="visualize-axis-title">{visualizeAxisTitles[0]}</text>
         <text x={0} y={0} transform={`translate(15 ${(top + bottom) / 2}) rotate(-90)`} textAnchor="middle" className="visualize-axis-title">{visualizeAxisTitles[1]}</text>
-        {neighborEdges.map(([a, b]) => <line key={`${a.index}:${b.index}`} data-testid="visualize-disagreement-pair"
-          data-left-index={a.index} data-right-index={b.index} className="visualize-disagreement-edge" aria-hidden="true"
-          x1={xAt(a.x)} x2={xAt(b.x)} y1={yAt(a.y)} y2={yAt(b.y)} />)}
-        {points.map((point, position) => {
-          const x = xAt(point.x);
-          const y = yAt(point.y);
-          const score = disagreement?.scores[point.index];
-          const color = score === undefined ? classColors.get(point.label) ?? visualizeClassPalette[0] : disagreementColor(score);
-          const active = selected.has(point.index);
-          const symbol = disagreement ? "circle" : splitSymbol(point.split);
-          const shape = symbol === "square" ? (
-            <rect x={-4} y={-4} width={8} height={8} fill={color} />
-          ) : symbol === "diamond" ? (
-            <path d="M 0 -5 L 5 0 L 0 5 L -5 0 Z" fill={color} />
-          ) : (
-            <circle r={4.2} fill={color} />
-          );
-          return (
-            <g
-              key={point.index}
-              role="button"
-              tabIndex={tabbableIndex === point.index ? 0 : -1}
-              aria-label={`Select ${point.filename}${point.obj_index == null ? "" : `, object ${point.obj_index + 1}`}, ${point.label}, ${point.split}${score === undefined ? "" : `, label disagreement ${score.toFixed(2)}`}`}
-              aria-pressed={active}
-              data-testid="embedding-point"
-              data-index={point.index}
-              data-symbol={symbol}
-              className={`point ${active ? "point-active" : ""}`}
-              transform={`translate(${x} ${y})`}
-              onFocus={() => setKeyboardIndex(point.index)}
-              onKeyDown={(event) => onPointKeyDown(event, position)}
-            >
-              <title>{score === undefined ? `${point.filename}\nLabel: ${point.label}\nSplit: ${point.split}\n#${point.index}` : `${point.filename}\n分歧：${score.toFixed(2)}\n#${point.index}`}</title>
-              <circle r={9} fill="transparent" className="point-hit-area" />
-              {active && <circle r={8.5} className="point-selection-ring" />}
-              {shape}
-            </g>
-          );
-        })}
-        {drag && selectionMode === "box" && (
+        <g clipPath={`url(#${clipId})`}>
+          {neighborEdges.map(([a, b]) => <line key={`${a.index}:${b.index}`} data-testid="visualize-disagreement-pair"
+            data-left-index={a.index} data-right-index={b.index} className="visualize-disagreement-edge" aria-hidden="true"
+            x1={xAt(a.x)} x2={xAt(b.x)} y1={yAt(a.y)} y2={yAt(b.y)} />)}
+          {visiblePoints.map((point, position) => {
+            const x = xAt(point.x);
+            const y = yAt(point.y);
+            const score = disagreement?.scores[point.index];
+            const color = score === undefined ? classColors.get(point.label) ?? visualizeClassPalette[0] : disagreementColor(score);
+            const active = selected.has(point.index);
+            const symbol = disagreement ? "circle" : splitSymbol(point.split);
+            const shape = symbol === "square" ? (
+              <rect x={-4} y={-4} width={8} height={8} fill={color} />
+            ) : symbol === "diamond" ? (
+              <path d="M 0 -5 L 5 0 L 0 5 L -5 0 Z" fill={color} />
+            ) : (
+              <circle r={4.2} fill={color} />
+            );
+            return (
+              <g
+                key={point.index}
+                role="button"
+                tabIndex={tabbableIndex === point.index ? 0 : -1}
+                aria-label={t(
+                  `Select ${point.filename}${point.obj_index == null ? "" : `, object ${point.obj_index + 1}`}, ${point.label}, ${point.split}${score === undefined ? "" : `, label disagreement ${score.toFixed(2)}`}`,
+                  `選取 ${point.filename}${point.obj_index == null ? "" : `，物件 ${point.obj_index + 1}`}，類別 ${point.label || "未標註"}，資料分割 ${point.split || "未指定"}${score === undefined ? "" : `，標籤分歧 ${score.toFixed(2)}`}`,
+                )}
+                aria-pressed={active}
+                data-testid="embedding-point"
+                data-index={point.index}
+                data-symbol={symbol}
+                className={`point ${active ? "point-active" : ""}`}
+                transform={`translate(${x} ${y})`}
+                onFocus={() => setKeyboardIndex(point.index)}
+                onKeyDown={(event) => onPointKeyDown(event, position)}
+              >
+                <title>{score === undefined
+                  ? t(`${point.filename}\nLabel: ${point.label}\nSplit: ${point.split}\n#${point.index}`,
+                    `${point.filename}\n類別：${point.label || "未標註"}\n資料分割：${point.split || "未指定"}\n#${point.index}`)
+                  : t(`${point.filename}\nLabel disagreement: ${score.toFixed(2)}\n#${point.index}`,
+                    `${point.filename}\n分歧：${score.toFixed(2)}\n#${point.index}`)}</title>
+                <circle r={9} fill="transparent" className="point-hit-area" />
+                {active && <circle r={8.5} className="point-selection-ring" />}
+                {shape}
+              </g>
+            );
+          })}
+        </g>
+        {drag && (mode === "box" || mode === "zoom") && (
           <rect
             className="scatter-selection-box"
             x={Math.min(drag.start.x, drag.current.x)}
@@ -318,7 +462,7 @@ function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices,
             height={Math.abs(drag.current.y - drag.start.y)}
           />
         )}
-        {drag && selectionMode === "lasso" && (
+        {drag && mode === "lasso" && (
           <polyline className="scatter-selection-lasso" points={drag.path.map((point) => `${point.x},${point.y}`).join(" ")} />
         )}
       </svg>
@@ -326,13 +470,14 @@ function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices,
   );
 }
 
-function ScatterPlot({ points, classColors, disagreement, selectedIndices, onToggleSelection, onAddSelection, dimension, viewKey, clusterCenters, testIdPrefix }: {
+function ScatterPlot({ points, classColors, disagreement, selectedIndices, onToggleSelection, onPointerSelect, onSelectArea, dimension, viewKey, clusterCenters, testIdPrefix }: {
   points: EmbeddingPoint[];
   classColors: ReadonlyMap<string, string>;
   disagreement?: LabelDisagreementView;
   selectedIndices: number[];
   onToggleSelection: (index: number) => void;
-  onAddSelection: (indices: number[]) => void;
+  onPointerSelect?: (index: number, additive: boolean) => void;
+  onSelectArea: (indices: number[]) => void;
   dimension: 2 | 3;
   viewKey: string;
   clusterCenters?: KMeansBlocks["centers"];
@@ -355,19 +500,26 @@ function ScatterPlot({ points, classColors, disagreement, selectedIndices, onTog
       </Suspense>
     );
   }
-  if (testIdPrefix !== "block") {
-    return <MainScatterPlot2D points={points} classColors={classColors} disagreement={disagreement} selectedIndices={selectedIndices} onToggleSelection={onToggleSelection} onAddSelection={onAddSelection} />;
+  const largeDataset = testIdPrefix !== "block" && points.length > 2000;
+  if (testIdPrefix !== "block" && !largeDataset) {
+    return <MainScatterPlot2D key={viewKey} points={points} classColors={classColors} disagreement={disagreement}
+      selectedIndices={selectedIndices} onToggleSelection={onToggleSelection}
+      onPointerSelect={onPointerSelect ?? onToggleSelection} onSelectArea={onSelectArea} />;
   }
   return (
     <Suspense fallback={<div className="plot-frame plot-loading" role="status">{t("Loading 2D plot…", "正在載入 2D 圖…")}</div>}>
+      {largeDataset && <p className="chart-projection-note">{t("WebGL acceleration is active. Box and lasso selection remain available.", "已使用 WebGL 加速繪圖，仍可使用框選與套索。")}</p>}
       <LazyScatterPlot2D
         points={points}
         selectedIndices={selectedIndices}
         onToggleSelection={onToggleSelection}
-        onAddSelection={onAddSelection}
+        onPointerSelect={onPointerSelect}
+        onAddSelection={onSelectArea}
         viewKey={viewKey}
         testIdPrefix={testIdPrefix}
         classColors={classColors}
+        visualizeMain={largeDataset}
+        visualizeDisagreement={largeDataset ? disagreement : undefined}
       />
     </Suspense>
   );
@@ -394,6 +546,10 @@ function loadVisualizeSetup(): VisualizeSetup {
   } catch {
     return defaults;
   }
+}
+
+function setupFolder(selection: string): VisualizeSetupFolder {
+  return { name: api.folderName(selection), selection, grant_id: api.folderGrantIds([selection])[0] };
 }
 
 export default function App() {
@@ -442,10 +598,16 @@ export default function App() {
   const [dimension, setDimension] = useState<2 | 3>(2);
   const [folders, setFolders] = useState<string[]>(savedSetup.folders);
   const [folderDraft, setFolderDraft] = useState(savedSetup.folderDraft);
+  const [rememberedFolderNames, setRememberedFolderNames] = useState<string[]>([]);
+  const [rememberedPredictionName, setRememberedPredictionName] = useState("");
+  const [setupStorageMode, setSetupStorageMode] = useState<"managed" | "standalone" | null>(null);
+  const setupRevision = useRef(0);
+  const setupWrite = useRef<Promise<unknown>>(Promise.resolve());
+  const setupRead = useRef(false);
   const [workerStatus, setWorkerStatus] = useState<WorkerStatus>("connecting");
   const [workerAttempt, setWorkerAttempt] = useState(0);
   const connected = workerStatus === "connected";
-  const [setupOpen, setSetupOpen] = useState(false);
+  const [setupOpen, setSetupOpen] = useState(() => !window.matchMedia(compactSetupQuery).matches);
   const folderPathInput = useRef<HTMLInputElement>(null);
   const modelSetupTitle = useRef<HTMLHeadingElement>(null);
   const visualizeHeading = useRef<HTMLHeadingElement>(null);
@@ -454,15 +616,23 @@ export default function App() {
   const [job, setJob] = useState<JobStatus | null>(null);
   const [run, setRun] = useState<VisualizationRun | null>(null);
   const [currentRunId, setCurrentRunId] = useState<string | null>(null);
-  const [lastRunSetup, setLastRunSetup] = useState<string | null>(null);
+  const [lastRunSetup, setLastRunSetup] = useState<{ key: string; folders: string[] } | null>(null);
+  const pendingVisualization = useRef<{
+    mode: "classifier" | "detector";
+    folders: string[];
+    showResult: boolean;
+  } | null>(null);
   const [plotColorBy, setPlotColorBy] = useState<"class" | "disagreement">("class");
   const [disagreementResponse, setDisagreementResponse] = useState<{ key: string; result: LabelDisagreementView | null } | null>(null);
   const [diagnosticReference, setDiagnosticReference] = useState<DiagnosticReference | null>(null);
-  const [diagnosticResolution, setDiagnosticResolution] = useState<224 | 336 | 448>(224);
+  const [closedDiagnosticKey, setClosedDiagnosticKey] = useState<string | null>(null);
+  const [inlineDiagnosticError, setInlineDiagnosticError] = useState<{ key: string; message: string } | null>(null);
+  const [diagnosticResolution, setDiagnosticResolution] = useState<DiagnosticResolution>(224);
   const [diagnosticHeadStatus, setDiagnosticHeadStatus] = useState<DiagnosticHeadStatus | null>(null);
   const [diagnosticHeadLoading, setDiagnosticHeadLoading] = useState(false);
   const [diagnosticHeadError, setDiagnosticHeadError] = useState("");
   const [diagnosticMethod, setDiagnosticMethod] = useState<"attention" | "gradcam">("attention");
+  const [diagnosticScope, setDiagnosticScope] = useState<DiagnosticScope>("whole_image");
   const [diagnosticAttentionMethod, setDiagnosticAttentionMethod] = useState<DiagnosticExplanationInput["attention_method"]>("last_layer_head_mean");
   const [diagnosticHeadIndex, setDiagnosticHeadIndex] = useState(0);
   const [diagnosticTargetClass, setDiagnosticTargetClass] = useState("");
@@ -470,18 +640,22 @@ export default function App() {
   const [diagnosticExplanation, setDiagnosticExplanation] = useState<DiagnosticExplanationResult | null>(null);
   const [diagnosticExplanationLoading, setDiagnosticExplanationLoading] = useState(false);
   const [diagnosticExplanationError, setDiagnosticExplanationError] = useState("");
+  const [diagnosticOpacity, setDiagnosticOpacity] = useState(defaultDiagnosticOpacity);
+  const [diagnosticShowGrid, setDiagnosticShowGrid] = useState(false);
+  const diagnosticRequest = useRef(0);
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
   const [selectedIndices, setSelectedIndices] = useState<number[]>([]);
   const [rankedViewerContext, setRankedViewerContext] = useState<number[] | null>(null);
   const [rankingMetric, setRankingMetric] = useState<RankingMetric>("outlier");
-  const [rankingResults, setRankingResults] = useState<RankingResult | null>(null);
+  const [rankingResponse, setRankingResponse] = useState<{ key: string; result: RankingResult } | null>(null);
   const [rankingLoading, setRankingLoading] = useState(false);
   const [rankingError, setRankingError] = useState("");
   const [rankingVisibleCount, setRankingVisibleCount] = useState(24);
   const [showAnnotationOverlay, setShowAnnotationOverlay] = useState(true);
+  const [objectImageView, setObjectImageView] = useState<"crop" | "source">("crop");
   const [similarChain, setSimilarChain] = useState<number[]>([]);
   const [similarK, setSimilarK] = useState(9);
-  const [similarResults, setSimilarResults] = useState<SimilarSearchResult | null>(null);
+  const [similarResponse, setSimilarResponse] = useState<{ key: string; result: SimilarSearchResult } | null>(null);
   const [similarLoading, setSimilarLoading] = useState(false);
   const [similarError, setSimilarError] = useState("");
   const similarRequest = useRef(0);
@@ -516,6 +690,12 @@ export default function App() {
   const blockRequest = useRef(0);
   const [labelFilter, setLabelFilter] = useState("all");
   const [splitFilter, setSplitFilter] = useState("all");
+  const [objectMinShortPx, setObjectMinShortPx] = useState(0);
+  const [objectConfidenceMin, setObjectConfidenceMin] = useState(0);
+  const [objectConfidenceMax, setObjectConfidenceMax] = useState(1);
+  const [hiddenLegendClasses, setHiddenLegendClasses] = useState<Set<string>>(() => new Set());
+  const rankingKey = JSON.stringify([currentRunId, activeModelId, rankingMetric, labelFilter, splitFilter]);
+  const rankingResults = rankingResponse?.key === rankingKey ? rankingResponse.result : null;
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [curationCount, setCurationCount] = useState<number | null>(null);
@@ -524,23 +704,53 @@ export default function App() {
   const restoringView = useRef(false);
 
   useEffect(() => {
+    setupRevision.current += 1;
+    const generatedPrediction = predictionFolder.startsWith("lv-anomaly-predictions:");
     const setup: VisualizeSetup = {
       mode: analysisMode, unit: analysisUnit,
-      folders: folders.filter((folder) => !folder.startsWith("@nativeapp-folder:")),
-      folderDraft, classNames: classNamesDraft,
+      folders: setupStorageMode === "managed" ? [] : folders.filter((folder) => !api.folderGrantIds([folder])[0]),
+      folderDraft: setupStorageMode === "managed" ? "" : folderDraft, classNames: classNamesDraft,
       models: selectedModelIds, methods: selectedMethods,
-      predictionFolder: predictionFolder.startsWith("@nativeapp-folder:") ? "" : predictionFolder,
+      predictionFolder: (setupStorageMode === "managed" && !generatedPrediction) || api.folderGrantIds([predictionFolder])[0]
+        ? "" : predictionFolder,
       objectPolicy, umapReference: umapReferenceEnabled, classFile,
     };
     try { localStorage.setItem(visualizeSetupKey, JSON.stringify(setup)); } catch { /* storage is optional */ }
+
+    if (!setupStorageMode) return;
+    const serverFolders = folders.map(setupFolder);
+    const seen = [...serverFolders];
+    const pending = rememberedFolderNames.filter((name) => {
+      const current = seen.findIndex((folder) => folder.name === name && folder.grant_id);
+      if (current < 0) return true;
+      seen.splice(current, 1);
+      return false;
+    });
+    const predict = predictionFolder && !generatedPrediction ? setupFolder(predictionFolder) : null;
+    const pendingPrediction = predict?.grant_id || generatedPrediction ? "" : rememberedPredictionName;
+    if (pending.length !== rememberedFolderNames.length) setRememberedFolderNames(pending);
+    if (pendingPrediction !== rememberedPredictionName) setRememberedPredictionName(pendingPrediction);
+    const prefs: VisualizeSetupPreferences = {
+      mode: analysisMode, unit: analysisUnit, models: selectedModelIds, methods: selectedMethods,
+      object_policy: objectPolicy, umap_reference: umapReferenceEnabled, class_file: classFile, class_names: classNamesDraft,
+      folders: [...serverFolders, ...pending.map((name) => ({ name }))],
+      folder_draft: setup.folderDraft,
+      prediction_folder: predict ?? (pendingPrediction ? { name: pendingPrediction } : null),
+    };
+    const timer = window.setTimeout(() => {
+      setupWrite.current = setupWrite.current.then(() => api.saveVisualizeSetup(prefs)).catch(() => undefined);
+    }, 100);
+    return () => window.clearTimeout(timer);
   }, [analysisMode, analysisUnit, folders, folderDraft, classNamesDraft, selectedModelIds,
-    selectedMethods, predictionFolder, objectPolicy, umapReferenceEnabled, classFile]);
+    selectedMethods, predictionFolder, objectPolicy, umapReferenceEnabled, classFile,
+    setupStorageMode, rememberedFolderNames, rememberedPredictionName]);
 
   useEffect(() => {
     let active = true;
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 6500);
     async function connect() {
+      const revision = setupRevision.current;
       try {
         const health = await api.health(controller.signal);
         if (!active) return;
@@ -552,12 +762,36 @@ export default function App() {
           setWorkerStatus("incompatible");
           return;
         }
-        const response = await api.models(controller.signal);
+        const [response, settings] = await Promise.all([
+          api.models(controller.signal),
+          setupRead.current ? null : api.visualizeSetup(controller.signal).catch(() => null),
+        ]);
         if (!active) return;
         const available = response.items.filter((item) => item.available);
+        const restored = settings?.setup;
+        const restore = restored && setupRevision.current === revision;
+        if (restore) {
+          setAnalysisMode(restored.mode);
+          setAnalysisUnit(restored.unit);
+          setObjectPolicy(restored.object_policy);
+          setUmapReferenceEnabled(restored.umap_reference);
+          setSelectedMethods(restored.methods);
+          setClassNamesDraft(restored.class_names);
+          setClassFile(restored.class_file);
+          setFolders(restored.folders.map(api.restoreVisualizeFolder).filter(Boolean));
+          setFolderDraft(restored.folder_draft);
+          setRememberedFolderNames(restored.folders.filter((folder) => !folder.selection).map((folder) => folder.name));
+          if (restored.prediction_folder) setPredictionFolder(api.restoreVisualizeFolder(restored.prediction_folder));
+          else setPredictionFolder((current) => current.startsWith("lv-anomaly-predictions:") ? current : "");
+          setRememberedPredictionName(restored.prediction_folder && !restored.prediction_folder.selection ? restored.prediction_folder.name : "");
+        }
+        if (settings) {
+          setupRead.current = true;
+          setSetupStorageMode(settings.managed ? "managed" : "standalone");
+        }
         setModels(available);
         setSelectedModelIds((current) => {
-          const stillAvailable = current.filter((id) => available.some((item) => item.model_id === id));
+          const stillAvailable = (restore ? restored.models : current).filter((id) => available.some((item) => item.model_id === id));
           if (stillAvailable.length) return stillAvailable;
           const preferred = available.find((item) => item.model_id === "dinov2_vits14") || available[0];
           return preferred ? [preferred.model_id] : [];
@@ -642,19 +876,43 @@ export default function App() {
     if (!currentView) return [];
     return currentView.points.filter((point) =>
       (labelFilter === "all" || point.label === labelFilter) &&
-      (splitFilter === "all" || point.split === splitFilter),
+      (splitFilter === "all" || point.split === splitFilter) &&
+      (run?.unit !== "object" || (
+        (point.short_px == null || point.short_px >= objectMinShortPx) &&
+        (point.score == null || (point.score >= objectConfidenceMin && point.score <= objectConfidenceMax))
+      )),
     );
-  }, [currentView, labelFilter, splitFilter]);
+  }, [currentView, labelFilter, splitFilter, run?.unit, objectMinShortPx, objectConfidenceMin, objectConfidenceMax]);
+  const hasObjectConfidence = useMemo(() => run?.unit === "object" && run.records.some((record) => record.score != null), [run]);
   const labels = useMemo(() => [...new Set(run?.records.map((record) => record.label) || [])].sort(), [run]);
   const plotClassColors = useMemo(() => new Map(labels.map((label, index) => [label, visualizeClassPalette[index % visualizeClassPalette.length]])), [labels]);
   const canShowDisagreement = Boolean(currentRunId && activeModelId && (run?.records.length ?? 0) >= 3 && labels.length > 1);
   const disagreementKey = currentRunId && activeModelId ? `${currentRunId}:${activeModelId}` : null;
   const useDisagreement = canShowDisagreement && plotColorBy === "disagreement";
+  const plottedRecords = useMemo(() => useDisagreement || hiddenLegendClasses.size === 0
+    ? currentRecords : currentRecords.filter((point) => !hiddenLegendClasses.has(point.label)),
+  [currentRecords, hiddenLegendClasses, useDisagreement]);
   const currentDisagreement = disagreementResponse?.key === disagreementKey ? disagreementResponse : null;
   const disagreement = useDisagreement ? currentDisagreement?.result ?? undefined : undefined;
   const splits = useMemo(() => [...new Set(run?.records.map((record) => record.split) || [])].sort(), [run]);
   const selectedRecord = selectedIndex === null ? null : run?.records[selectedIndex] || null;
-  const viewerIndices = rankedViewerContext ?? selectedIndices;
+  const selectedDiagnosticKey = currentRunId && activeModelId && selectedRecord
+    ? JSON.stringify([currentRunId, activeModelId, selectedRecord.index]) : null;
+  const inlineDiagnosticOpen = selectedDiagnosticKey !== null && closedDiagnosticKey !== selectedDiagnosticKey;
+  const inlineDiagnosticSupported = activeModelId.startsWith("dinov2");
+  const diagnosticMatchesSelection = Boolean(diagnosticReference && selectedDiagnosticKey === JSON.stringify([
+    diagnosticReference.run_id, diagnosticReference.model_id, diagnosticReference.record_index,
+  ]));
+  const diagnosticsVisible = activeTool === "diagnostics"
+    || (activeTool === "visualize" && inlineDiagnosticOpen && inlineDiagnosticSupported && diagnosticMatchesSelection);
+  const sharedGalleryMetric = labelFilter === "all" && splitFilter === "all" ? rankingMetric : null;
+  const selectionGallery = useSelectionGallery({
+    runId: currentRunId, modelId: activeModelId, selection: selectedIndices, records: run?.records,
+    points: currentView?.points, split: splitFilter,
+    sharedRanking: sharedGalleryMetric ? rankingResults : null, sharedMetric: sharedGalleryMetric, sharedLoading: rankingLoading,
+  });
+  const viewerIndices = rankedViewerContext ?? selectionGallery.indices;
+  const rankedViewer = rankedViewerContext !== null || selectedIndices.length === 0;
   const selectedViewPosition = selectedIndex === null ? -1 : viewerIndices.indexOf(selectedIndex);
 
   useEffect(() => {
@@ -671,7 +929,19 @@ export default function App() {
   }, [activeModelId, currentDisagreement, currentRunId, disagreementKey, useDisagreement]);
 
   useEffect(() => {
-    if (activeTool !== "diagnostics" || !diagnosticReference) return;
+    setClosedDiagnosticKey((current) => current === selectedDiagnosticKey ? current : null);
+  }, [selectedDiagnosticKey]);
+
+  useEffect(() => {
+    if (activeTool !== "visualize" || !inlineDiagnosticOpen || !inlineDiagnosticSupported || !selectedDiagnosticKey
+      || !selectedRecord || diagnosticMatchesSelection) return;
+    const controller = new AbortController();
+    void openDiagnosticsReference(selectedRecord.index, selectedDiagnosticKey, controller.signal);
+    return () => controller.abort();
+  }, [activeTool, inlineDiagnosticOpen, inlineDiagnosticSupported, selectedDiagnosticKey, selectedRecord?.index, diagnosticMatchesSelection]);
+
+  useEffect(() => {
+    if (!diagnosticsVisible || !diagnosticReference) return;
     let active = true;
     api.diagnosticReference(diagnosticReference.context_id, currentRunId)
       .then((latest) => active && setDiagnosticReference(latest))
@@ -681,10 +951,10 @@ export default function App() {
         reason: "The source could not be verified; diagnostics remain blocked.",
       } : current));
     return () => { active = false; };
-  }, [activeTool, diagnosticReference?.context_id, currentRunId]);
+  }, [activeTool, diagnosticsVisible, diagnosticReference?.context_id, currentRunId]);
 
   useEffect(() => {
-    if (activeTool !== "diagnostics" || !diagnosticReference) return;
+    if (!diagnosticsVisible || !diagnosticReference) return;
     let active = true;
     api.diagnosticHeadStatus(
       diagnosticReference.context_id,
@@ -699,15 +969,20 @@ export default function App() {
     return () => { active = false; };
   }, [
     activeTool,
+    diagnosticsVisible,
     diagnosticReference?.context_id,
     diagnosticReference?.status,
     currentRunId,
     diagnosticResolution,
   ]);
   const usesKMeansBlocks = run !== null;
-  const canSearchSimilar = Boolean(run && run.records.length > 1);
+  const activeModelInRun = run?.models.includes(activeModelId) ?? false;
+  const canSearchSimilar = activeModelInRun && (run?.records.length ?? 0) > 1;
+  const selectionSearchIndex = selectedRecord?.index ?? selectedIndices[0];
   const availableDuplicateMethod = run?.unit === "object" ? "embedding" : duplicateMethod;
   const similarQueryIndex = similarChain[similarChain.length - 1] ?? null;
+  const similarKey = JSON.stringify([currentRunId, activeModelId, similarQueryIndex, similarK]);
+  const similarResults = similarResponse?.key === similarKey ? similarResponse.result : null;
   const canSearchText = Boolean(
     run?.mode === "classifier" && run.unit === "image" && activeModelId.startsWith("chinese-clip"),
   );
@@ -731,7 +1006,7 @@ export default function App() {
     setDuplicateHandoffLoading(false);
     setDuplicateError("");
     setDuplicateLoading(false);
-    setRankingResults(null);
+    setRankingResponse(null);
     setRankingError("");
     setRankingLoading(false);
     setRankingVisibleCount(24);
@@ -761,14 +1036,14 @@ export default function App() {
     const requestId = ++rankingRequest.current;
     const runId = currentRunId;
     setRankedViewerContext(null);
-    if (!runId || !run || run.records.length < 3 || !activeModelId) {
-      setRankingResults(null);
+    if (!runId || (run?.records.length ?? 0) < 3 || !activeModelInRun) {
+      setRankingResponse(null);
       setRankingError("");
       setRankingLoading(false);
       return () => { rankingRequest.current += 1; };
     }
 
-    setRankingResults(null);
+    setRankingResponse(null);
     setRankingError("");
     setRankingLoading(true);
     api.rankings(runId, {
@@ -778,7 +1053,7 @@ export default function App() {
       split_filter: splitFilter === "all" ? undefined : splitFilter,
     }).then((result) => {
       if (rankingRequest.current !== requestId) return;
-      setRankingResults(result);
+      setRankingResponse({ key: rankingKey, result });
       setRankingVisibleCount(24);
     }).catch((reason: unknown) => {
       if (rankingRequest.current !== requestId) return;
@@ -787,19 +1062,19 @@ export default function App() {
       if (rankingRequest.current === requestId) setRankingLoading(false);
     });
     return () => { rankingRequest.current += 1; };
-  }, [currentRunId, run?.records.length, activeModelId, rankingMetric, labelFilter, splitFilter]);
+  }, [currentRunId, run?.records.length, activeModelId, activeModelInRun, rankingMetric, labelFilter, splitFilter, rankingKey]);
 
   useEffect(() => {
     const requestId = ++similarRequest.current;
     const runId = currentRunId;
     if (!similarChain.length || !runId || !canSearchSimilar || similarQueryIndex === null) {
-      setSimilarResults(null);
+      setSimilarResponse(null);
       setSimilarLoading(false);
       setSimilarError("");
       return () => { similarRequest.current += 1; };
     }
 
-    setSimilarResults(null);
+    setSimilarResponse(null);
     setSimilarError("");
     setSimilarLoading(true);
     api.similarImages(runId, {
@@ -807,7 +1082,7 @@ export default function App() {
       query_index: similarQueryIndex,
       k: similarK,
     }).then((result) => {
-      if (similarRequest.current === requestId) setSimilarResults(result);
+      if (similarRequest.current === requestId) setSimilarResponse({ key: similarKey, result });
     }).catch((reason: unknown) => {
       if (similarRequest.current !== requestId) return;
       setSimilarError(reason instanceof Error ? reason.message : "Could not find similar images.");
@@ -815,7 +1090,7 @@ export default function App() {
       if (similarRequest.current === requestId) setSimilarLoading(false);
     });
     return () => { similarRequest.current += 1; };
-  }, [currentRunId, canSearchSimilar, similarChain.length, similarQueryIndex, activeModelId, similarK]);
+  }, [currentRunId, canSearchSimilar, similarChain.length, similarQueryIndex, activeModelId, similarK, similarKey]);
 
   useEffect(() => {
     const requestId = ++blockRequest.current;
@@ -839,6 +1114,9 @@ export default function App() {
       k: blockCount,
       label_filter: labelFilter === "all" ? null : labelFilter,
       split_filter: splitFilter === "all" ? null : splitFilter,
+      ...(run?.unit === "object" ? {
+        min_short_px: objectMinShortPx, confidence_min: objectConfidenceMin, confidence_max: objectConfidenceMax,
+      } : {}),
       block_id: blockId,
     }).then((result) => {
       if (blockRequest.current !== requestId) return;
@@ -858,6 +1136,7 @@ export default function App() {
   }, [
     dimension, usesKMeansBlocks, currentRunId, currentView, currentRecords.length,
     activeModelId, blockCount, labelFilter, splitFilter, selectedBlock,
+    run?.unit, objectMinShortPx, objectConfidenceMin, objectConfidenceMax,
   ]);
 
   function toggleSelection(index: number) {
@@ -880,6 +1159,21 @@ export default function App() {
     setSelectedIndex(additions[additions.length - 1]);
   }
 
+  function selectMainPlotPoint(index: number, additive: boolean) {
+    const picked = !additive ? [index] : selectedIndices.includes(index)
+      ? selectedIndices.filter((current) => current !== index)
+      : [...selectedIndices, index];
+    selectMainPlotArea(picked);
+  }
+
+  function selectMainPlotArea(indices: number[]) {
+    const picked = [...new Set(indices)].filter((index) => run?.records[index] !== undefined);
+    if (!picked.length || (picked.length === selectedIndices.length && picked.every((index, position) => index === selectedIndices[position]))) return;
+    setRankedViewerContext(null);
+    setSelectedIndices(picked);
+    setSelectedIndex(null);
+  }
+
   function clearSelection() {
     setRankedViewerContext(null);
     setSelectedIndices([]);
@@ -898,9 +1192,10 @@ export default function App() {
     try {
       const result = await api.addCuration(currentRunId, indices, source, "", scores);
       setCurationCount(result.total);
-      setNotice(`Added ${result.added} item(s) to curation; skipped ${result.skipped} duplicate(s).`);
+      setNotice(t(`Added ${result.added} item(s) to curation; skipped ${result.skipped} duplicate(s).`,
+        `已加入策展清單 ${result.added} 筆，略過 ${result.skipped} 筆重複項目。`));
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not add the selected images to curation.");
+      setError(reason instanceof Error ? reason.message : t("Could not add the selected images to curation.", "無法將選取的影像加入策展清單。"));
     } finally {
       setAddingToCuration(false);
     }
@@ -949,7 +1244,7 @@ export default function App() {
     setSimilarK(Math.min(9, Math.max(1, (run?.records.length || 1) - 1)));
     setSelectedIndex(index);
     setSimilarChain([index]);
-    setSimilarResults(null);
+    setSimilarResponse(null);
     setSimilarError("");
   }
 
@@ -964,7 +1259,7 @@ export default function App() {
 
   function closeSimilarSearch() {
     setSimilarChain([]);
-    setSimilarResults(null);
+    setSimilarResponse(null);
     setSimilarError("");
   }
 
@@ -1284,7 +1579,7 @@ export default function App() {
       return;
     }
     try {
-      const chosen = api.acceptFolderSelection(await window.cimHost.chooseFile());
+      const chosen = await api.chooseNativeFolders();
       chosen.forEach((path) => addFolder(path));
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : t("The folder picker failed.", "無法開啟資料夾選擇視窗。"));
@@ -1294,7 +1589,7 @@ export default function App() {
   async function choosePredictionFolder() {
     if (!window.cimHost?.chooseFile) return;
     try {
-      const paths = api.acceptFolderSelection(await window.cimHost.chooseFile());
+      const paths = await api.chooseNativeFolders();
       if (!paths.length) return;
       if (paths.length !== 1) throw new Error(t("Choose one predictions folder.", "請選擇一個預測資料夾。"));
       setPredictionFolder(paths[0]);
@@ -1321,7 +1616,9 @@ export default function App() {
       setAnalysisMode(analysisMode);
       setAnalysisUnit(analysisUnit);
       setFolders(folders);
+      setRememberedFolderNames(rememberedFolderNames);
       setFolderDraft(folderDraft);
+      setPredictionFolder(predictionFolder);
       setClassNamesDraft(classNamesDraft);
       setClassFile(classFile);
       setObjectPolicy(objectPolicy);
@@ -1354,6 +1651,7 @@ export default function App() {
     setUmapReferenceEnabled(false);
     setUmapRebuildRequested(false);
     setFolders([]);
+    setRememberedFolderNames([]);
     setFolderDraft("");
     setClassNamesDraft("");
     clearDisplayedRun();
@@ -1376,10 +1674,16 @@ export default function App() {
     setBlockData(null);
     setLabelFilter("all");
     setSplitFilter("all");
+    setHiddenLegendClasses(new Set());
+    setObjectImageView("crop");
     setDimension(2);
   }
 
   async function runAnalysis() {
+    if (rememberedFolderNames.length) {
+      setError(t("Choose the remaining folders again or remove them from the saved setup.", "請重新選取其餘資料夾，或從已儲存的設定移除它們。"));
+      return;
+    }
     const selectedFolders = [...folders];
     const draft = folderDraft.trim();
     if (draft && !selectedFolders.includes(draft)) selectedFolders.push(draft);
@@ -1411,20 +1715,31 @@ export default function App() {
         folderGrantIds: api.folderGrantIds(selectedFolders),
         ...(analysisUnit === "object" ? { objectPolicy } : {}),
       }),
+      selectedFolders,
     );
   }
 
   async function runDemoAnalysis() {
-    await executeVisualization(api.createVisualizeDemo, true);
+    await executeVisualization(api.createVisualizeDemo, [], true);
   }
 
-  async function executeVisualization(createJob: () => Promise<{ job_id: string }>, demo = false) {
+  async function executeVisualization(createJob: () => Promise<{ job_id: string }>, submittedFolders: string[], demo = false) {
+    const launchFocus = document.activeElement;
+    const submission = { mode: analysisMode, folders: submittedFolders, showResult: true };
+    pendingVisualization.current = submission;
     setError("");
     setNotice("");
     setBusy(true);
     setJob(null);
     try {
       const created = await createJob();
+      if (submission.showResult) {
+        setSetupOpen(false);
+        requestAnimationFrame(() => {
+          const active = document.activeElement;
+          if (active === launchFocus || active === document.body) visualizeHeading.current?.focus();
+        });
+      }
       setJob({
         job_id: created.job_id,
         state: "queued",
@@ -1444,61 +1759,92 @@ export default function App() {
         if (["completed", "failed", "cancelled"].includes(latest.state)) break;
         await pause(350);
       }
+      if (!submission.showResult) return;
       if (!latest || !["completed", "failed", "cancelled"].includes(latest.state)) {
-        throw new Error("The analysis is taking too long. Cancel it and retry with a smaller dataset.");
+        throw new Error(t("The analysis is taking too long. Cancel it and retry with a smaller dataset.", "分析等待時間過長。可取消後改用較小的資料集重試。"));
       }
-      if (latest.state === "failed") throw new Error(latest.error?.message || "The analysis failed.");
+      if (latest.state === "failed") throw new Error(latest.error?.message || t("The analysis failed.", "分析失敗。"));
       if (latest.state === "cancelled") {
+        setSetupOpen(true);
         setNotice(t("Analysis cancelled. You can update the selection and run it again.", "分析已取消。可調整設定後重新執行。"));
         return;
       }
-      if (!latest.run_id) throw new Error("The worker completed without returning a run result.");
+      if (!latest.run_id) throw new Error(t("The worker completed without returning a run result.", "分析服務已完成，但未回傳結果。"));
       const result = await api.run(latest.run_id);
+      if (!submission.showResult) return;
       resetResultViewport();
       setRun(result);
       setCurrentRunId(latest.run_id);
-      setLastRunSetup(currentSetup);
+      setLastRunSetup({ key: currentSetup, folders: submittedFolders });
       setModeUndo(null);
-      if (window.matchMedia("(max-width: 640px)").matches) {
-        setSetupOpen(false);
-        requestAnimationFrame(() => visualizeHeading.current?.focus());
-      }
       setPlotColorBy("class");
       setDisagreementResponse(null);
       if (umapReferenceEnabled && result.umap_reference?.enabled) setUmapRebuildRequested(false);
       const demoNotice = demo ? t("The detector sample is ready. Your own analysis setup is still available.", "偵測範例已完成。原先的分析設定已保留。") : "";
-      setNotice([demoNotice, ...result.warnings].filter(Boolean).join(" "));
+      setNotice([demoNotice, ...result.warnings.map((warning) => t(warning, traditionalRunWarning(warning)))].filter(Boolean).join(" "));
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "The analysis failed.");
+      if (submission.showResult) {
+        setSetupOpen(true);
+        setError(reason instanceof Error ? reason.message : t("The analysis failed.", "分析失敗。"));
+      }
     } finally {
+      pendingVisualization.current = null;
       setBusy(false);
+      if (!submission.showResult) setJob(null);
     }
   }
 
-  async function openDiagnosticsReference(recordIndex: number) {
+  async function openDiagnosticsReference(recordIndex: number, inlineKey?: string, signal?: AbortSignal) {
     if (!currentRunId || !run || !activeModelId) return;
-    setError("");
+    if (diagnosticReference?.run_id === currentRunId && diagnosticReference.model_id === activeModelId
+      && diagnosticReference.record_index === recordIndex) {
+      if (!inlineKey) setActiveTool("diagnostics");
+      return;
+    }
+    if (inlineKey) setInlineDiagnosticError(null);
+    else setError("");
+    const requestId = ++diagnosticRequest.current;
     try {
       const reference = await api.createDiagnosticReference(currentRunId, recordIndex, activeModelId);
+      if (signal?.aborted || requestId !== diagnosticRequest.current) return;
       setDiagnosticReference(reference);
-      setDiagnosticResolution(224);
+      setDiagnosticResolution(reference.unit === "object" ? run.object_policy?.target_res ?? 224 : 224);
+      setDiagnosticScope(reference.unit === "object" ? "object_crop" : "whole_image");
+      setDiagnosticHeadIndex((current) => Math.min(current, (dinoDiagnosticHeads[reference.model_id] ?? 6) - 1));
+      setDiagnosticTargetClass("");
       setDiagnosticHeadStatus(null);
+      setDiagnosticHeadLoading(false);
       setDiagnosticHeadError("");
       setDiagnosticExplanation(null);
+      setDiagnosticExplanationLoading(false);
       setDiagnosticExplanationError("");
-      setActiveTool("diagnostics");
+      if (!inlineKey) setActiveTool("diagnostics");
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not create the diagnostics reference.");
+      if (!signal?.aborted && requestId === diagnosticRequest.current) {
+        setDiagnosticExplanationLoading(false);
+        const message = reason instanceof Error ? reason.message : t("Could not create the diagnostics reference.", "無法建立診斷來源。");
+        if (inlineKey) setInlineDiagnosticError({ key: inlineKey, message });
+        else setError(message);
+      }
     }
   }
 
   async function recheckDiagnosticsReference() {
     if (!diagnosticReference) return;
-    setDiagnosticHeadStatus(null);
+    const contextId = diagnosticReference.context_id;
+    const requestId = diagnosticRequest.current;
     try {
-      const latest = await api.diagnosticReference(diagnosticReference.context_id, currentRunId);
+      const latest = await api.diagnosticReference(contextId, currentRunId);
+      if (requestId !== diagnosticRequest.current) return;
       setDiagnosticReference(latest);
+      if (latest.status !== "current") {
+        setDiagnosticHeadStatus(null);
+        setDiagnosticExplanation(null);
+      }
     } catch {
+      if (requestId !== diagnosticRequest.current) return;
+      setDiagnosticHeadStatus(null);
+      setDiagnosticExplanation(null);
       setDiagnosticReference((current) => current ? {
         ...current,
         status: "stale",
@@ -1509,6 +1855,7 @@ export default function App() {
 
   async function buildDiagnosticHead() {
     if (!diagnosticReference || !currentRunId || currentRunId !== diagnosticReference.run_id) return;
+    const requestId = diagnosticRequest.current;
     setDiagnosticHeadLoading(true);
     setDiagnosticHeadError("");
     setDiagnosticHeadStatus(null);
@@ -1518,24 +1865,28 @@ export default function App() {
         diagnosticResolution,
         currentRunId,
       );
+      if (requestId !== diagnosticRequest.current) return;
       setDiagnosticHeadStatus(status);
       setDiagnosticExplanation(null);
       setDiagnosticExplanationError("");
     } catch (reason) {
-      setDiagnosticHeadError(reason instanceof Error ? reason.message : "The classifier head could not be prepared.");
-      setDiagnosticHeadStatus({
-        status: "not_ready",
-        resolution: diagnosticResolution,
-        reason: "No matching head was saved; you can retry this action.",
-      });
+      if (requestId === diagnosticRequest.current) {
+        setDiagnosticHeadError(reason instanceof Error ? reason.message : t("The classifier head could not be prepared.", "無法準備分類頭。"));
+        setDiagnosticHeadStatus({
+          status: "not_ready",
+          resolution: diagnosticResolution,
+          reason: "No matching head was saved; you can retry this action.",
+        });
+      }
     } finally {
-      setDiagnosticHeadLoading(false);
+      if (requestId === diagnosticRequest.current) setDiagnosticHeadLoading(false);
     }
   }
 
   async function runDiagnosticExplanation() {
     if (!diagnosticReference || !currentRunId || currentRunId !== diagnosticReference.run_id) return;
-    if (diagnosticHeadStatus?.status !== "ready") return;
+    if (!canExplainDiagnostic) return;
+    const requestId = ++diagnosticRequest.current;
     setDiagnosticExplanationLoading(true);
     setDiagnosticExplanationError("");
     setDiagnosticExplanation(null);
@@ -1544,16 +1895,20 @@ export default function App() {
         current_run_id: currentRunId,
         resolution: diagnosticResolution,
         method: diagnosticMethod,
+        scope: diagnosticMethod === "attention" ? diagnosticScope : undefined,
         attention_method: diagnosticAttentionMethod,
         head_index: diagnosticAttentionMethod === "single_head" ? diagnosticHeadIndex : null,
         target_class: diagnosticMethod === "gradcam" && diagnosticTargetClass ? diagnosticTargetClass : null,
         display_mode: diagnosticDisplayMode,
       };
-      setDiagnosticExplanation(await api.createDiagnosticExplanation(diagnosticReference.context_id, input));
+      const result = await api.createDiagnosticExplanation(diagnosticReference.context_id, input);
+      if (requestId === diagnosticRequest.current) setDiagnosticExplanation(result);
     } catch (reason) {
-      setDiagnosticExplanationError(reason instanceof Error ? reason.message : "The explanation could not be generated.");
+      if (requestId === diagnosticRequest.current) {
+        setDiagnosticExplanationError(reason instanceof Error ? reason.message : t("The explanation could not be generated.", "無法產生歸因結果。"));
+      }
     } finally {
-      setDiagnosticExplanationLoading(false);
+      if (requestId === diagnosticRequest.current) setDiagnosticExplanationLoading(false);
     }
   }
 
@@ -1561,9 +1916,11 @@ export default function App() {
     if (!diagnosticExplanation) return;
     const metadata = Object.fromEntries(
       Object.entries(diagnosticExplanation).filter(([key]) =>
-        key !== "model_input_png_base64" && key !== "overlay_png_base64",
+        !key.endsWith("_png_base64"),
       ),
     );
+    metadata.overlay_opacity = diagnosticOpacity;
+    metadata.show_patch_grid = diagnosticShowGrid;
     const blob = new Blob([JSON.stringify(metadata, null, 2)], { type: "application/json" });
     const objectUrl = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
@@ -1593,6 +1950,7 @@ export default function App() {
 
   function navigateTo(tool: Workspace, section?: "feedback") {
     if (activeTool === "groupdiff" && tool !== "groupdiff") groupDiffScrollPosition.current = window.scrollY;
+    if (tool === "visualize" && activeTool !== tool && !window.matchMedia(compactSetupQuery).matches) setSetupOpen(true);
     if (section === "feedback") setFeedbackRequest((current) => current + 1);
     else setFeedbackRequest(0);
     if (retainedWorkspaces.has(tool)) {
@@ -1634,24 +1992,316 @@ export default function App() {
   const canPickFolder = Boolean(window.cimHost?.chooseFile);
   const canReviewRun = Boolean(run && currentRunId);
   const hasDiagnostics = Boolean(diagnosticReference);
+  const diagnosticsSupported = Boolean(diagnosticReference?.model_id.startsWith("dinov2"));
+  const diagnosticHeadLimit = dinoDiagnosticHeads[diagnosticReference?.model_id ?? ""] ?? 6;
+  const diagnosticResolutions = diagnosticReference?.unit === "object" ? [168, 196, 224, 280, 336, 392, 448] : [224, 336, 448];
+  const canExplainDiagnostic = diagnosticsSupported && diagnosticReference?.status === "current"
+    && currentRunId === diagnosticReference.run_id
+    && (diagnosticMethod === "attention" || diagnosticHeadStatus?.status === "ready");
+  const showingObjectCrop = run?.unit === "object" && objectImageView === "crop";
+  const canShowAnnotationBoxes = run?.mode === "detector" && run.class_names.length > 0 && !showingObjectCrop;
+  const showSelectedBox = run?.unit === "object" && !showingObjectCrop && showAnnotationOverlay;
   const selectedImageUrl = selectedRecord && run && currentRunId
-    ? `/api/v1/runs/${encodeURIComponent(currentRunId)}/images/${selectedRecord.index}${run.mode === "detector" && run.unit === "image" && showAnnotationOverlay ? "/overlay" : ""}`
+    ? `/api/v1/runs/${encodeURIComponent(currentRunId)}/images/${selectedRecord.index}${showingObjectCrop ? "/crop" : canShowAnnotationBoxes && showAnnotationOverlay ? "/overlay" : ""}`
     : "";
   const filteredSelectionCount = useMemo(() => {
     if (!selectedIndices.length) return 0;
-    const visible = new Set(currentRecords.map(({ index }) => index));
+    const visible = new Set(plottedRecords.map(({ index }) => index));
     return selectedIndices.filter((index) => !visible.has(index)).length;
-  }, [selectedIndices, currentRecords]);
+  }, [selectedIndices, plottedRecords]);
   const displayingPreviousRun = Boolean(run && job?.run_id !== currentRunId);
-  const setupChanged = Boolean(run && lastRunSetup && currentSetup !== lastRunSetup);
+  const setupChanged = Boolean(run && lastRunSetup && currentSetup !== lastRunSetup.key);
   const runRequirement = workerStatus === "connecting" ? t("Waiting for the local worker.", "等待本機運算服務連線。")
     : workerStatus === "offline" ? t("Start the LV local worker, then select Retry in the header.", "請啟動 LV 本機服務，再按上方的「重試」。")
     : workerStatus === "incompatible" ? t("Start the worker that came with this version of LV, then retry.", "請啟動與此版本相符的 LV 服務後重試。")
     : !models.length ? t("A local feature model is required.", "請先安裝本機特徵模型。")
+    : rememberedFolderNames.length ? t("Choose the remaining folders again or remove them from the saved setup.", "請重新選取其餘資料夾，或從已儲存的設定移除它們。")
     : !hasFolders ? t("Add at least one image folder.", "請先加入至少一個影像資料夾。")
     : !selectedModelIds.length ? t("Select a feature model.", "請選擇特徵模型。")
     : !selectedMethods.length ? t("Select a projection method.", "請選擇投影方法。")
     : "";
+  const analysisFeedback = <>
+    {error && <div className="alert alert-error" role="alert">{error}</div>}
+    {notice && <div className="alert alert-info" role="status">{notice}</div>}
+  </>;
+  const analysisCancel = busy && <button className="cancel-button" type="button" onClick={cancelAnalysis}
+    disabled={!job?.can_cancel || job.state === "cancelling"}>{t("Cancel analysis", "取消分析")}</button>;
+
+  const diagnosticContent = diagnosticReference && diagnosticsVisible ? <>
+    <div
+      className={`diagnostic-reference-status diagnostic-status-${diagnosticReference.status}`}
+      data-testid="diagnostic-reference-status"
+      role={diagnosticReference.status === "current" ? "status" : "alert"}
+      aria-live="polite"
+    >
+      {t(`Context ${diagnosticReference.status}: ${diagnosticReference.reason}`, {
+        current: "來源已確認，所選資料與這次資料探索一致。",
+        stale: "來源影像已變更或目前無法驗證。請重新分析資料後再開啟診斷。",
+        incompatible: "資料探索已產生新結果。此診斷來源屬於先前的分析。",
+      }[diagnosticReference.status])}
+    </div>
+    <dl className="diagnostic-reference-details">
+      <div><dt>{t("Image", "影像")}</dt><dd data-testid="diagnostic-reference-image">{diagnosticReference.filename}</dd></div>
+      <div><dt>{t("Label / split", "類別／資料分割")}</dt><dd>{diagnosticReference.label || "—"} / {diagnosticReference.split || "—"}</dd></div>
+      <div><dt>{t("Model", "模型")}</dt><dd>{diagnosticReference.model_id}</dd></div>
+      <div><dt>{t("Visualize run", "資料探索分析")}</dt><dd data-testid="diagnostic-reference-run">{diagnosticReference.run_id}</dd></div>
+      <div><dt>{t("Source SHA-256", "來源 SHA-256")}</dt><dd data-testid="diagnostic-reference-hash">{diagnosticReference.source_sha256 || t("Unavailable", "無法取得")}</dd></div>
+      {diagnosticReference.object_index !== null && <div><dt>{t("Object", "物件")}</dt><dd>{diagnosticReference.object_index + 1}</dd></div>}
+    </dl>
+    <p className="diagnostics-no-auto-inference" data-testid="diagnostics-no-auto-inference">{t("Opening this page only checks the selected source reference. It does not start model inference.", "開啟此頁只會確認所選影像的來源。按下分析按鈕後才會執行模型推論。")}</p>
+    <section className="diagnostic-head-panel" aria-labelledby="diagnostic-head-title">
+      <h2 id="diagnostic-head-title">{t("Classifier head", "分類頭")}</h2>
+      <label htmlFor="diagnostic-resolution">{t("Analysis resolution", "分析解析度")}</label>
+      <select
+        id="diagnostic-resolution"
+        data-testid="diagnostic-resolution"
+        value={diagnosticResolution}
+        disabled={diagnosticExplanationLoading || diagnosticHeadLoading}
+        onChange={(event) => {
+          setDiagnosticResolution(Number(event.target.value) as DiagnosticResolution);
+          setDiagnosticHeadStatus(null);
+          setDiagnosticHeadError("");
+          setDiagnosticExplanation(null);
+          setDiagnosticExplanationError("");
+        }}
+      >
+        {diagnosticResolutions.map((size) => <option key={size} value={size}>
+          {t(`${size}×${size} · ${size / 14}×${size / 14} patches`, `${size}×${size}・${size / 14}×${size / 14} 區塊`)}
+        </option>)}
+      </select>
+      {diagnosticHeadStatus && <div
+        className={`diagnostic-head-status diagnostic-status-${diagnosticHeadStatus.status === "ready" ? "current" : diagnosticHeadStatus.status === "not_ready" ? "stale" : diagnosticHeadStatus.status}`}
+        data-testid="diagnostic-head-status"
+        role={diagnosticHeadStatus.status === "ready" || diagnosticHeadStatus.status === "not_ready" ? "status" : "alert"}
+        aria-live="polite"
+      >
+        {diagnosticHeadStatus.status === "ready"
+          ? t(`Head ready: ${diagnosticHeadStatus.resolution}×${diagnosticHeadStatus.resolution} · ${diagnosticHeadStatus.training_samples} records · ${diagnosticHeadStatus.classes?.join(", ") || "no classes"}${diagnosticHeadStatus.reused ? " · reused" : ""}`,
+            `分類頭已就緒・${diagnosticHeadStatus.resolution}×${diagnosticHeadStatus.resolution}・${diagnosticHeadStatus.training_samples} 筆資料・${diagnosticHeadStatus.classes?.join("、") || "無類別"}${diagnosticHeadStatus.reused ? "・沿用" : ""}`)
+          : diagnosticHeadStatus.status === "not_ready"
+            ? t(`Head not prepared: ${diagnosticHeadStatus.reason}`, "尚未準備符合此解析度的分類頭。")
+            : t(`Head ${diagnosticHeadStatus.status}: ${diagnosticHeadStatus.reason}`, "來源或分析結果已改變，請以目前資料重新準備分類頭。")}
+      </div>}
+      {diagnosticHeadError && <div className="alert alert-error" role="alert">{diagnosticHeadError}</div>}
+      <button
+        type="button"
+        className="secondary-action diagnostic-head-build"
+        data-testid="diagnostic-head-build"
+        disabled={!diagnosticsSupported || diagnosticHeadLoading || diagnosticExplanationLoading || diagnosticHeadStatus?.status !== "not_ready" || diagnosticReference.status !== "current" || currentRunId !== diagnosticReference.run_id}
+        onClick={buildDiagnosticHead}
+      >
+        {diagnosticHeadLoading
+          ? t(`Preparing ${diagnosticResolution}×${diagnosticResolution} head…`, `正在準備 ${diagnosticResolution}×${diagnosticResolution} 分類頭…`)
+          : diagnosticHeadStatus?.status === "ready"
+            ? t(`Head ready for ${diagnosticResolution}×${diagnosticResolution}`, `${diagnosticResolution}×${diagnosticResolution} 分類頭已就緒`)
+            : t(`Build ${diagnosticResolution}×${diagnosticResolution} classifier head`, `準備 ${diagnosticResolution}×${diagnosticResolution} 分類頭`)}
+      </button>
+      <p className="field-note">{t("Grad-CAM requires a head trained for this Visualize run, model, analysis scope, pooling, and exact resolution. DINO Attention can run without a head.", "Grad-CAM 需要針對這次資料探索、模型、分析單位、特徵擷取方式及指定解析度準備分類頭。DINO Attention 可直接執行。")}</p>
+    </section>
+    <section className="diagnostic-explanation-panel" aria-labelledby="diagnostic-explanation-title">
+      <h2 id="diagnostic-explanation-title">{t("Run classification evidence", "執行分類歸因")}</h2>
+      <p className="field-note">{t("Patch evidence shows coarse model behavior and cannot locate a defect precisely.", "區塊歸因圖只能輔助觀察模型行為，無法精確定位瑕疵。")}</p>
+      {!diagnosticsSupported && <p className="alert alert-info">{t(`Install and select a local DINOv2 model to use explainability. The selected model is ${diagnosticReference.model_id}.`, `歸因分析需要已安裝的 DINOv2 模型。目前選取的是 ${diagnosticReference.model_id}。`)}</p>}
+      <div className="diagnostic-explanation-controls">
+        <label>
+          {t("Evidence method", "歸因方法")}
+          <select
+            data-testid="diagnostic-method"
+            value={diagnosticMethod}
+            disabled={diagnosticExplanationLoading}
+            onChange={(event) => {
+              setDiagnosticMethod(event.target.value as "attention" | "gradcam");
+              setDiagnosticExplanation(null);
+              setDiagnosticExplanationError("");
+            }}
+          >
+            <option value="attention">DINO Attention</option>
+            <option value="gradcam">{t("Classifier Grad-CAM", "分類 Grad-CAM")}</option>
+          </select>
+        </label>
+        {diagnosticMethod === "attention" ? <>
+          {diagnosticReference.unit === "object" && <label>
+            {t("Analysis scope", "分析單位")}
+            <select data-testid="diagnostic-scope" value={diagnosticScope} disabled={diagnosticExplanationLoading} onChange={(event) => {
+              setDiagnosticScope(event.target.value as DiagnosticScope);
+              setDiagnosticExplanation(null);
+              setDiagnosticExplanationError("");
+            }}>
+              <option value="object_crop">{t("Object crop", "物件裁切圖")}</option>
+              <option value="whole_image">{t("Whole image (context)", "整張影像（脈絡）")}</option>
+            </select>
+          </label>}
+          <label>
+            {t("Attention recipe", "Attention 設定")}
+            <select
+              data-testid="diagnostic-attention-method"
+              value={diagnosticAttentionMethod}
+              disabled={diagnosticExplanationLoading}
+              onChange={(event) => {
+                setDiagnosticAttentionMethod(event.target.value as DiagnosticExplanationInput["attention_method"]);
+                setDiagnosticExplanation(null);
+              }}
+            >
+              <option value="last_layer_head_mean">{t("Last layer, mean of heads", "最後一層各頭平均")}</option>
+              <option value="single_head">{t("Single attention head", "指定單一注意力頭")}</option>
+              <option value="rollout">{t("Attention rollout (experimental)", "Attention rollout（實驗）")}</option>
+            </select>
+          </label>
+          {diagnosticAttentionMethod === "single_head" && <label>
+            {t("Attention head index", "注意力頭索引")}
+            <input
+              data-testid="diagnostic-attention-head-index"
+              type="number"
+              min={0}
+              max={diagnosticHeadLimit - 1}
+              disabled={diagnosticExplanationLoading}
+              value={diagnosticHeadIndex}
+              onChange={(event) => { setDiagnosticHeadIndex(Math.max(0, Math.min(diagnosticHeadLimit - 1, Math.floor(Number(event.target.value) || 0)))); setDiagnosticExplanation(null); }}
+            />
+          </label>}
+        </> : <>
+          <label>
+            {t("Target class", "目標類別")}
+            <select
+              data-testid="diagnostic-target-class"
+              value={diagnosticTargetClass}
+              disabled={diagnosticExplanationLoading}
+              onChange={(event) => {
+                setDiagnosticTargetClass(event.target.value);
+                setDiagnosticExplanation(null);
+              }}
+            >
+              <option value="">{t("Actual top-1 (automatic)", "實際最高分的類別（自動）")}</option>
+              {(diagnosticHeadStatus?.classes || []).map((name) => <option key={name} value={name}>{name}</option>)}
+            </select>
+          </label>
+          <label>
+            {t("Evidence view", "歸因呈現")}
+            <select
+              data-testid="diagnostic-display-mode"
+              value={diagnosticDisplayMode}
+              disabled={diagnosticExplanationLoading}
+              onChange={(event) => {
+                setDiagnosticDisplayMode(event.target.value as "signed" | "positive");
+                setDiagnosticExplanation(null);
+              }}
+            >
+              <option value="signed">{t("Signed: supports target / reference", "帶方向：支持目標／對照類別")}</option>
+              <option value="positive">{t("Positive target evidence only", "只看支持目標類別的證據")}</option>
+            </select>
+          </label>
+        </>}
+      </div>
+      {diagnosticMethod === "attention" && diagnosticReference.unit === "object" && diagnosticScope === "whole_image" && <p className="alert alert-info" data-testid="diagnostic-context-only">{t("This attention map is for whole-image context. The selected object embedding uses its crop.", "整張影像的注意力圖用來查看周圍脈絡。所選物件的特徵仍來自裁切圖。")}</p>}
+      {diagnosticExplanationError && <div className="alert alert-error" data-testid="diagnostic-explanation-error" role="alert">{diagnosticExplanationError}</div>}
+      <button
+        type="button"
+        className="secondary-action diagnostic-explain-run"
+        data-testid="diagnostic-explain-run"
+        disabled={diagnosticExplanationLoading || diagnosticHeadLoading || !canExplainDiagnostic}
+        onClick={runDiagnosticExplanation}
+      >
+        {diagnosticExplanationLoading ? t("Running explanation…", "正在計算歸因…") : t("Run explanation", "分析此圖")}
+      </button>
+      {diagnosticExplanation && diagnosticReference.status === "current" && currentRunId === diagnosticReference.run_id && <div className="diagnostic-explanation-result" data-testid="diagnostic-explanation-result">
+        <div className="diagnostic-explanation-summary">
+          {diagnosticExplanation.predicted_class !== null && diagnosticExplanation.predicted_probability !== null && <div>
+            <span className="eyebrow">{t("CLASSIFICATION", "分類結果")}</span>
+            <strong data-testid="diagnostic-predicted-class">{diagnosticExplanation.predicted_class}</strong>
+            <small>{(diagnosticExplanation.predicted_probability * 100).toFixed(1)}% top-1 confidence · {diagnosticExplanation.resolution}×{diagnosticExplanation.resolution} · {diagnosticExplanation.scope}</small>
+          </div>}
+          {diagnosticExplanation.method === "gradcam" && <div>
+            <span className="eyebrow">{t("TARGET / REFERENCE", "目標／對照")}</span>
+            <strong data-testid="diagnostic-target-result">{diagnosticExplanation.target_class} / {diagnosticExplanation.reference_class}</strong>
+            <small>{diagnosticExplanation.is_predicted_target ? "Target matches actual top-1" : "Counterfactual target hypothesis"} · margin {diagnosticExplanation.target_score?.toFixed(4)}</small>
+          </div>}
+        </div>
+        <div className="diagnostic-export-actions">
+          <a
+            className="secondary-action"
+            data-testid="diagnostic-download-png"
+            href={`data:image/png;base64,${diagnosticExplanation.overlay_png_base64}`}
+            download="diagnostic-overlay.png"
+            onClick={(event) => {
+              if (diagnosticOpacity === defaultDiagnosticOpacity && !diagnosticShowGrid) return;
+              event.preventDefault();
+              void exportDiagnosticOverlay(diagnosticExplanation, diagnosticOpacity, diagnosticShowGrid)
+                .catch(() => setDiagnosticExplanationError(t("Could not download the displayed overlay.", "無法下載目前的疊圖。")));
+            }}
+          >{t("Download overlay PNG", "下載疊圖 PNG")}</a>
+          <button
+            type="button"
+            className="secondary-action"
+            data-testid="diagnostic-download-json"
+            onClick={downloadDiagnosticJson}
+          >{t("Download evidence JSON", "下載證據 JSON")}</button>
+        </div>
+        <div className="diagnostic-overlay-controls">
+          <label>{t("Overlay opacity", "疊圖透明度")} <output>{Math.round(diagnosticOpacity * 100)}%</output>
+            <input type="range" min={0} max={1} step={0.05} value={diagnosticOpacity}
+              aria-label={t("Overlay opacity", "疊圖透明度")} onChange={(event) => setDiagnosticOpacity(Number(event.target.value))} />
+          </label>
+          <label><input type="checkbox" checked={diagnosticShowGrid} onChange={(event) => setDiagnosticShowGrid(event.target.checked)} />
+            {t("Show patch grid", "顯示區塊格線")}
+          </label>
+        </div>
+        <div className="diagnostic-evidence-layout">
+          <figure className="diagnostic-source-preview">
+            <img
+              src={`/api/v1/runs/${encodeURIComponent(diagnosticExplanation.run_id)}/images/${diagnosticExplanation.record_index}`}
+              alt={diagnosticReference.filename}
+            />
+            <figcaption>{t("Selected source image", "所選來源影像")}</figcaption>
+          </figure>
+          <DiagnosticImagePreview result={diagnosticExplanation} opacity={diagnosticOpacity} showGrid={diagnosticShowGrid}
+            alt={t(`Preprocessed ${diagnosticExplanation.scope} model input`, "預處理後的模型輸入")}
+            caption={t("Exact preprocessed model input", "實際送入模型的影像")} />
+          <DiagnosticImagePreview result={diagnosticExplanation} opacity={diagnosticOpacity} showGrid={diagnosticShowGrid} overlay
+            alt={t(`${diagnosticExplanation.method} evidence overlay`, `${diagnosticExplanation.method} 歸因疊圖`)}
+            caption={diagnosticExplanation.method === "gradcam" && diagnosticExplanation.score_mode === "signed"
+              ? t("Signed evidence: blue lowers target–reference margin, white is neutral, red raises it; not a segmentation mask", "藍色降低目標相對對照類別的分數差，白色表示中性，紅色提高分數差。這張圖無法劃定瑕疵邊界。")
+              : t("Patch evidence overlay · not a segmentation mask", "區塊歸因疊圖，無法劃定瑕疵邊界。")} />
+        </div>
+        <div className="diagnostic-grid-panel">
+          <div className="diagnostic-grid-heading">
+            <strong>{diagnosticExplanation.method === "gradcam" ? t("Grad-CAM patch evidence", "Grad-CAM 區塊歸因") : t("DINO Attention patch map", "DINO Attention 區塊圖")}</strong>
+            <span>{diagnosticExplanation.grid[0]}×{diagnosticExplanation.grid[1]} {t("patches", "區塊")} · {diagnosticExplanation.score_mode === "signed" ? t("signed", "正負值") : t("positive", "正值")}</span>
+          </div>
+          <DiagnosticEvidenceGrid result={diagnosticExplanation} />
+          <p className="field-note">{t(diagnosticExplanation.warning, "區塊歸因用來查看模型關注的位置，無法劃定瑕疵的精確邊界。")}</p>
+        </div>
+        {diagnosticExplanation.class_probabilities.length > 0 && <ul className="diagnostic-class-probabilities" aria-label={t("Class probabilities", "各類別機率")}>
+          {diagnosticExplanation.class_probabilities.map((item) => <li key={item.class_name}>
+            <span>{item.class_name}</span><strong>{(item.probability * 100).toFixed(1)}%</strong>
+          </li>)}
+        </ul>}
+        {diagnosticExplanation.method === "gradcam" && <DiagnosticGradcamChecks result={diagnosticExplanation} />}
+        <details className="diagnostic-warnings">
+          <summary>{t("Interpretation notes", "判讀說明")}</summary>
+          <ul>{diagnosticExplanation.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>
+        </details>
+        <details className="diagnostic-warnings diagnostic-metadata">
+          <summary>{t("Evidence metadata", "歸因中繼資料")}</summary>
+          <pre>{JSON.stringify({
+            model_id: diagnosticExplanation.model_id, source_sha256: diagnosticExplanation.source_sha256,
+            scope: diagnosticExplanation.scope, embedding_scope: diagnosticExplanation.embedding_scope,
+            input_size: diagnosticExplanation.input_size, grid: diagnosticExplanation.grid, patch_size: diagnosticExplanation.patch_size,
+            timing_s: diagnosticExplanation.timing_s, cls_mass: diagnosticExplanation.cls_mass,
+            ...diagnosticExplanation.preprocessing,
+          }, null, 2)}</pre>
+        </details>
+      </div>}
+      <details className="diagnostic-warnings">
+        <summary>{t("Anomaly heatmap", "瑕疵熱圖")}</summary>
+        <p>{t("The anomaly heatmap compares an image with a patch Normal Bank. Open Anomaly detection to prepare a bank and review the heatmap.", "瑕疵熱圖會把影像區塊與正常樣本庫比較。請前往瑕疵偵測建立正常樣本庫並查看熱圖。")}</p>
+        <button type="button" className="secondary-action" onClick={() => navigateTo("anomaly")}>{t("Open Anomaly detection", "前往瑕疵偵測")}</button>
+      </details>
+    </section>
+    <div className="diagnostics-actions">
+      <button type="button" className="secondary-action" data-testid="diagnostic-recheck" onClick={recheckDiagnosticsReference}>{t("Check source again", "重新確認來源")}</button>
+      {activeTool === "diagnostics" && <button type="button" className="secondary-action" onClick={() => navigateTo("visualize")}>{t("Return to Visualize", "回到資料探索")}</button>}
+    </div>
+  </> : null;
 
   return (
     <div className="app-shell">
@@ -1669,6 +2319,7 @@ export default function App() {
         <div className="coverage-layer" hidden={activeTool !== "coverage"}>
           <Suspense fallback={<WorkspaceLoading title={t("Coverage", "完整度熱力圖")} />}>
             <LazyCoverageWorkspace
+              active={activeTool === "coverage"}
               models={models}
               connected={connected}
               loadingModels={loadingModels}
@@ -1682,6 +2333,7 @@ export default function App() {
         <div className="comparison-workspace-layer" hidden={activeTool !== "compare"}>
           <Suspense fallback={<WorkspaceLoading title={t("Compare", "資料分布比較")} />}>
             <LazyCompareDistributions
+              active={activeTool === "compare"}
               models={models}
               loadingModels={loadingModels}
               connected={connected}
@@ -1712,12 +2364,30 @@ export default function App() {
       {mountedWorkspaces.has("anomaly") && (
         <div hidden={activeTool !== "anomaly"}>
           <Suspense fallback={<WorkspaceLoading title={t("Anomaly detection", "瑕疵偵測")} />}>
-            <LazyAnomalyBankWorkspace models={models} connected={connected} onCurationCountChange={setCurationCount}
+            <LazyAnomalyBankWorkspace models={models} connected={connected} curationCount={curationCount} onCurationCountChange={setCurationCount}
               onOpenPatchPredictions={(folder, scoredFolders: string[] = []) => {
+                const matchesScoredFolders = (checkedFolders: string[]) => checkedFolders.length === scoredFolders.length
+                  && scoredFolders.every((source) => checkedFolders.includes(source));
+                const staleRun = scoredFolders.length > 0 && analysisMode === "detector"
+                  && run && !matchesScoredFolders(lastRunSetup?.folders ?? []);
+                const pending = pendingVisualization.current;
+                const staleSubmission = scoredFolders.length > 0 && pending
+                  && (pending.mode !== "detector" || !matchesScoredFolders(pending.folders));
+                if (staleSubmission) pending.showResult = false;
+                if (staleRun) {
+                  clearDisplayedRun();
+                  setModeUndo(null);
+                }
                 changeAnalysisMode("detector");
+                if (pending && (staleRun || analysisMode !== "detector")) setJob(job);
+                if (staleRun || staleSubmission) {
+                  setError("");
+                  setNotice(t("Run analysis with the scored images to review these predictions.", "請分析剛才評分的影像，再比對這批預標。"));
+                }
                 setPredictionFolder(folder);
                 if (scoredFolders.length) {
                   setFolders(scoredFolders);
+                  setRememberedFolderNames([]);
                   setFolderDraft("");
                 }
                 navigateTo("visualize");
@@ -1733,237 +2403,7 @@ export default function App() {
           <section className="diagnostics-card">
             <div className="eyebrow">{t("MODEL DIAGNOSTICS", "模型診斷")}</div>
             <h1 id="diagnostics-title">{t("Diagnostics reference", "診斷來源")}</h1>
-            {diagnosticReference ? <>
-              <div
-                className={`diagnostic-reference-status diagnostic-status-${diagnosticReference.status}`}
-                data-testid="diagnostic-reference-status"
-                role={diagnosticReference.status === "current" ? "status" : "alert"}
-                aria-live="polite"
-              >
-                {t("Context", "分析背景")} {diagnosticReference.status}: {diagnosticReference.reason}
-              </div>
-              <dl className="diagnostic-reference-details">
-                <div><dt>{t("Image", "影像")}</dt><dd data-testid="diagnostic-reference-image">{diagnosticReference.filename}</dd></div>
-                <div><dt>{t("Label / split", "類別／資料分割")}</dt><dd>{diagnosticReference.label || "—"} / {diagnosticReference.split || "—"}</dd></div>
-                <div><dt>{t("Model", "模型")}</dt><dd>{diagnosticReference.model_id}</dd></div>
-                <div><dt>{t("Visualize run", "資料探索分析")}</dt><dd data-testid="diagnostic-reference-run">{diagnosticReference.run_id}</dd></div>
-                <div><dt>{t("Source SHA-256", "來源 SHA-256")}</dt><dd data-testid="diagnostic-reference-hash">{diagnosticReference.source_sha256 || "Unavailable"}</dd></div>
-                {diagnosticReference.object_index !== null && <div><dt>{t("Object", "物件")}</dt><dd>{diagnosticReference.object_index + 1}</dd></div>}
-              </dl>
-              <p className="diagnostics-no-auto-inference" data-testid="diagnostics-no-auto-inference">Opening this page only checks the selected source reference. It does not start model inference.</p>
-              <section className="diagnostic-head-panel" aria-labelledby="diagnostic-head-title">
-                <h2 id="diagnostic-head-title">{t("Classifier head", "分類頭")}</h2>
-                <label htmlFor="diagnostic-resolution">{t("Analysis resolution", "分析解析度")}</label>
-                <select
-                  id="diagnostic-resolution"
-                  data-testid="diagnostic-resolution"
-                  value={diagnosticResolution}
-                  onChange={(event) => {
-                    setDiagnosticResolution(Number(event.target.value) as 224 | 336 | 448);
-                    setDiagnosticHeadStatus(null);
-                    setDiagnosticHeadError("");
-                  }}
-                >
-                  <option value={224}>224×224 · 16×16 patches</option>
-                  <option value={336}>336×336 · 24×24 patches</option>
-                  <option value={448}>448×448 · 32×32 patches</option>
-                </select>
-                {diagnosticHeadStatus && <div
-                  className={`diagnostic-head-status diagnostic-status-${diagnosticHeadStatus.status === "ready" ? "current" : diagnosticHeadStatus.status === "not_ready" ? "stale" : diagnosticHeadStatus.status}`}
-                  data-testid="diagnostic-head-status"
-                  role={diagnosticHeadStatus.status === "ready" || diagnosticHeadStatus.status === "not_ready" ? "status" : "alert"}
-                  aria-live="polite"
-                >
-                  {diagnosticHeadStatus.status === "ready"
-                    ? `Head ready: ${diagnosticHeadStatus.resolution}×${diagnosticHeadStatus.resolution} · ${diagnosticHeadStatus.training_samples} records · ${diagnosticHeadStatus.classes?.join(", ") || "no classes"}${diagnosticHeadStatus.reused ? " · reused" : ""}`
-                    : diagnosticHeadStatus.status === "not_ready"
-                      ? `Head not prepared: ${diagnosticHeadStatus.reason}`
-                      : `Head ${diagnosticHeadStatus.status}: ${diagnosticHeadStatus.reason}`}
-                </div>}
-                {diagnosticHeadError && <div className="alert alert-error" role="alert">{diagnosticHeadError}</div>}
-                <button
-                  type="button"
-                  className="secondary-action diagnostic-head-build"
-                  data-testid="diagnostic-head-build"
-                  disabled={diagnosticHeadLoading || diagnosticHeadStatus?.status !== "not_ready" || diagnosticReference.status !== "current" || currentRunId !== diagnosticReference.run_id}
-                  onClick={buildDiagnosticHead}
-                >
-                  {diagnosticHeadLoading
-                    ? `Preparing ${diagnosticResolution}×${diagnosticResolution} head…`
-                    : diagnosticHeadStatus?.status === "ready"
-                      ? `Head ready for ${diagnosticResolution}×${diagnosticResolution}`
-                      : `Build ${diagnosticResolution}×${diagnosticResolution} classifier head`}
-                </button>
-                <p className="field-note">A head is created only after this button is pressed. Heads are tied to this Visualize run, model, unit, pooling, and exact resolution; no other resolution is substituted.</p>
-              </section>
-              <section className="diagnostic-explanation-panel" aria-labelledby="diagnostic-explanation-title">
-                <h2 id="diagnostic-explanation-title">{t("Run classification evidence", "執行分類歸因")}</h2>
-                <p className="field-note">Inference runs only when you press the button. Patch evidence is coarse and does not represent a defect mask or pixel-accurate localization.</p>
-                <div className="diagnostic-explanation-controls">
-                  <label>
-                    {t("Evidence method", "歸因方法")}
-                    <select
-                      data-testid="diagnostic-method"
-                      value={diagnosticMethod}
-                      onChange={(event) => {
-                        setDiagnosticMethod(event.target.value as "attention" | "gradcam");
-                        setDiagnosticExplanation(null);
-                        setDiagnosticExplanationError("");
-                      }}
-                    >
-                      <option value="attention">DINO Attention</option>
-                      <option value="gradcam">{t("Classifier Grad-CAM", "分類 Grad-CAM")}</option>
-                    </select>
-                  </label>
-                  {diagnosticMethod === "attention" ? <>
-                    <label>
-                      {t("Attention recipe", "Attention 設定")}
-                      <select
-                        data-testid="diagnostic-attention-method"
-                        value={diagnosticAttentionMethod}
-                        onChange={(event) => {
-                          setDiagnosticAttentionMethod(event.target.value as DiagnosticExplanationInput["attention_method"]);
-                          setDiagnosticExplanation(null);
-                        }}
-                      >
-                        <option value="last_layer_head_mean">{t("Last layer, mean of heads", "最後一層各頭平均")}</option>
-                        <option value="single_head">{t("Single attention head", "指定單一注意力頭")}</option>
-                        <option value="rollout">{t("Attention rollout (experimental)", "Attention rollout（實驗）")}</option>
-                      </select>
-                    </label>
-                    {diagnosticAttentionMethod === "single_head" && <label>
-                      {t("Attention head index", "注意力頭索引")}
-                      <input
-                        data-testid="diagnostic-attention-head-index"
-                        type="number"
-                        min={0}
-                        max={63}
-                        value={diagnosticHeadIndex}
-                        onChange={(event) => setDiagnosticHeadIndex(Math.max(0, Number(event.target.value) || 0))}
-                      />
-                    </label>}
-                  </> : <>
-                    <label>
-                      {t("Target class", "目標類別")}
-                      <select
-                        data-testid="diagnostic-target-class"
-                        value={diagnosticTargetClass}
-                        onChange={(event) => {
-                          setDiagnosticTargetClass(event.target.value);
-                          setDiagnosticExplanation(null);
-                        }}
-                      >
-                        <option value="">{t("Actual top-1 (automatic)", "實際最高分的類別（自動）")}</option>
-                        {(diagnosticHeadStatus?.classes || []).map((name) => <option key={name} value={name}>{name}</option>)}
-                      </select>
-                    </label>
-                    <label>
-                      {t("Evidence view", "歸因呈現")}
-                      <select
-                        data-testid="diagnostic-display-mode"
-                        value={diagnosticDisplayMode}
-                        onChange={(event) => {
-                          setDiagnosticDisplayMode(event.target.value as "signed" | "positive");
-                          setDiagnosticExplanation(null);
-                        }}
-                      >
-                        <option value="signed">{t("Signed: supports target / reference", "帶方向：支持目標／對照類別")}</option>
-                        <option value="positive">{t("Positive target evidence only", "只看支持目標類別的證據")}</option>
-                      </select>
-                    </label>
-                  </>}
-                </div>
-                {diagnosticExplanationError && <div className="alert alert-error" data-testid="diagnostic-explanation-error" role="alert">{diagnosticExplanationError}</div>}
-                <button
-                  type="button"
-                  className="secondary-action diagnostic-explain-run"
-                  data-testid="diagnostic-explain-run"
-                  disabled={diagnosticExplanationLoading || diagnosticHeadStatus?.status !== "ready" || diagnosticReference.status !== "current" || currentRunId !== diagnosticReference.run_id}
-                  onClick={runDiagnosticExplanation}
-                >
-                  {diagnosticExplanationLoading ? "Running explanation…" : "Run explanation"}
-                </button>
-                {diagnosticExplanation && <div className="diagnostic-explanation-result" data-testid="diagnostic-explanation-result">
-                  <div className="diagnostic-explanation-summary">
-                    <div>
-                      <span className="eyebrow">{t("CLASSIFICATION", "分類結果")}</span>
-                      <strong data-testid="diagnostic-predicted-class">{diagnosticExplanation.predicted_class}</strong>
-                      <small>{(diagnosticExplanation.predicted_probability * 100).toFixed(1)}% top-1 confidence · {diagnosticExplanation.resolution}×{diagnosticExplanation.resolution} · {diagnosticExplanation.scope}</small>
-                    </div>
-                    {diagnosticExplanation.method === "gradcam" && <div>
-                      <span className="eyebrow">{t("TARGET / REFERENCE", "目標／對照")}</span>
-                      <strong data-testid="diagnostic-target-result">{diagnosticExplanation.target_class} / {diagnosticExplanation.reference_class}</strong>
-                      <small>{diagnosticExplanation.is_predicted_target ? "Target matches actual top-1" : "Counterfactual target hypothesis"} · margin {diagnosticExplanation.target_score?.toFixed(4)}</small>
-                    </div>}
-                  </div>
-                  <div className="diagnostic-export-actions">
-                    <a
-                      className="secondary-action"
-                      data-testid="diagnostic-download-png"
-                      href={`data:image/png;base64,${diagnosticExplanation.overlay_png_base64}`}
-                      download="diagnostic-overlay.png"
-                    >{t("Download overlay PNG", "下載疊圖 PNG")}</a>
-                    <button
-                      type="button"
-                      className="secondary-action"
-                      data-testid="diagnostic-download-json"
-                      onClick={downloadDiagnosticJson}
-                    >{t("Download evidence JSON", "下載證據 JSON")}</button>
-                  </div>
-                  <div className="diagnostic-evidence-layout">
-                    <figure className="diagnostic-source-preview">
-                      <img
-                        src={`/api/v1/runs/${encodeURIComponent(diagnosticExplanation.run_id)}/images/${diagnosticExplanation.record_index}`}
-                        alt={diagnosticReference.filename}
-                      />
-                      <figcaption>{t("Selected source image", "所選來源影像")}</figcaption>
-                    </figure>
-                    <figure className="diagnostic-source-preview">
-                      <img
-                        data-testid="diagnostic-model-input-image"
-                        src={`data:image/png;base64,${diagnosticExplanation.model_input_png_base64}`}
-                        alt={`Preprocessed ${diagnosticExplanation.scope} model input`}
-                      />
-                      <figcaption>{t("Exact preprocessed model input", "實際送入模型的影像")}</figcaption>
-                    </figure>
-                    <figure className="diagnostic-source-preview">
-                      <img
-                        data-testid="diagnostic-overlay-image"
-                        src={`data:image/png;base64,${diagnosticExplanation.overlay_png_base64}`}
-                        alt={`${diagnosticExplanation.method} evidence overlay`}
-                      />
-                      <figcaption>{diagnosticExplanation.method === "gradcam" && diagnosticExplanation.score_mode === "signed"
-                        ? "Signed evidence: blue lowers target–reference margin, white is neutral, red raises it; not a segmentation mask"
-                        : "Patch evidence overlay · not a segmentation mask"}</figcaption>
-                    </figure>
-                  </div>
-                  <div className="diagnostic-grid-panel">
-                    <div className="diagnostic-grid-heading">
-                      <strong>{diagnosticExplanation.method === "gradcam" ? "Grad-CAM patch evidence" : "DINO Attention patch map"}</strong>
-                      <span>{diagnosticExplanation.grid[0]}×{diagnosticExplanation.grid[1]} patches · {diagnosticExplanation.score_mode}</span>
-                    </div>
-                    <DiagnosticEvidenceGrid result={diagnosticExplanation} />
-                    <p className="field-note">{diagnosticExplanation.warning}</p>
-                  </div>
-                  <ul className="diagnostic-class-probabilities" aria-label={t("Class probabilities", "各類別機率")}>
-                    {diagnosticExplanation.class_probabilities.map((item) => <li key={item.class_name}>
-                      <span>{item.class_name}</span><strong>{(item.probability * 100).toFixed(1)}%</strong>
-                    </li>)}
-                  </ul>
-                  {diagnosticExplanation.faithfulness && <p className="diagnostic-faithfulness" data-testid="diagnostic-faithfulness">
-                    {t("Occlusion faithfulness:", "遮罩驗證")} {String(diagnosticExplanation.faithfulness.status || "not available")}.
-                  </p>}
-                  <details className="diagnostic-warnings">
-                    <summary>{t("Interpretation notes", "判讀說明")}</summary>
-                    <ul>{diagnosticExplanation.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>
-                  </details>
-                </div>}
-              </section>
-              <div className="diagnostics-actions">
-                <button type="button" className="secondary-action" data-testid="diagnostic-recheck" onClick={recheckDiagnosticsReference}>{t("Check source again", "重新確認來源")}</button>
-                <button type="button" className="secondary-action" onClick={() => setActiveTool("visualize")}>{t("Return to Visualize", "回到資料探索")}</button>
-              </div>
-            </> : <p>{t("Select a Visualize record to create a diagnostics reference.", "請在資料探索選一筆資料，建立診斷來源。")}</p>}
+            {diagnosticContent || <p>{t("Select a Visualize record to create a diagnostics reference.", "請在資料探索選一筆資料，建立診斷來源。")}</p>}
           </section>
         </main>
       ) : activeTool === "false_positive" ? (
@@ -1976,9 +2416,9 @@ export default function App() {
             modelId={activeModelId}
             unit={run.unit}
             records={run.records}
-            onReturn={() => setActiveTool("visualize")}
+            onReturn={() => navigateTo("visualize")}
             onOpenRecord={(index) => {
-              setActiveTool("visualize");
+              navigateTo("visualize");
               setSelectedIndex(index);
               setSelectedIndices((current) => current.includes(index) ? current : [...current, index]);
             }}
@@ -1993,9 +2433,9 @@ export default function App() {
             modelId={activeModelId}
             unit={run.unit}
             records={run.records}
-            onReturn={() => setActiveTool("visualize")}
+            onReturn={() => navigateTo("visualize")}
             onOpenRecord={(index) => {
-              setActiveTool("visualize");
+              navigateTo("visualize");
               setSelectedIndex(index);
               setSelectedIndices((current) => current.includes(index) ? current : [...current, index]);
             }}
@@ -2011,11 +2451,11 @@ export default function App() {
             onOpenVisualize={() => navigateTo("visualize")} />
         </Suspense>
       ) : retainedWorkspaces.has(activeTool) ? null : <div className={`workspace visualize-workspace${setupOpen ? " visualize-setup-open" : ""}`}>
-        <div className="visualize-mobile-setup">
+        <div className="visualize-setup-toolbar">
           <button type="button" className="workspace-secondary" aria-controls="visualize-setup" aria-expanded={setupOpen}
-            onClick={() => setSetupOpen(!setupOpen)}>{setupOpen ? t("Hide run setup", "收起分析設定") : t("Show run setup", "展開分析設定")}</button>
+            onClick={() => setSetupOpen((open) => !open)}>{setupOpen ? t("Hide run setup", "收起分析設定") : t("Show run setup", "展開分析設定")}</button>
         </div>
-        <aside className="control-panel" id="visualize-setup" aria-labelledby="run-setup-title">
+        <aside className="control-panel" id="visualize-setup" aria-labelledby="run-setup-title" hidden={!setupOpen}>
           <h2 className="visualize-setup-title" id="run-setup-title">{t("Run setup", "分析設定")}</h2>
           <p className="intro">{t("Choose what to analyze and how to map it.", "設定資料來源、分析層級、模型與投影。")}</p>
 
@@ -2055,191 +2495,197 @@ export default function App() {
                   <option value="image">{t("Whole image", "整張影像")}</option>
                   <option value="object">{t("Each annotated object", "物件級（依標註框）")}</option>
                 </select>
-                {analysisUnit === "object" && (
-                  <div className="object-policy-fields" aria-label={t("Object crop policy", "物件裁切設定")}>
-                    <label className="field-label" htmlFor="object-pad">{t("Crop padding", "裁切留白")}</label>
-                    <input
-                      id="object-pad"
-                      aria-label={t("Object crop padding", "物件裁切留白")}
-                      type="number"
-                      min="0"
-                      max="0.5"
-                      step="0.01"
-                      value={objectPolicy.pad}
-                      onChange={(event) => setObjectPolicy((current) => ({ ...current, pad: Number(event.target.value) }))}
-                      disabled={busy || objectPolicyTuning}
-                    />
-                    <label className="field-label" htmlFor="object-resolution">{t("Crop resolution", "裁切解析度")}</label>
-                    <select
-                      id="object-resolution"
-                      aria-label={t("Object crop resolution", "物件裁切解析度")}
-                      value={objectPolicy.target_res}
-                      onChange={(event) => setObjectPolicy((current) => ({ ...current, target_res: Number(event.target.value) as ComparisonObjectPolicy["target_res"] }))}
-                      disabled={busy || objectPolicyTuning}
-                    >
-                      {[168, 196, 224, 280, 336, 392, 448].map((resolution) => <option key={resolution} value={resolution}>{resolution}px</option>)}
-                    </select>
-                    <label className="field-label" htmlFor="object-head">{t("Embedding head", "特徵擷取方式")}</label>
-                    <select
-                      id="object-head"
-                      aria-label={t("Object embedding head", "物件特徵擷取方式")}
-                      value={objectPolicy.head}
-                      onChange={(event) => setObjectPolicy((current) => ({ ...current, head: event.target.value as ComparisonObjectPolicy["head"] }))}
-                      disabled={busy || objectPolicyTuning}
-                    >
-                      <option value="cls">CLS token</option>
-                      <option value="meanpool">{t("Mean pool", "平均池化")}</option>
-                    </select>
-                    <div className="field-note">{t("Each YOLO box uses this crop policy. Autotune scores six candidates by macro kNN class purity using the first selected feature model.", "對所有 YOLO 框套用相同設定。自動調校使用第一個選取的模型，以各類別平均的 kNN 純度比較六種設定。")}</div>
-                    {objectPolicyProfileMatching && (
-                      <div className="field-note" data-testid="object-policy-profile-check" role="status">
-                        {t("Checking for a saved profile that matches this dataset…", "正在查找與此資料集相近的設定…")}
-                      </div>
-                    )}
-                    {visibleObjectPolicyProfileMatch && (
-                      <>
-                        <div className="field-note" data-testid="object-policy-fingerprint">
-                          {cropDatasetSummary(visibleObjectPolicyProfileMatch.fingerprint)}
+                {analysisUnit === "object" && hasFolders && (
+                  <details className="visualize-advanced-settings" data-testid="visualize-object-policy">
+                    <summary>{t("Object crop settings", "物件裁切設定")} <small>{objectPolicyLabel(objectPolicy)}</small></summary>
+                    <div className="object-policy-fields">
+                      <label className="field-label" htmlFor="object-pad">{t("Crop padding", "裁切留白")}</label>
+                      <input
+                        id="object-pad"
+                        aria-label={t("Object crop padding", "物件裁切留白")}
+                        type="number"
+                        min="0"
+                        max="0.5"
+                        step="0.01"
+                        value={objectPolicy.pad}
+                        onChange={(event) => setObjectPolicy((current) => ({ ...current, pad: Number(event.target.value) }))}
+                        disabled={busy || objectPolicyTuning}
+                      />
+                      <label className="field-label" htmlFor="object-resolution">{t("Crop resolution", "裁切解析度")}</label>
+                      <select
+                        id="object-resolution"
+                        aria-label={t("Object crop resolution", "物件裁切解析度")}
+                        value={objectPolicy.target_res}
+                        onChange={(event) => setObjectPolicy((current) => ({ ...current, target_res: Number(event.target.value) as ComparisonObjectPolicy["target_res"] }))}
+                        disabled={busy || objectPolicyTuning}
+                      >
+                        {[168, 196, 224, 280, 336, 392, 448].map((resolution) => <option key={resolution} value={resolution}>{resolution}px</option>)}
+                      </select>
+                      <label className="field-label" htmlFor="object-head">{t("Embedding head", "特徵擷取方式")}</label>
+                      <select
+                        id="object-head"
+                        aria-label={t("Object embedding head", "物件特徵擷取方式")}
+                        value={objectPolicy.head}
+                        onChange={(event) => setObjectPolicy((current) => ({ ...current, head: event.target.value as ComparisonObjectPolicy["head"] }))}
+                        disabled={busy || objectPolicyTuning}
+                      >
+                        <option value="cls">CLS token</option>
+                        <option value="meanpool">{t("Mean pool", "平均池化")}</option>
+                      </select>
+                      <div className="field-note">{t("Each YOLO box uses this crop policy. Autotune scores six candidates by macro kNN class purity using the first selected feature model.", "對所有 YOLO 框套用相同設定。自動調校使用第一個選取的模型，以各類別平均的 kNN 純度比較六種設定。")}</div>
+                      {objectPolicyProfileMatching && (
+                        <div className="field-note" data-testid="object-policy-profile-check" role="status">
+                          {t("Checking for a saved profile that matches this dataset…", "正在查找與此資料集相近的設定…")}
                         </div>
-                        {visibleObjectPolicyProfileMatch.similar_profile && (
-                          <div className="alert alert-info" data-testid="object-policy-profile-suggestion" role="status">
-                            {t("Similar saved profile:", "找到相近的設定")} {visibleObjectPolicyProfileMatch.similar_profile.name} ({visibleObjectPolicyProfileMatch.similar_profile.similarity.toFixed(2)}).
-                            <button
-                              className="secondary-action"
-                              type="button"
-                              data-testid="object-policy-apply-profile"
-                              onClick={() => {
-                                setObjectPolicy(visibleObjectPolicyProfileMatch.similar_profile!.policy);
-                                setNotice(t("Applied the similar saved profile. Run analysis to use it.", "已套用相近的裁切設定，下次分析時會使用。"));
-                              }}
-                            >
-                              {t("Apply saved profile", "套用已儲存的設定")}
-                            </button>
+                      )}
+                      {visibleObjectPolicyProfileMatch && (
+                        <>
+                          <div className="field-note" data-testid="object-policy-fingerprint">
+                            {cropDatasetSummary(visibleObjectPolicyProfileMatch.fingerprint)}
                           </div>
-                        )}
-                      </>
-                    )}
-                    <button
-                      className="secondary-action"
-                      type="button"
-                      data-testid="object-policy-autotune"
-                      disabled={busy || objectPolicyTuning || !connected || !effectiveFolders().length || !selectedModelIds.length}
-                      onClick={runObjectPolicyAutotune}
-                    >
-                      {objectPolicyTuning ? t("Tuning object policy…", "正在量測裁切設定…") : t("Find best object policy", "自動量測裁切設定")}
-                    </button>
-                    {objectPolicyTuning && (
-                      <div className="progress-card" data-testid="object-policy-autotune-progress" role="status">
-                        <div className="progress-row">
-                          <span>{t(objectPolicyJob?.message || "Preparing object policy search", "正在比較裁切設定…")}</span>
-                          <strong>{Math.round(objectPolicyJob?.percent || 0)}%</strong>
-                        </div>
-                        <div className="progress-track">
-                          <div className="progress-fill" style={{ width: Math.max(0, Math.min(100, objectPolicyJob?.percent || 0)) + "%" }} />
-                        </div>
-                        <button
-                          className="cancel-button"
-                          type="button"
-                          disabled={!objectPolicyJob?.job_id}
-                          onClick={cancelObjectPolicyAutotune}
-                        >
-                          {t("Cancel tuning", "取消調校")}
-                        </button>
-                      </div>
-                    )}
-                    {visibleObjectPolicyResult && objectPolicyTuneResult && (
-                      <div className="object-policy-results" data-testid="object-policy-autotune-results">
-                        <div className="field-note">
-                          {cropDatasetSummary(visibleObjectPolicyResult.fingerprint)}
-                        </div>
-                        {visibleObjectPolicyResult.similar_profile && !visibleObjectPolicyProfileMatch?.similar_profile && (
-                          <div className="alert alert-info" data-testid="object-policy-profile-suggestion" role="status">
-                            {t("Similar saved profile:", "找到相近的設定")} {visibleObjectPolicyResult.similar_profile.name} ({visibleObjectPolicyResult.similar_profile.similarity.toFixed(2)}).
-                            <button
-                              className="secondary-action"
-                              type="button"
-                              data-testid="object-policy-apply-profile"
-                              onClick={() => {
-                                setObjectPolicy(visibleObjectPolicyResult.similar_profile!.policy);
-                                setNotice(t("Applied the similar saved profile. Run analysis to use it.", "已套用相近的裁切設定，下次分析時會使用。"));
-                              }}
-                            >
-                              {t("Apply saved profile", "套用已儲存的設定")}
-                            </button>
+                          {visibleObjectPolicyProfileMatch.similar_profile && (
+                            <div className="alert alert-info" data-testid="object-policy-profile-suggestion" role="status">
+                              {t("Similar saved profile:", "找到相近的設定")} {visibleObjectPolicyProfileMatch.similar_profile.name} ({visibleObjectPolicyProfileMatch.similar_profile.similarity.toFixed(2)}).
+                              <button
+                                className="secondary-action"
+                                type="button"
+                                data-testid="object-policy-apply-profile"
+                                onClick={() => {
+                                  setObjectPolicy(visibleObjectPolicyProfileMatch.similar_profile!.policy);
+                                  setNotice(t("Applied the similar saved profile. Run analysis to use it.", "已套用相近的裁切設定，下次分析時會使用。"));
+                                }}
+                              >
+                                {t("Apply saved profile", "套用已儲存的設定")}
+                              </button>
+                            </div>
+                          )}
+                        </>
+                      )}
+                      <button
+                        className="secondary-action"
+                        type="button"
+                        data-testid="object-policy-autotune"
+                        disabled={busy || objectPolicyTuning || !connected || !effectiveFolders().length || !selectedModelIds.length}
+                        onClick={runObjectPolicyAutotune}
+                      >
+                        {objectPolicyTuning ? t("Tuning object policy…", "正在量測裁切設定…") : t("Find best object policy", "自動量測裁切設定")}
+                      </button>
+                      {objectPolicyTuning && (
+                        <div className="progress-card" data-testid="object-policy-autotune-progress" role="status">
+                          <div className="progress-row">
+                            <span>{t(objectPolicyJob?.message || "Preparing object policy search", "正在比較裁切設定…")}</span>
+                            <strong>{Math.round(objectPolicyJob?.percent || 0)}%</strong>
                           </div>
-                        )}
-                        <div className="object-policy-table-wrap">
-                          <table className="object-policy-table">
-                            <thead><tr><th>{t("Policy", "裁切設定")}</th><th>{t("Macro", "各類平均")}</th><th>&lt;32</th><th>32–96</th><th>96–224</th><th>&gt;224</th></tr></thead>
-                            <tbody>
-                              {visibleObjectPolicyResult.rows.map((row) => {
-                                const pct = (value: number | null) => value === null ? "—" : (value * 100).toFixed(1) + "%";
-                                return <tr key={objectPolicyLabel(row.policy)} data-testid="object-policy-candidate">
-                                  <td>{objectPolicyLabel(row.policy)}</td>
-                                  <td>{pct(row.macro_purity)}</td>
-                                  <td>{pct(row.buckets["<32"]?.purity ?? null)}</td>
-                                  <td>{pct(row.buckets["32-96"]?.purity ?? null)}</td>
-                                  <td>{pct(row.buckets["96-224"]?.purity ?? null)}</td>
-                                  <td>{pct(row.buckets[">224"]?.purity ?? null)}</td>
-                                </tr>;
-                              })}
-                            </tbody>
-                          </table>
+                          <div className="progress-track">
+                            <div className="progress-fill" style={{ width: Math.max(0, Math.min(100, objectPolicyJob?.percent || 0)) + "%" }} />
+                          </div>
+                          <button
+                            className="cancel-button"
+                            type="button"
+                            disabled={!objectPolicyJob?.job_id}
+                            onClick={cancelObjectPolicyAutotune}
+                          >
+                            {t("Cancel tuning", "取消調校")}
+                          </button>
                         </div>
-                        <div className="field-note">{t("Higher macro kNN purity is better. This weak-label tuning signal is not a model-quality guarantee.", "kNN 各類平均純度越高，代表近鄰較一致，可作為調校線索。")}</div>
-                        <button
-                          className="secondary-action"
-                          type="button"
-                          data-testid="object-policy-apply-best"
-                          onClick={() => {
-                            setObjectPolicy(visibleObjectPolicyResult.best_policy);
-                            const selected = objectPolicyLabel(visibleObjectPolicyResult.best_policy);
-                            setNotice(t(`Applied recommended policy ${selected}. Run analysis to use it.`, `已套用建議裁切設定 ${selected}，下次分析時會使用。`));
-                          }}
-                        >
-                          {t("Apply recommended", "套用建議設定")} {objectPolicyLabel(visibleObjectPolicyResult.best_policy)}
-                        </button>
-                        <label className="field-label" htmlFor="object-policy-profile-name">{t("Profile name", "設定名稱")}</label>
-                        <input
-                          id="object-policy-profile-name"
-                          aria-label={t("Object policy profile name", "物件裁切設定名稱")}
-                          value={objectPolicyProfileName}
-                          maxLength={128}
-                          onChange={(event) => setObjectPolicyProfileName(event.target.value)}
-                        />
-                        <button
-                          className="secondary-action"
-                          type="button"
-                          data-testid="object-policy-save-profile"
-                          disabled={!objectPolicyProfileName.trim()}
-                          onClick={saveObjectPolicyProfile}
-                        >
-                          {t("Save recommended policy as profile", "儲存建議設定")}
-                        </button>
-                      </div>
-                    )}
-                  </div>
+                      )}
+                      {visibleObjectPolicyResult && objectPolicyTuneResult && (
+                        <div className="object-policy-results" data-testid="object-policy-autotune-results">
+                          <div className="field-note">
+                            {cropDatasetSummary(visibleObjectPolicyResult.fingerprint)}
+                          </div>
+                          {visibleObjectPolicyResult.similar_profile && !visibleObjectPolicyProfileMatch?.similar_profile && (
+                            <div className="alert alert-info" data-testid="object-policy-profile-suggestion" role="status">
+                              {t("Similar saved profile:", "找到相近的設定")} {visibleObjectPolicyResult.similar_profile.name} ({visibleObjectPolicyResult.similar_profile.similarity.toFixed(2)}).
+                              <button
+                                className="secondary-action"
+                                type="button"
+                                data-testid="object-policy-apply-profile"
+                                onClick={() => {
+                                  setObjectPolicy(visibleObjectPolicyResult.similar_profile!.policy);
+                                  setNotice(t("Applied the similar saved profile. Run analysis to use it.", "已套用相近的裁切設定，下次分析時會使用。"));
+                                }}
+                              >
+                                {t("Apply saved profile", "套用已儲存的設定")}
+                              </button>
+                            </div>
+                          )}
+                          <div className="object-policy-table-wrap">
+                            <table className="object-policy-table">
+                              <thead><tr><th>{t("Policy", "裁切設定")}</th><th>{t("Macro", "各類平均")}</th><th>&lt;32</th><th>32–96</th><th>96–224</th><th>&gt;224</th></tr></thead>
+                              <tbody>
+                                {visibleObjectPolicyResult.rows.map((row) => {
+                                  const pct = (value: number | null) => value === null ? "—" : (value * 100).toFixed(1) + "%";
+                                  return <tr key={objectPolicyLabel(row.policy)} data-testid="object-policy-candidate">
+                                    <td>{objectPolicyLabel(row.policy)}</td>
+                                    <td>{pct(row.macro_purity)}</td>
+                                    <td>{pct(row.buckets["<32"]?.purity ?? null)}</td>
+                                    <td>{pct(row.buckets["32-96"]?.purity ?? null)}</td>
+                                    <td>{pct(row.buckets["96-224"]?.purity ?? null)}</td>
+                                    <td>{pct(row.buckets[">224"]?.purity ?? null)}</td>
+                                  </tr>;
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                          <div className="field-note">{t("Higher macro kNN purity is better. This weak-label tuning signal is not a model-quality guarantee.", "kNN 各類平均純度越高，代表近鄰較一致，可作為調校線索。")}</div>
+                          <button
+                            className="secondary-action"
+                            type="button"
+                            data-testid="object-policy-apply-best"
+                            onClick={() => {
+                              setObjectPolicy(visibleObjectPolicyResult.best_policy);
+                              const selected = objectPolicyLabel(visibleObjectPolicyResult.best_policy);
+                              setNotice(t(`Applied recommended policy ${selected}. Run analysis to use it.`, `已套用建議裁切設定 ${selected}，下次分析時會使用。`));
+                            }}
+                          >
+                            {t("Apply recommended", "套用建議設定")} {objectPolicyLabel(visibleObjectPolicyResult.best_policy)}
+                          </button>
+                          <label className="field-label" htmlFor="object-policy-profile-name">{t("Profile name", "設定名稱")}</label>
+                          <input
+                            id="object-policy-profile-name"
+                            aria-label={t("Object policy profile name", "物件裁切設定名稱")}
+                            value={objectPolicyProfileName}
+                            maxLength={128}
+                            onChange={(event) => setObjectPolicyProfileName(event.target.value)}
+                          />
+                          <button
+                            className="secondary-action"
+                            type="button"
+                            data-testid="object-policy-save-profile"
+                            disabled={!objectPolicyProfileName.trim()}
+                            onClick={saveObjectPolicyProfile}
+                          >
+                            {t("Save recommended policy as profile", "儲存建議設定")}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </details>
                 )}
-                <label className="field-label field-label-spaced" htmlFor="detector-classes-file">{t("Choose classes.txt (optional)", "選擇 classes.txt（選填）")}</label>
-                <input id="detector-classes-file" type="file" accept=".txt,text/plain" disabled={busy || objectPolicyTuning}
-                  onChange={(event) => {
-                    const file = event.currentTarget.files?.[0];
-                    event.currentTarget.value = "";
-                    if (file) void chooseClassesFile(file);
-                  }} />
-                {classFile && <button type="button" className="workspace-secondary" onClick={() => setClassFile(null)}
-                  disabled={busy || objectPolicyTuning}>{t("Clear " + classFile.name, "清除 " + classFile.name)}</button>}
-                <label className="field-label field-label-spaced" htmlFor="detector-class-names">{t("Class names fallback", "類別名稱備用設定")}</label>
-                <input
-                  id="detector-class-names"
-                  data-testid="detector-class-names"
-                  aria-label={t("Detector class names fallback", "物件偵測類別名稱")}
-                  value={classNamesDraft}
-                  onChange={(event) => setClassNamesDraft(event.target.value)}
-                  placeholder={t("Used only when classes.txt is unavailable", "缺少 classes.txt 時使用")}
-                  disabled={busy || objectPolicyTuning}
-                />
-                <div className="field-note">{t("The selected file takes priority. Without one, use the dataset classes.txt or enter fallback names.", "優先使用選取的類別檔，其次使用資料集的 classes.txt。若兩者皆無，可輸入備用類別名稱。")}</div>
+                <details className="visualize-advanced-settings" data-testid="visualize-class-source">
+                  <summary>{t("Class source", "類別來源")} <small>{t("Auto-detect classes.txt", "預設自動偵測 classes.txt")}</small></summary>
+                  <label className="field-label field-label-spaced" htmlFor="detector-classes-file">{t("Choose classes.txt (optional)", "選擇 classes.txt（選填）")}</label>
+                  <input id="detector-classes-file" type="file" accept=".txt,text/plain" disabled={busy || objectPolicyTuning}
+                    onChange={(event) => {
+                      const file = event.currentTarget.files?.[0];
+                      event.currentTarget.value = "";
+                      if (file) void chooseClassesFile(file);
+                    }} />
+                  {classFile && <button type="button" className="workspace-secondary" onClick={() => setClassFile(null)}
+                    disabled={busy || objectPolicyTuning}>{t("Clear " + classFile.name, "清除 " + classFile.name)}</button>}
+                  <label className="field-label field-label-spaced" htmlFor="detector-class-names">{t("Class names fallback", "類別名稱備用設定")}</label>
+                  <input
+                    id="detector-class-names"
+                    data-testid="detector-class-names"
+                    aria-label={t("Detector class names fallback", "物件偵測類別名稱")}
+                    value={classNamesDraft}
+                    onChange={(event) => setClassNamesDraft(event.target.value)}
+                    placeholder={t("Comma-separated class names", "類別名稱以逗號分隔")}
+                    disabled={busy || objectPolicyTuning}
+                  />
+                  <div className="field-note">{t("LV uses the selected file first, then looks for classes.txt or data.yaml near the first source folder. Enter fallback names if no class file is available.", "優先使用選取的類別檔，再到第一個來源資料夾附近尋找 classes.txt 或 data.yaml。找不到類別檔時會使用手動輸入的名稱。")}</div>
+                </details>
               </>
             )}
           </section>
@@ -2276,7 +2722,16 @@ export default function App() {
                 ))}
               </ul>
             )}
+            {rememberedFolderNames.length > 0 && <div className="field-note" role="status" data-testid="visualize-reauthorize-folders">
+              <strong>{t("Choose these folders again to restore access", "請重新選擇這些資料夾以恢復存取")}</strong>
+              <ul className="folder-list">{rememberedFolderNames.map((name, index) => <li key={index}>
+                <span className="folder-chip-name">{name}</span>
+                <button type="button" aria-label={t(`Forget ${name}`, `不再記住 ${name}`)}
+                  onClick={() => setRememberedFolderNames((current) => current.filter((_, position) => position !== index))}>×</button>
+              </li>)}</ul>
+            </div>}
             <div className="field-note" id="source-folder-note">{t("Add multiple folders to map them together. Source images stay on this device.", "可加入多個資料夾一起分析，來源影像留在本機。")}</div>
+            {analysisMode === "detector" && <div className="field-note">{t("Images may be in images/ or JPEGImages/, or alongside COCO, VOC, LabelMe, or NDJSON annotations.", "影像可放在 images/ 或 JPEGImages/，也可與 COCO、VOC、LabelMe 或 NDJSON 標註檔放在同一層。")}</div>}
             {(analysisMode === "detector" || run?.mode === "detector") && <>
               <label className="field-label field-label-spaced" htmlFor="prediction-folder">{t("Model predictions folder (optional)", "模型預測資料夾（選填）")}</label>
               <div className="folder-input-row">
@@ -2291,6 +2746,12 @@ export default function App() {
               <div className="field-note">{predictionFolder.startsWith("lv-anomaly-predictions:")
                 ? t("YOLO predictions from the Anomaly patch heatmaps are ready to use.", "已載入瑕疵偵測 Patch 熱圖產生的 YOLO 預標。")
                 : t("Use YOLO prediction text files for error mining and confidence sampling.", "使用 YOLO 預測文字檔，找出模型錯誤與低信心樣本。")}</div>
+              {!predictionFolder && rememberedPredictionName && <div className="field-note" role="status" data-testid="visualize-reauthorize-predictions">
+                {t(`Choose the previous predictions folder again: ${rememberedPredictionName}`, `請重新選擇先前的模型預測資料夾 ${rememberedPredictionName}。`)}
+                <button type="button" className="workspace-secondary" onClick={() => setRememberedPredictionName("")}>
+                  {t("Forget folder", "不再記住")}
+                </button>
+              </div>}
             </>}
           </section>
 
@@ -2369,8 +2830,7 @@ export default function App() {
           </section>
 
           <div className="visualize-run-actions">
-            {error && <div className="alert alert-error" role="alert">{error}</div>}
-            {notice && <div className="alert alert-info" role="status">{notice}</div>}
+            {setupOpen && analysisFeedback}
             {modeUndo && <button type="button" className="workspace-secondary" onClick={modeUndo} disabled={busy || objectPolicyTuning}>
               {t("Restore previous mode and results", "復原上個模式與結果")}
             </button>}
@@ -2381,8 +2841,7 @@ export default function App() {
               <span aria-hidden="true">{busy ? "◌" : "▶"}</span>
               {busy ? t("Analysis running", "分析中") : t("Run analysis", "開始分析")}
             </button>
-            {busy && <button className="cancel-button" type="button" onClick={cancelAnalysis}
-              disabled={!job?.can_cancel || job.state === "cancelling"}>{t("Cancel analysis", "取消分析")}</button>}
+            {setupOpen && analysisCancel}
           </div>
         </aside>
 
@@ -2398,6 +2857,7 @@ export default function App() {
           </div>
 
           <RunReviewNavigation active={activeTool} canReview={canReviewRun} hasDiagnostics={hasDiagnostics} onNavigate={navigateTo} />
+          {!setupOpen && analysisFeedback}
 
           {run?.umap_reference?.enabled && currentView?.method === "umap" && (
             <div className="umap-reference-result" data-testid="umap-reference-result" role="status">
@@ -2417,6 +2877,7 @@ export default function App() {
                   : job?.phase === "embedding" ? "正在擷取影像特徵…" : "正在準備分析或計算投影…")}</span><strong>{Math.round(job?.percent || 0)}%</strong></div>
               <div className="progress-track" role="progressbar" aria-label={t("Analysis progress", "分析進度")} aria-valuenow={Math.round(job?.percent || 0)}><div className="progress-fill" style={{ width: Math.max(3, job?.percent || 0) + "%" }} /></div>
               <div className="progress-foot">{job?.done || 0} / {job?.total || "—"} {analysisUnit === "object" ? t("model-object embeddings", "筆物件特徵") : t("model-image embeddings", "筆影像特徵")}</div>
+              {!setupOpen && analysisCancel}
             </div>
           )}
           {!busy && !displayingPreviousRun && job?.state === "completed" && job.run_id === currentRunId && <div className="completion-label" data-testid="job-status"><span className="completion-check">✓</span> {t("Completed", "已完成")}</div>}
@@ -2427,7 +2888,7 @@ export default function App() {
             <div className="result-grid">
               <section className="plot-card">
                 <div className="plot-toolbar">
-                  <div className="plot-title"><span className="chart-glyph" aria-hidden="true">⊙</span><div><h2>{run.unit === "object" ? t("Object embeddings", "物件特徵圖") : t("Image embeddings", "影像特徵圖")}</h2><small>{t("Select a point to inspect its source", "選擇資料點以查看來源")}{run.unit === "object" ? t(" object", "物件") : ""}</small></div></div>
+                  <div className="plot-title"><span className="chart-glyph" aria-hidden="true">⊙</span><div><h2>{run.unit === "object" ? t("Object embeddings", "物件特徵圖") : t("Image embeddings", "影像特徵圖")}</h2><small>{t("Select points to update the thumbnails", "選取資料點以更新縮圖")}</small></div></div>
                   <div className="filters">
                     <label><span>{t("Model", "模型")}</span><select aria-label={t("Display model", "顯示模型")} value={activeModelId} onChange={(event) => selectActiveModel(event.target.value)}>{run.models.map((model) => <option key={model}>{model}</option>)}</select></label>
                     <label><span>{t("Method", "投影")}</span><select aria-label={t("Display method", "顯示的投影法")} value={currentView.method} onChange={(event) => setActiveMethod(event.target.value as ProjectionMethod)}>{activeViews.map((view) => <option key={view.method} value={view.method}>{projectionLabel(view.method)}</option>)}</select></label>
@@ -2444,11 +2905,38 @@ export default function App() {
                     <button type="button" data-testid="dimension-3d" aria-pressed={dimension === 3} onClick={() => setDimension(3)}>3D</button>
                   </div>
                 </div>
+                {run.unit === "object" && <fieldset className="visualize-object-result-filters">
+                  <legend>{t("Object filters", "物件篩選")}</legend>
+                  <label>{t("Minimum source short side", "來源最短邊至少")} · {objectMinShortPx}px
+                    <input type="range" min={0} max={64} step={4} value={objectMinShortPx}
+                      aria-label={t("Minimum source short side", "來源最短邊至少")} data-testid="visualize-min-short-px"
+                      onChange={(event) => { setBlockData(null); setObjectMinShortPx(event.target.valueAsNumber); }} />
+                  </label>
+                  {hasObjectConfidence && <>
+                    <label>{t("Minimum confidence", "最低信心值")} · {objectConfidenceMin.toFixed(2)}
+                      <input type="range" min={0} max={objectConfidenceMax} step={0.05} value={objectConfidenceMin}
+                        aria-label={t("Minimum confidence", "最低信心值")} data-testid="visualize-confidence-min"
+                        onChange={(event) => { setBlockData(null); setObjectConfidenceMin(event.target.valueAsNumber); }} />
+                    </label>
+                    <label>{t("Maximum confidence", "最高信心值")} · {objectConfidenceMax.toFixed(2)}
+                      <input type="range" min={objectConfidenceMin} max={1} step={0.05} value={objectConfidenceMax}
+                        aria-label={t("Maximum confidence", "最高信心值")} data-testid="visualize-confidence-max"
+                        onChange={(event) => { setBlockData(null); setObjectConfidenceMax(event.target.valueAsNumber); }} />
+                    </label>
+                  </>}
+                </fieldset>}
+                {(currentView.method === "sumap" || currentView.method === "lda") && <p className="chart-projection-note">
+                  {t("This supervised projection uses class labels to place points. Check separation in the original feature space.", "這個監督式投影用類別標籤排列資料點。請在原始特徵空間檢查類別分離情形。")}
+                </p>}
                 <div className="visualize-result-tools" aria-label={t("Selection actions", "選取操作")} role="group">
-                  <span className="visualize-visible-count">{t(`${currentRecords.length.toLocaleString()} of ${currentView.points.length.toLocaleString()} visible`, `顯示 ${currentRecords.length.toLocaleString()}／${currentView.points.length.toLocaleString()} 筆`)}</span>
+                  <span className="visualize-visible-count">{t(`${plottedRecords.length.toLocaleString()} of ${currentView.points.length.toLocaleString()} visible`, `顯示 ${plottedRecords.length.toLocaleString()}／${currentView.points.length.toLocaleString()} 筆`)}</span>
                   <span className="visualize-selection-count" data-testid="selection-count" aria-live="polite">{t(`${selectedIndices.length} selected`, `已選 ${selectedIndices.length} 筆`)}</span>
                   {filteredSelectionCount > 0 && <span>{t(`${filteredSelectionCount} outside filters`, `${filteredSelectionCount} 筆在篩選範圍外`)}</span>}
                   {selectedIndices.length > 0 && <button type="button" data-testid="add-selection-to-curation" className="add-curation-selection" disabled={addingToCuration || !currentRunId} onClick={() => void addSelectedToCuration()}>{addingToCuration ? t("Adding…", "正在加入…") : t("Add selected to curation", "將選取項目加入策展")}</button>}
+                  <button type="button" data-testid="find-selection-similar" disabled={!canSearchSimilar || selectionSearchIndex === undefined}
+                    onClick={() => { if (selectionSearchIndex !== undefined) startSimilarSearch(selectionSearchIndex); }}>
+                    {t("Find similar from selection", "找相似影像")}
+                  </button>
                   {selectedIndices.length > 0 && <button type="button" className="clear-selection" onClick={clearSelection}>{t("Clear selection", "清除選取")}</button>}
                 </div>
                 {currentRecords.length > 0 && useDisagreement && !disagreement && <div className="empty-filter"><div>
@@ -2457,22 +2945,27 @@ export default function App() {
                     <button type="button" className="workspace-secondary" onClick={() => setDisagreementResponse(null)}>{t("Retry label disagreement", "重新計算標籤分歧")}</button>
                   </> : <p role="status">{t("Loading label disagreement…", "正在計算標籤分歧…")}</p>}
                 </div></div>}
-                {currentRecords.length > 0 && (!useDisagreement || disagreement) && (
+                {plottedRecords.length > 0 && (!useDisagreement || disagreement) && (
                   <ScatterPlot
-                    points={currentRecords}
+                    points={plottedRecords}
                     classColors={plotClassColors}
                     disagreement={disagreement}
                     selectedIndices={selectedIndices}
                     onToggleSelection={toggleSelection}
-                    onAddSelection={addSelection}
+                    onPointerSelect={selectMainPlotPoint}
+                    onSelectArea={selectMainPlotArea}
                     dimension={dimension}
-                    viewKey={activeModelId + "-" + currentView.method + "-" + splitFilter + "-" + labelFilter}
+                    viewKey={JSON.stringify([currentRunId, activeModelId, currentView.method, splitFilter, labelFilter,
+                      useDisagreement, objectMinShortPx, objectConfidenceMin, objectConfidenceMax])}
                     clusterCenters={dimension === 3 && usesKMeansBlocks ? blockData?.centers : undefined}
                   />
                 )}
-                {!currentRecords.length && <div className="empty-filter"><div>
+                {!plottedRecords.length && <div className="empty-filter"><div>
                   <p>{t("No images match these filters.", "沒有符合這些篩選條件的影像。")}</p>
-                  <button type="button" className="workspace-secondary" onClick={() => { setLabelFilter("all"); setSplitFilter("all"); }}>{t("Reset class and split filters", "重設類別與資料分割篩選")}</button>
+                  <button type="button" className="workspace-secondary" onClick={() => {
+                    setLabelFilter("all"); setSplitFilter("all"); setHiddenLegendClasses(new Set());
+                    setObjectMinShortPx(0); setObjectConfidenceMin(0); setObjectConfidenceMax(1);
+                  }}>{t("Reset filters", "重設篩選條件")}</button>
                 </div></div>}
                 {dimension === 3 && usesKMeansBlocks && currentRecords.length > 0 && (
                   <section className="block-drilldown" data-testid="kmeans-blocks">
@@ -2513,7 +3006,7 @@ export default function App() {
                       <div className="block-drilldown-chart" data-testid="block-drilldown">
                         <div className="block-drilldown-heading">
                           <strong>區塊 #{selectedBlock} · 2D 框選／套索加入選取</strong>
-                          <span>{blockData?.block_id === selectedBlock ? blockData.drilldown_points.length : 0} points</span>
+                          <span>{blockData?.block_id === selectedBlock ? blockData.drilldown_points.length : 0} {t("points", "個資料點")}</span>
                         </div>
                         {blockData?.block_id === selectedBlock && blockData.drilldown_points.length ? (
                           <ScatterPlot
@@ -2521,7 +3014,7 @@ export default function App() {
                             classColors={plotClassColors}
                             selectedIndices={selectedIndices}
                             onToggleSelection={toggleSelection}
-                            onAddSelection={addSelection}
+                            onSelectArea={addSelection}
                             dimension={2}
                             viewKey={`${activeModelId}-${currentView.method}-${selectedBlock}-${blockCount}`}
                             testIdPrefix="block"
@@ -2531,6 +3024,7 @@ export default function App() {
                         )}
                       </div>
                     )}
+                    <NumberedPointSelection key={currentRunId} recordCount={run.records.length} onAdd={addSelection} />
                   </section>
                 )}
                 {disagreement && <div className="plot-legend visualize-legend visualize-disagreement-legend" role="group" aria-label={t("Label disagreement legend", "標籤分歧圖例")} data-testid="visualize-disagreement-legend">
@@ -2544,47 +3038,30 @@ export default function App() {
                 {!useDisagreement && <div className="plot-legend visualize-legend" role="group" aria-label={t("Class and split legend", "類別與資料分割圖例")}>
                   <div className="visualize-legend-group" role="group" aria-label={t("Classes by color", "類別顏色")}>
                     <strong>{t("Class", "類別")}</strong>
-                    {labels.map((label) => <span key={label}><i style={{ background: plotClassColors.get(label) }} />{label}</span>)}
+                    {labels.map((label) => <button type="button" className="workspace-secondary" key={label}
+                      aria-pressed={!hiddenLegendClasses.has(label)} onClick={() => setHiddenLegendClasses((previous) => {
+                        const next = new Set(previous);
+                        if (next.has(label)) next.delete(label);
+                        else next.add(label);
+                        return next;
+                      })}><i style={{ background: plotClassColors.get(label) }} aria-hidden="true" />{label}</button>)}
+                    <button type="button" className="workspace-secondary" disabled={hiddenLegendClasses.size === 0}
+                      onClick={() => setHiddenLegendClasses(new Set())}>{t("Show all classes", "全選類別")}</button>
+                    <button type="button" className="workspace-secondary" disabled={labels.every((label) => hiddenLegendClasses.has(label))}
+                      onClick={() => setHiddenLegendClasses(new Set(labels))}>{t("Hide all classes", "全不選")}</button>
                   </div>
                   <div className="visualize-legend-group" role="group" aria-label={t("Splits by shape", "資料分割形狀")}>
                     <strong>{t("Split", "資料分割")}</strong>
                     {splits.map((split) => <span key={split}><i className={`visualize-legend-symbol ${splitSymbol(split)}`} aria-hidden="true" />{split}</span>)}
                   </div>
                 </div>}
-                {selectedIndices.length > 0 && (
-                  <section className="selection-gallery" data-testid="selection-gallery" aria-label={t("Selected image thumbnails", "選取影像縮圖")}>
-                    <div className="selection-gallery-heading">
-                      <strong>{t("Selected images", "已選取影像")}</strong><span>{selectedIndices.length}</span>
-                    </div>
-                    <div className="selection-gallery-items">
-                      {selectedIndices.map((index) => {
-                        const record = run.records[index];
-                        if (!record) return null;
-                        return (
-                          <button
-                            type="button"
-                            key={index}
-                            data-testid="selection-thumbnail"
-                            data-index={index}
-                            aria-label={`Open ${record.filename}`}
-                            aria-pressed={selectedIndex === index}
-                            onClick={() => { setRankedViewerContext(null); setSelectedIndex(index); }}
-                          >
-                            <img
-                              src={`/api/v1/runs/${encodeURIComponent(currentRunId || "")}/images/${index}/thumbnail`}
-                              alt=""
-                              loading="lazy"
-                            />
-                            <span title={record.filename}>{record.filename}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                    {currentRunId && <VisualizeLabelingAction key={`${currentRunId}-${selectedIndices.join(",")}`} runId={currentRunId}
-                      modelId={activeModelId} indices={selectedIndices} source="selection"
-                      defaultTask={rankingMetric === "outlier" ? "verify" : "relabel"} />}
-                  </section>
-                )}
+                {currentRunId && <SelectionGallery runId={currentRunId} unit={run.unit}
+                  records={run.records} selectedIndex={selectedIndex} selectedCount={selectedIndices.length} gallery={selectionGallery}
+                  onOpen={(index) => { setRankedViewerContext(null); setSelectedIndex(index); }}>
+                  {selectedIndices.length > 0 && <VisualizeLabelingAction key={`${currentRunId}-${selectedIndices.join(",")}`} runId={currentRunId}
+                    modelId={activeModelId} indices={selectedIndices} source="selection"
+                    defaultTask={selectionGallery.sort === "outlier" ? "verify" : "relabel"} />}
+                </SelectionGallery>}
                 {currentRunId && <CurationJournal key={currentRunId} runId={currentRunId} selection={selectedIndices}
                   onReselect={(indices) => {
                     setRankedViewerContext(null);
@@ -2594,25 +3071,36 @@ export default function App() {
               </section>
 
               <section className="detail-card" aria-labelledby="selected-source-title">
-                <div className="detail-card-heading"><div><h2 id="selected-source-title">{selectedRecord ? (run.unit === "object" ? t("Selected object", "選取的物件") : t("Selected image", "選取的影像")) : t("Select a point", "選取資料點")}</h2></div><span className="detail-count">{selectedRecord ? "#" + (selectedRecord.index + 1) : "—"}</span></div>
+                <div className="detail-card-heading">
+                  <h2 id="selected-source-title">{selectedRecord ? (run.unit === "object" ? t("Selected object", "選取的物件") : t("Selected image", "選取的影像")) : t("Inspect a thumbnail", "查看縮圖")}</h2>
+                  {selectedRecord && <div className="image-inspector-actions">
+                    <span className="detail-count">#{selectedRecord.index}</span>
+                    <button type="button" className="workspace-secondary" aria-label={t("Close image inspection", "關閉影像檢視")}
+                      onClick={() => { setSelectedIndex(null); setRankedViewerContext(null); }}>×</button>
+                  </div>}
+                </div>
                 {selectedRecord && run ? (
                   <>
+                    {run.unit === "object" && <div className="object-image-view" role="group" aria-label={t("Image view", "影像檢視")}>
+                      <button className="workspace-secondary" type="button" aria-pressed={showingObjectCrop} onClick={() => setObjectImageView("crop")}>{t("Object crop", "物件裁切")}</button>
+                      <button className="workspace-secondary" type="button" aria-pressed={!showingObjectCrop} onClick={() => setObjectImageView("source")}>{t("Original image", "原圖")}</button>
+                    </div>}
                     <div className="image-preview"><div className="image-stage"><img
                       data-testid="selected-image"
                       src={selectedImageUrl}
                       alt={selectedRecord.filename}
-                    />{run.unit === "object" && selectedRecord.bbox && <svg data-testid="selected-object-bbox" aria-label={t("Selected object bounding box", "所選物件框")} viewBox="0 0 1 1" preserveAspectRatio="none"><rect x={selectedRecord.bbox[0] - selectedRecord.bbox[2] / 2} y={selectedRecord.bbox[1] - selectedRecord.bbox[3] / 2} width={selectedRecord.bbox[2]} height={selectedRecord.bbox[3]} /></svg>}</div></div>
+                    />{showSelectedBox && selectedRecord.bbox && <svg data-testid="selected-object-bbox" aria-label={t("Selected object bounding box", "所選物件框")} viewBox="0 0 1 1" preserveAspectRatio="none"><rect x={selectedRecord.bbox[0] - selectedRecord.bbox[2] / 2} y={selectedRecord.bbox[1] - selectedRecord.bbox[3] / 2} width={selectedRecord.bbox[2]} height={selectedRecord.bbox[3]} /></svg>}</div></div>
                     <div className="image-name" data-testid="selected-image-name" title={selectedRecord.filename}>{selectedRecord.filename}</div>
                     <SourceImagePreview key={selectedImageUrl} src={selectedImageUrl} filename={selectedRecord.filename}
-                      box={run.unit === "object" ? selectedRecord.bbox : undefined} />
+                      box={showSelectedBox ? selectedRecord.bbox : undefined} />
                     {selectedViewPosition >= 0 && (
                       <div className="selected-image-navigation" data-testid="selected-image-navigation">
-                        <button type="button" aria-label={rankedViewerContext ? "Previous ranked image" : "Previous selected image"} data-testid="selected-image-previous" disabled={selectedViewPosition <= 0} onClick={() => moveSelectedImage(-1)}>◀</button>
-                        <span>{selectedViewPosition + 1} / {viewerIndices.length} {rankedViewerContext ? "ranked" : "selected"}</span>
-                        <button type="button" aria-label={rankedViewerContext ? "Next ranked image" : "Next selected image"} data-testid="selected-image-next" disabled={selectedViewPosition >= viewerIndices.length - 1} onClick={() => moveSelectedImage(1)}>▶</button>
+                        <button type="button" aria-label={rankedViewer ? t("Previous ranked image", "上一張排序影像") : t("Previous selected image", "上一張選取影像")} data-testid="selected-image-previous" disabled={selectedViewPosition <= 0} onClick={() => moveSelectedImage(-1)}>◀</button>
+                        <span>{selectedViewPosition + 1} / {viewerIndices.length} {rankedViewer ? t("ranked", "筆排序") : t("selected", "筆選取")}</span>
+                        <button type="button" aria-label={rankedViewer ? t("Next ranked image", "下一張排序影像") : t("Next selected image", "下一張選取影像")} data-testid="selected-image-next" disabled={selectedViewPosition >= viewerIndices.length - 1} onClick={() => moveSelectedImage(1)}>▶</button>
                       </div>
                     )}
-                    {run.mode === "detector" && run.unit === "image" && run.class_names.length > 0 && (
+                    {canShowAnnotationBoxes && (
                       <label className="annotation-overlay-toggle">
                         <input
                           type="checkbox"
@@ -2633,13 +3121,31 @@ export default function App() {
                       <div><span>{t("Model", "模型")}</span><strong>{activeModelId}</strong></div>
                       <div><span>{t("Method", "投影")}</span><strong>{currentView.method.toUpperCase()}</strong></div>
                     </div>
+                    {currentRunId && <SelectedImageActions key={`image-actions-${currentRunId}-${selectedRecord.index}`}
+                      runId={currentRunId} index={selectedRecord.index} cartCount={curationCount} onCartCountChange={setCurationCount} />}
+                    {selectedDiagnosticKey && <details className="diagnostic-inline-disclosure" data-testid="inline-diagnostics"
+                      key={selectedDiagnosticKey} open={inlineDiagnosticOpen} onToggle={(event) => {
+                        const open = event.currentTarget.open;
+                        if (open === inlineDiagnosticOpen) return;
+                        setClosedDiagnosticKey((current) => open ? current === selectedDiagnosticKey ? null : current : selectedDiagnosticKey);
+                      }}>
+                      <summary>{t("Model diagnostics", "模型診斷")}</summary>
+                      {inlineDiagnosticOpen && <div className="diagnostic-inline-content">
+                        {!inlineDiagnosticSupported ? <p>{t(`Model diagnostics require DINOv2. The selected model is ${activeModelId}.`, `模型診斷需要 DINOv2。目前選取的是 ${activeModelId}。`)}</p>
+                          : diagnosticMatchesSelection ? diagnosticContent
+                          : inlineDiagnosticError?.key === selectedDiagnosticKey ? <div className="alert alert-error" role="alert">
+                            <p>{inlineDiagnosticError.message}</p>
+                            <button type="button" className="secondary-action" onClick={() => void openDiagnosticsReference(selectedRecord.index, selectedDiagnosticKey)}>{t("Try again", "重試")}</button>
+                          </div> : <p role="status">{t("Verifying the selected image…", "正在確認所選影像的來源…")}</p>}
+                      </div>}
+                    </details>}
                     <button
                       type="button"
                       className="similar-start-button"
                       data-testid="open-diagnostics-reference"
                       onClick={() => openDiagnosticsReference(selectedRecord.index)}
                     >
-                      {t("Open diagnostics reference", "開啟模型診斷")}
+                      {t("Open diagnostics workspace", "開啟模型診斷工作區")}
                     </button>
                     {currentRunId && <VisualizeLabelingAction key={`${currentRunId}-${selectedRecord.index}`} runId={currentRunId}
                       modelId={activeModelId} indices={[selectedRecord.index]} source="viewer" defaultTask="relabel" />}
@@ -2745,7 +3251,7 @@ export default function App() {
                     )}
                   </>
                 ) : (
-                  <div className="detail-empty"><div className="image-placeholder" aria-hidden="true">▧</div><p>{t("Select a point in the scatter plot to preview the matching image and its metadata.", "點選散點圖上的資料點，查看對應影像與資訊。")}</p></div>
+                  <div className="detail-empty"><div className="image-placeholder" aria-hidden="true">▧</div><p>{t("Open a thumbnail to inspect its full image, annotations, and details.", "點選縮圖即可查看大圖、標註與影像資訊。")}</p></div>
                 )}
               </section>
             </div>
@@ -2789,16 +3295,16 @@ export default function App() {
                         />
                       </label>
                       <button type="submit" disabled={!canSearchText || !textQuery.trim() || textLoading || busy}>
-                        {textLoading ? "Searching…" : "Search images"}
+                        {textLoading ? t("Searching…", "搜尋中…") : t("Search images", "搜尋影像")}
                       </button>
                     </form>
                     {!canSearchText && <p className="search-tool-note" role="status">{t("Run Chinese-CLIP image embeddings and select that model above to enable text search.", "請先以 Chinese-CLIP 分析，再從上方選取模型以使用文字搜尋。")}</p>}
                     {textError && <div className="search-error" role="alert">{textError}</div>}
-                    {textLoading && <div className="search-status" role="status">Encoding query with {activeModelId}…</div>}
+                    {textLoading && <div className="search-status" role="status">{t(`Encoding query with ${activeModelId}…`, `正在用 ${activeModelId} 轉換查詢文字…`)}</div>}
                     {!textLoading && textResults && (
                       <>
                         <div className="search-status" data-testid="text-search-status" role="status">
-                          “{textResults.query}” · {textResults.results.length} result(s) · {textResults.model_id} · cosine distance ascending
+                          “{textResults.query}” · {t(`${textResults.results.length} result(s)`, `${textResults.results.length} 筆結果`)} · {textResults.model_id} · {t("cosine distance ascending", "依餘弦距離由近到遠")}
                         </div>
                         {textResults.results.length ? (
                           <div className="text-search-results">
@@ -2983,7 +3489,7 @@ export default function App() {
                 {rankingLoading && <div className="search-status" role="status" data-testid="ranking-loading">{t("Calculating ranking…", "正在計算排序…")}</div>}
                 {!rankingLoading && rankingResults && (
                   <>
-                    <div className="search-status" role="status" data-testid="ranking-status">
+                    <div className="search-status" role="status" data-testid="ranking-status" data-metric={rankingResults.metric}>
                       {t(`${rankingResults.results.length} record(s)`, `${rankingResults.results.length} 筆`)} · {rankingResults.model_id} · k={rankingResults.k} · {t("highest first", "分數由高到低")}
                     </div>
                     {rankingResults.results.length ? (
@@ -3019,7 +3525,7 @@ export default function App() {
                                 className="result-curation-button"
                                 data-testid={`curate-ranked-${index}`}
                                 disabled={addingToCuration || !currentRunId}
-                                onClick={() => void addRecordsToCuration([index], rankingMetric, { [index]: score })}
+                                onClick={() => void addRecordsToCuration([index], rankingResults.metric, { [index]: score })}
                               >
                                 {t("Add to Curation", "加入策展清單")}
                               </button>

@@ -47,6 +47,21 @@ export type ComparisonObjectPolicy = {
   head: "cls" | "meanpool";
 };
 
+export type VisualizeSetupFolder = { name: string; selection?: string | null; grant_id?: string | null };
+export type VisualizeSetupPreferences = {
+  mode: "classifier" | "detector";
+  unit: VisualizeUnit;
+  models: string[];
+  methods: ProjectionMethod[];
+  object_policy: ComparisonObjectPolicy;
+  umap_reference: boolean;
+  folders: VisualizeSetupFolder[];
+  folder_draft: string;
+  class_names: string;
+  class_file: { name: string; names: string[] } | null;
+  prediction_folder: VisualizeSetupFolder | null;
+};
+
 export type ObjectPolicyAutotuneResult = {
   rows: Array<{
     policy: ComparisonObjectPolicy;
@@ -251,6 +266,7 @@ export type FewshotMonitorQueueItem = {
 
 export type FewshotMonitorStatus = {
   monitor_workspace_id: string;
+  k: number;
   last_run: {
     run_id?: string;
     at?: number;
@@ -266,6 +282,14 @@ export type FewshotMonitorStatus = {
   queue_len: number;
   locked: boolean;
   items: FewshotMonitorQueueItem[];
+};
+
+type FewshotMonitorLocation = {
+  sample_bank_id: string;
+  target_folders: string[];
+  folder_grant_ids?: Array<string | null>;
+  workspace_dir?: string;
+  workspace_folder_grant_id?: string | null;
 };
 
 export type FewshotMonitorJob = Omit<FewshotSampleBankJob, "result"> & {
@@ -428,6 +452,7 @@ export type AnomalyBatch = {
   images_processed: number;
   images_total: number;
   objects_scored: number;
+  diversity_applied?: boolean;
   skipped_count: number;
   candidates: AnomalySelectionCandidate[];
 };
@@ -454,7 +479,15 @@ export type AnomalyMonitorDecision = "good" | "defect" | "skip";
 export type AnomalyMonitor = {
   workspace_id: string;
   objective: AnomalySelectionObjective;
+  k: number;
+  locked: boolean;
+  last_run: { run_id: string; new: number; changed: number; deleted: number; objects_scored: number; queue_len: number } | null;
   items: Array<AnomalySelectionCandidate & { human_decision: AnomalyMonitorDecision | null }>;
+};
+
+export type AnomalyMonitorLocation = Pick<AnomalySelectionOptions, "target_folders" | "folder_grant_ids"> & {
+  workspace_dir: string;
+  workspace_grant_id?: string | null;
 };
 
 export type AnomalyPrelabelItem = {
@@ -525,9 +558,11 @@ export type UmapReferenceStatus = {
   new_points: number;
 };
 
+export type DiagnosticResolution = 168 | 196 | 224 | 280 | 336 | 392 | 448;
+
 export type DiagnosticHeadStatus = {
   status: "ready" | "not_ready" | "stale" | "incompatible";
-  resolution: 224 | 336 | 448;
+  resolution: DiagnosticResolution;
   reason?: string;
   model_id?: string;
   unit?: VisualizeUnit;
@@ -540,15 +575,26 @@ export type DiagnosticHeadStatus = {
   reused?: boolean;
 };
 
+export type DiagnosticScope = "object_crop" | "whole_image";
+
 export type DiagnosticExplanationResult = {
   status: "ready";
   run_id: string;
   context_id: string;
   record_index: number;
-  resolution: 224 | 336 | 448;
+  resolution: DiagnosticResolution;
   model_id: string;
   unit: VisualizeUnit;
-  scope: string;
+  scope: DiagnosticScope;
+  embedding_scope: DiagnosticScope;
+  preprocessing: {
+    original_size: [number, number];
+    crop_bbox_px: [number, number, number, number] | null;
+    keep_aspect: boolean;
+    pad: number | null;
+    pooling: string;
+    checkpoint_id: string;
+  };
   method: "attention" | "gradcam";
   attention_method: "last_layer_head_mean" | "single_head" | "rollout" | null;
   grid: [number, number];
@@ -557,12 +603,16 @@ export type DiagnosticExplanationResult = {
   display_scores: number[][];
   raw_scores: number[][];
   classes: string[];
-  predicted_class: string;
-  predicted_probability: number;
+  predicted_class: string | null;
+  predicted_probability: number | null;
   class_probabilities: { class_name: string; probability: number }[];
   source_sha256: string;
+  input_size: [number, number];
+  timing_s: number | null;
+  cls_mass: number | null;
   model_input_png_base64: string;
   overlay_png_base64: string;
+  overlay_full_strength_png_base64: string;
   target_class?: string;
   target_score?: number;
   reference_class?: string;
@@ -583,8 +633,9 @@ export type DiagnosticExplanationResult = {
 
 export type DiagnosticExplanationInput = {
   current_run_id: string;
-  resolution: 224 | 336 | 448;
+  resolution: DiagnosticResolution;
   method: "attention" | "gradcam";
+  scope?: DiagnosticScope;
   attention_method: "last_layer_head_mean" | "single_head" | "rollout";
   head_index: number | null;
   target_class: string | null;
@@ -1041,6 +1092,9 @@ export type KMeansBlocksInput = {
   k: number;
   label_filter?: string | null;
   split_filter?: string | null;
+  min_short_px?: number;
+  confidence_min?: number;
+  confidence_max?: number;
   block_id?: number | null;
 };
 
@@ -1204,6 +1258,17 @@ export type CurationItem = {
 };
 
 export type CurationItemsResponse = { items: CurationItem[]; total: number };
+export type RunImageDetails = {
+  curation_id: string;
+  in_curation: boolean;
+  manifest: {
+    sha256: string;
+    phash: string | null;
+    size: number;
+    captured_at: string;
+    embedding_refs: Record<string, number> | null;
+  } | null;
+};
 export type CurationJournalEntry = { id: string; ts: string; reason: string; n: number };
 export type CurationJournal = { entries: CurationJournalEntry[]; total: number };
 export type AddCurationResponse = CurationItemsResponse & { added: number; skipped: number };
@@ -1234,6 +1299,12 @@ export type CurationSubsetExport = {
   corrupt: number;
   warnings: number;
   errors: number;
+  issues: {
+    severity: "error" | "warning" | "unresolved" | "corrupt" | "skipped";
+    code: string;
+    filename?: string;
+    line?: number;
+  }[];
   annotations_preserved: number;
   partial: boolean;
   training_warning: string;
@@ -1320,6 +1391,7 @@ export type LabelingHandoff = {
   status: string;
   n_total: number | null;
   n_annotated: number | null;
+  n_applied?: number;
   can_recover_round?: boolean;
 };
 export type LabelingHandoffsResponse = { items: LabelingHandoff[] };
@@ -1577,6 +1649,24 @@ const grantErrorZh: Record<string, string> = {
   FOLDER_GRANT_MISMATCH: "此資料夾與 NativeApp 的授權不符，請重新選取。",
 };
 
+type LocalApiFailure = {
+  code?: unknown;
+  message?: unknown;
+  error?: unknown;
+  detail?: string | { code?: unknown; message?: unknown };
+};
+
+function localApiError(payload: LocalApiFailure | null, fallback: string): Error {
+  const detail = payload?.detail;
+  const code = payload?.code ?? (typeof detail === "object" ? detail?.code : undefined);
+  if (document.documentElement.lang !== "en" && typeof code === "string" && grantErrorZh[code]) {
+    return new Error(grantErrorZh[code]);
+  }
+  const message = [payload?.message, typeof detail === "string" ? detail : detail?.message, payload?.error]
+    .find((value): value is string => typeof value === "string" && Boolean(value.trim()));
+  return new Error(message ?? fallback);
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const base = window.NATIVEAPP_LOCAL_API || "";
   const response = await fetch(base + path, {
@@ -1585,23 +1675,18 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
   const body = await response.json().catch(() => null);
   if (!response.ok) {
-    const detail = body?.detail;
-    const code = body?.code ?? detail?.code;
-    if (document.documentElement.lang === "zh-Hant" && typeof code === "string" && grantErrorZh[code]) {
-      throw new Error(grantErrorZh[code]);
-    }
-    const message = body?.message || (typeof detail === "string" ? detail : detail?.message);
-    throw new Error(message || "Local API request failed (" + response.status + ")");
+    const action = document.documentElement.lang === "en" ? "Local request failed" : "本機請求失敗";
+    throw localApiError(body, `${action}（${response.status}）`);
   }
   return body as T;
 }
 
-async function requestLabelingHandoff<T>(path: string, input: object): Promise<T> {
+async function requestLabelingHandoff<T extends { handoff_id: string }>(path: string, input: object): Promise<T> {
   const result = await request<T>(path, { method: "POST", body: JSON.stringify(input) });
   // The portal handles this existing command when LV is hosted inside it.
   if (window.top && window.top !== window) {
     window.top.postMessage({ source: "cim-platform", type: "OPEN_TOOL",
-      payload: { toolId: "sheet-annotation" }, timestamp: new Date().toISOString() }, "*");
+      payload: { toolId: "sheet-annotation", handoffId: result.handoff_id }, timestamp: new Date().toISOString() }, "*");
   }
   return result;
 }
@@ -1614,15 +1699,23 @@ async function uploadFile<T>(path: string, file: File): Promise<T> {
   });
   const body = await response.json().catch(() => null);
   if (!response.ok) {
-    const detail = body?.detail;
-    const message = body?.message || (typeof detail === "string" ? detail : detail?.message);
-    throw new Error(message || "ONNX 模型匯入失敗 (" + response.status + ")");
+    const action = document.documentElement.lang === "en" ? "Could not import the ONNX model" : "ONNX 模型匯入失敗";
+    throw localApiError(body, `${action}（${response.status}）`);
   }
   return body as T;
 }
 
 export const api = {
   health: (signal?: AbortSignal) => request<{ ok: boolean; api_version: string; models_available: number }>("/api/v1/health", { signal }),
+  visualizeSetup: (signal?: AbortSignal) => request<{ managed: boolean; setup: VisualizeSetupPreferences | null }>("/api/v1/visualize/setup", { signal }),
+  saveVisualizeSetup: (input: VisualizeSetupPreferences) => request<{ saved: boolean }>("/api/v1/visualize/setup", {
+    method: "PUT", body: JSON.stringify(input),
+  }),
+  restoreVisualizeFolder: ({ selection, name, grant_id }: VisualizeSetupFolder) => {
+    if (!selection) return "";
+    if (grant_id) nativeFolderGrants.set(selection, { grantId: grant_id, displayName: name });
+    return selection;
+  },
   models: (signal?: AbortSignal) => request<{ items: ModelOption[] }>("/api/v1/models", { signal }),
   createLabelQualityResult: (runId: string, input: { model_id: string; k: number }) =>
     request<LabelQualityResult>(
@@ -1726,7 +1819,7 @@ export const api = {
     accepted_item_ids: string[];
     theta: number;
     class_overrides: Record<string, string>;
-    output_dir: string;
+    output_dir?: string;
     output_folder_grant_id?: string | null;
     copy_images: boolean;
   }) => request<{
@@ -1739,17 +1832,13 @@ export const api = {
     method: "POST",
     body: JSON.stringify(input),
   }),
-  createFewshotMonitorWorkspace: (input: {
-    sample_bank_id: string;
-    target_folders: string[];
-    folder_grant_ids?: Array<string | null>;
-    workspace_dir: string;
-    workspace_folder_grant_id?: string | null;
-    k: number;
-  }) => request<FewshotMonitorStatus>("/api/v1/fewshot/monitors/workspaces", {
+  createFewshotMonitorWorkspace: (input: FewshotMonitorLocation & { k: number }) => request<FewshotMonitorStatus>("/api/v1/fewshot/monitors/workspaces", {
     method: "POST",
     body: JSON.stringify(input),
   }),
+  openFewshotMonitorWorkspace: (input: FewshotMonitorLocation) => request<{ monitor: FewshotMonitorStatus | null }>(
+    "/api/v1/fewshot/monitors/workspaces/open", { method: "POST", body: JSON.stringify(input) },
+  ),
   createFewshotMonitorScanJob: (monitorWorkspaceId: string) => request<{ job_id: string; state: string }>(
     "/api/v1/fewshot/monitors/scans/jobs",
     { method: "POST", body: JSON.stringify({ monitor_workspace_id: monitorWorkspaceId }) },
@@ -1894,8 +1983,11 @@ export const api = {
     "/api/v1/anomaly/batch/" + encodeURIComponent(batchId) + "/curation",
     { method: "POST", body: JSON.stringify({ indices }) },
   ),
-  initializeAnomalyMonitor: (input: AnomalySelectionOptions & { workspace_dir: string; workspace_grant_id?: string | null }) => request<AnomalyMonitor>(
+  initializeAnomalyMonitor: (input: AnomalySelectionOptions & AnomalyMonitorLocation) => request<AnomalyMonitor>(
     "/api/v1/anomaly/monitors", { method: "POST", body: JSON.stringify(input) },
+  ),
+  openAnomalyMonitor: (input: AnomalyMonitorLocation, signal?: AbortSignal) => request<{ monitor: AnomalyMonitor | null }>(
+    "/api/v1/anomaly/monitors/open", { method: "POST", body: JSON.stringify(input), signal },
   ),
   scanAnomalyMonitor: (workspaceId: string) => request<{ job_id: string }>(
     "/api/v1/anomaly/monitors/" + encodeURIComponent(workspaceId) + "/scan", { method: "POST" },
@@ -1914,7 +2006,7 @@ export const api = {
       { method: "POST", body: JSON.stringify(input) },
     ),
   exportAnomalyPrelabels: (runId: string, input: AnomalyPrelabelOptions & {
-    output_dir: string;
+    output_dir?: string;
     output_folder_grant_id?: string | null;
   }) =>
     request<AnomalyPrelabelExport>(
@@ -1929,8 +2021,8 @@ export const api = {
     "/api/v1/anomaly/runs/" + encodeURIComponent(runId) + "/reapply",
     { method: "POST", body: JSON.stringify(input) },
   ),
-  addAnomalyCuration: (runId: string, input: { expected_revision: number; indices: number[] }) =>
-    request<AddCurationResponse>(
+  addAnomalyCuration: (runId: string, input: { expected_revision: number; indices: number[] | "all_bad" }) =>
+    request<AddCurationResponse & { anomaly_originals: number }>(
       "/api/v1/anomaly/runs/" + encodeURIComponent(runId) + "/curation/items",
       { method: "POST", body: JSON.stringify(input) },
     ),
@@ -2054,16 +2146,34 @@ export const api = {
   rememberFolderGrant: (path: string, grantId: string) => {
     nativeFolderGrants.set(path, { grantId });
   },
-  acceptFolderSelection: (selected: HostFolderResult): string[] => {
-    if (selected.canceled) return [];
-    const paths = selected.paths?.length ? selected.paths : selected.path ? [selected.path] : [];
+  chooseNativeFolders: async (): Promise<string[]> => {
     const english = document.documentElement.lang === "en";
-    if (selected.grant_id) {
+    const guidance = english
+      ? "NativeApp could not authorize the folder. Try selecting it again."
+      : "NativeApp 無法授權這個資料夾，請重新選取。";
+    const host = window.cimHost;
+    if (!host?.chooseFile) throw new Error(guidance);
+    let selected: HostFolderResult;
+    try {
+      selected = await host.chooseFile();
+    } catch {
+      throw new Error(guidance);
+    }
+    if (!selected || typeof selected !== "object") throw new Error(guidance);
+    if (selected.error) {
+      const original = typeof selected.error === "string" && english ? selected.error : undefined;
+      throw localApiError({ code: selected.code, message: original }, guidance);
+    }
+    if (selected.canceled) return [];
+    const paths = Array.isArray(selected.paths) && selected.paths.length
+      ? selected.paths.filter((path) => typeof path === "string" && Boolean(path.trim()))
+      : typeof selected.path === "string" && selected.path.trim() ? [selected.path] : [];
+    if (typeof selected.grant_id === "string" && selected.grant_id.trim()) {
       if (paths.length > 1) throw new Error(english ? "Choose one folder at a time." : "請一次選擇一個資料夾。");
       const value = paths[0] ?? `@nativeapp-folder:${selected.grant_id}`;
       nativeFolderGrants.set(value, {
         grantId: selected.grant_id,
-        displayName: paths.length ? undefined : selected.display_name?.trim() || (english ? "Selected folder" : "已選資料夾"),
+        displayName: paths.length ? undefined : (typeof selected.display_name === "string" && selected.display_name.trim()) || (english ? "Selected folder" : "已選資料夾"),
       });
       return [value];
     }
@@ -2121,14 +2231,14 @@ export const api = {
         "?current_run_id=" + encodeURIComponent(current),
     );
   },
-  diagnosticHeadStatus: (contextId: string, resolution: 224 | 336 | 448, currentRunId: string | null) => {
+  diagnosticHeadStatus: (contextId: string, resolution: DiagnosticResolution, currentRunId: string | null) => {
     const current = currentRunId === null ? "" : currentRunId;
     return request<DiagnosticHeadStatus>(
       "/api/v1/diagnostic-references/" + encodeURIComponent(contextId) +
         "/heads/" + resolution + "?current_run_id=" + encodeURIComponent(current),
     );
   },
-  buildDiagnosticHead: (contextId: string, resolution: 224 | 336 | 448, currentRunId: string) =>
+  buildDiagnosticHead: (contextId: string, resolution: DiagnosticResolution, currentRunId: string) =>
     request<DiagnosticHeadStatus>(
       "/api/v1/diagnostic-references/" + encodeURIComponent(contextId) + "/heads",
       {
@@ -2212,6 +2322,11 @@ export const api = {
     "/api/v1/coverage/runs/" + encodeURIComponent(runId) + "/candidates/curation",
     { method: "POST", body: JSON.stringify({ indices, source, scores, block_view_id }) },
   ),
+  addCoverageMainToCuration: (runId: string, indices: number[], scores: Record<number, number>) =>
+    request<AddCurationResponse>(`/api/v1/coverage/runs/${encodeURIComponent(runId)}/curation/items`, {
+      method: "POST",
+      body: JSON.stringify({ indices, scores }),
+    }),
   coverageRun: (runId: string) => request<CoverageRun>(
     "/api/v1/coverage/runs/" + encodeURIComponent(runId),
   ),
@@ -2410,10 +2525,13 @@ export const api = {
     method: "POST",
     body: JSON.stringify(input),
   }),
-  comparisonImageUrl: (runId: string, side: "a" | "b", index: number) =>
+  comparisonImageUrl: (runId: string, side: "a" | "b", index: number, crop = false) =>
     (window.NATIVEAPP_LOCAL_API || "") + "/api/v1/comparisons/" + encodeURIComponent(runId)
-      + "/images/" + side + "/" + index,
+      + "/images/" + side + "/" + index + (crop ? "?crop=1" : ""),
   curationItems: () => request<CurationItemsResponse>("/api/v1/curation/items"),
+  runImageDetails: (runId: string, index: number, signal?: AbortSignal) =>
+    request<RunImageDetails>(`/api/v1/runs/${encodeURIComponent(runId)}/images/${index}/details`, { signal }),
+  anomalyCurationItems: () => request<CurationItemsResponse>("/api/v1/curation/items?source=anomaly&original_images=true"),
   curationJournal: () => request<CurationJournal>("/api/v1/curation/journal"),
   saveCurationJournal: (runId: string, indices: number[], reason: string) =>
     request<CurationJournalEntry>(`/api/v1/runs/${encodeURIComponent(runId)}/curation/journal`, {
@@ -2492,8 +2610,11 @@ export const api = {
   clearCuration: () => request<{ cleared: number; items: CurationItem[]; total: number }>(
     "/api/v1/curation/items", { method: "DELETE" },
   ),
-  curationExport: (format: "csv" | "json" | "zip") =>
-    requestGetBlob("/api/v1/curation." + format),
+  curationExport: (format: "csv" | "json" | "zip", source = "all") => {
+    const filter = source === "all" ? "" : "?" + new URLSearchParams({ source });
+    return requestGetBlob("/api/v1/curation." + format + filter);
+  },
+  exportAnomalyCuration: () => requestGetBlob("/api/v1/curation.zip?source=anomaly&original_images=true"),
   curationThumbnailUrl: (itemId: string) =>
     (window.NATIVEAPP_LOCAL_API || "") + "/api/v1/curation/items/" + encodeURIComponent(itemId) + "/thumbnail",
   falsePositiveCases: () => request<FalsePositiveCasesResponse>("/api/v1/fp-cases"),
@@ -2726,7 +2847,7 @@ async function requestBlob(path: string, body: unknown): Promise<Blob> {
   });
   if (!response.ok) {
     const payload = await response.json().catch(() => null);
-    throw new Error(payload?.message || payload?.detail || "Could not export the results.");
+    throw localApiError(payload, document.documentElement.lang === "en" ? "Could not export the results." : "無法匯出結果。");
   }
   return response.blob();
 }
@@ -2735,13 +2856,15 @@ async function requestGetBlob(path: string): Promise<Blob> {
   const response = await fetch((window.NATIVEAPP_LOCAL_API || "") + path);
   if (!response.ok) {
     const payload = await response.json().catch(() => null);
-    throw new Error(payload?.message || payload?.detail || "Could not export the results.");
+    throw localApiError(payload, document.documentElement.lang === "en" ? "Could not export the results." : "無法匯出結果。");
   }
   return response.blob();
 }
 
 export type HostFolderResult = {
   canceled?: boolean;
+  code?: string;
+  error?: string;
   path?: string;
   paths?: string[];
   display_name?: string;

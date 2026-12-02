@@ -36,6 +36,12 @@
 
 .visualize-plot-frame .selection-mode { position: static; justify-content: flex-end; margin-bottom: 0.45rem; }
 .visualize-plot-frame .selection-mode button { min-height: 32px; font-size: 0.8rem; color: #445670; }
+.visualize-plot-frame .visualize-2d-controls { flex-wrap: wrap; }
+.visualize-plot-frame .visualize-2d-controls button[aria-label] { min-width: 32px; }
+.visualize-scatter { user-select: none; }
+.visualize-scatter.scatter-pannable { cursor: grab; touch-action: none; }
+.visualize-scatter.scatter-pannable:active,
+.visualize-scatter.scatter-pannable:active .point { cursor: grabbing; }
 .block-drilldown-chart .selection-mode { position: static; justify-content: flex-end; margin: 0.35rem 0; }
 .block-drilldown-chart .selection-mode button { min-height: 30px; font-size: 0.8rem; color: #445670; }
 .visualize-plot-background { fill: #f8fafc; }

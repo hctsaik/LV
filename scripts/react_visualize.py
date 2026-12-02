@@ -12,7 +12,7 @@ import numpy as np
 from PIL import Image
 from sklearn.decomposition import PCA
 
-from _utils import extract_embeddings, load_model
+from _utils import extract_embeddings, load_model, yaml_class_names
 from interaction import compute_label_disagreement_with_pairs, compute_outlier_scores
 from manifest import (
     manifest_path_for,
@@ -189,30 +189,31 @@ def _project_embeddings(
 def _detector_class_names(
     folders: Sequence[Path], manual: Sequence[str], *, coverage_discovery: bool = False,
 ) -> list[str]:
-    """Resolve detector labels with legacy classes-file precedence.
+    """Resolve the shared detector taxonomy used to label every selected split.
 
-    The legacy UI checks the dataset-adjacent classes.txt before its manual
-    names field. A shared taxonomy must resolve identically for every selected
-    split; silently mixing class-id maps would corrupt point labels.
+    Visualize checks classes.txt then data.yaml at each location around the
+    first selected folder. Coverage checks all selected folders and looks
+    through all classes.txt locations before falling back to data.yaml.
     """
     detected: list[list[str]] = []
-    for folder in folders:
+    source_folders = folders if coverage_discovery else folders[:1]
+    for folder in source_folders:
         names: list[str] | None = None
-        for candidate in (folder.parent / "classes.txt", folder / "classes.txt", folder.parent.parent / "classes.txt"):
-            if not candidate.is_file():
-                continue
-            lines = [line.strip() for line in safe_read_text(candidate).splitlines() if line.strip()]
-            if lines:
-                names = lines
+        roots = (folder.parent, folder, folder.parent.parent)
+        for root in roots:
+            candidate = root / "classes.txt"
+            if candidate.is_file():
+                names = [line.strip() for line in safe_read_text(candidate).splitlines() if line.strip()]
+            if not names and not coverage_discovery:
+                names = yaml_class_names(root / "data.yaml")
+            if names:
                 break
-        if names is None and coverage_discovery:
-            from _utils import yaml_class_names
-
-            for root in (folder.parent, folder, folder.parent.parent):
+        if not names and coverage_discovery:
+            for root in roots:
                 names = yaml_class_names(root / "data.yaml")
                 if names:
                     break
-        if names is not None:
+        if names:
             detected.append(names)
     if detected:
         first = detected[0]
@@ -223,14 +224,15 @@ def _detector_class_names(
             )
         return first
 
-    fallback = list(dict.fromkeys(name.strip() for name in manual if name.strip()))
+    fallback = [name.strip() for name in manual if name.strip()]
     if fallback:
-        return fallback
+        return list(dict.fromkeys(fallback)) if coverage_discovery else fallback
     if coverage_discovery:
         return []
     raise VisualizationInputError(
         "CLASS_NAMES_UNAVAILABLE",
-        "No classes.txt was found. Enter class names separated by commas to continue.",
+        "No classes.txt was found with usable class names, and no data.yaml provides them. "
+        "Enter class names separated by commas to continue.",
     )
 
 
@@ -357,11 +359,12 @@ def run_image_visualization(
         invalid = [folder for folder in resolved_folders
                    if not (folder / "images").is_dir()
                    and not (folder / "JPEGImages").is_dir()
-                   and not (coverage_discovery and folder_has_annotations(folder))]
+                   and not folder_has_annotations(folder)]
         if invalid:
             raise VisualizationInputError(
                 "INVALID_DETECTOR_DATASET",
-                "Each detector folder must contain an images/ or JPEGImages/ directory.",
+                "Each detector folder must contain an images/ or JPEGImages/ directory, "
+                "or supported annotations (COCO JSON, VOC XML, LabelMe, or NDJSON).",
             )
         records = discover_images(resolved_folders, resolved_class_names)
     else:
@@ -601,21 +604,11 @@ def run_image_visualization(
 
     primary = views[0]
     base_warnings = ([f"Skipped {len(unreadable)} unreadable image(s)."] if unreadable else [])
-    record_phashes: list[str | None] = []
-    if unit == "image":
-        for record in records:
-            path = Path(record["path"]).resolve()
-            folder = next(folder for folder in resolved_folders if _is_under(path, folder))
-            record_phashes.append(
-                manifest_by_folder[folder].get(rel_key(folder, path), {}).get("phash")
-            )
-    record_source_hashes: list[str] = []
+    record_manifests = []
     for record in records:
         path = Path(record["path"]).resolve()
         folder = next(folder for folder in resolved_folders if _is_under(path, folder))
-        record_source_hashes.append(
-            str(manifest_by_folder[folder][rel_key(folder, path)]["sha256"])
-        )
+        record_manifests.append(manifest_by_folder[folder][rel_key(folder, path)])
     return {
         "mode": mode,
         "unit": unit,
@@ -641,10 +634,11 @@ def run_image_visualization(
         # Keep the content identity aligned with the manifest keys used by
         # embedding extraction. The web adapter stores this privately so a
         # later diagnostics handoff can detect edits made after this run.
-        "_source_sha256": record_source_hashes,
+        "_source_sha256": [entry["sha256"] for entry in record_manifests],
+        "_record_manifests": record_manifests,
         # dHash values are computed and cached by the run's manifest. Keep them
         # worker-private and aligned to records for duplicate review.
-        "_phashes": record_phashes,
+        "_phashes": [entry.get("phash") for entry in record_manifests] if unit == "image" else [],
         # Kept only in the local worker for 3D block drilldown. The HTTP run
         # response deliberately omits this field.
         "_raw_embeddings": embeddings_by_model

@@ -1,5 +1,6 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import "./comparisonCharts.css";
+import { boxProjectionViewport, isUsableProjectionViewport, panProjectionViewport, zoomProjectionViewport, type ProjectionViewport } from "./projectionViewport";
 import { useChartWidth } from "./useChartWidth";
 import { useUiLanguage } from "./UiLanguage";
 import {
@@ -35,6 +36,8 @@ function comparisonWarningZh(warning: string) {
   if (overlap) return `A、B 兩組共用 ${overlap[1]} 張影像，漂移分數可能偏低。`;
   const unreadable = warning.match(/^Skipped (\d+) unreadable image\(s\)\.$/);
   if (unreadable) return `已略過 ${unreadable[1]} 張無法讀取的影像。`;
+  const nested = warning.match(/^Found (\d+) images in nested folders\.$/);
+  if (nested) return `在子資料夾找到 ${nested[1]} 張影像。`;
   if (warning === "Object settings used the best available fallback policy; no class purity score was available.") {
     return "沒有可用的類別純度分數，已採用可用的備用裁切設定。";
   }
@@ -56,6 +59,19 @@ function comparisonWarningZh(warning: string) {
     if (message.startsWith("could not be computed:")) return `無法計算 ${method} 投影。`;
   }
   return warning;
+}
+
+function comparisonErrorZh(error: string) {
+  if (error === "Groups A and B have no shared detection classes. Check the class names or use the same classes.txt.") {
+    return "A、B 兩組沒有共有的偵測類別。請確認類別名稱，或為兩組指定同一個 classes.txt。";
+  }
+  const group = error.match(/(?:Group|group) ([AB])/);
+  if (group && /has no readable /.test(error)) return `${group[1]} 組沒有可讀取的 JPG、JPEG 或 PNG 影像。`;
+  if (group && /has no supported detection boxes/.test(error)) {
+    return `${group[1]} 組找不到支援的物件標註框。請選擇有標註的資料集，或改用整張影像比較。`;
+  }
+  if (group && /A selected (?:folder|path)/.test(error)) return `${group[1]} 組的資料夾無法開啟。請重新選取。`;
+  return error;
 }
 
 function comparisonProgressZh(job: ComparisonJobStatus | null) {
@@ -91,6 +107,8 @@ function AutotuneCandidates({ rows, expanded = false }: { rows: ComparisonRun["a
 }
 type Side = "a" | "b";
 type PointRef = { group: "A" | "B"; index: number };
+type ScreenPoint = { x: number; y: number };
+type ComparisonDragMode = "box" | "lasso" | "pan" | "zoom";
 export type ComparisonGroups = Record<PointRef["group"], { name: string; color: string; symbol: "circle" | "square" }>;
 type ProjectionResult = { key: string; data: ComparisonProjection | null; error: string };
 type BlockResult = { key: string; blockId: number | null; layout: ComparisonBlocks; error: string };
@@ -107,9 +125,23 @@ function pointKey(point: PointRef) {
   return point.group + ":" + point.index;
 }
 
-function chartGeometry(points: ComparisonPoint[], width: number, height: number) {
-  const left = 80, right = width - 28, top = 18, bottom = height - 54;
-  const tickCount = width < 440 ? 4 : 5;
+function foldersWithDraft(folders: string[], draft: string) {
+  const path = draft.trim();
+  return path && !folders.includes(path) ? [...folders, path] : folders;
+}
+
+function containsPoint(polygon: readonly ScreenPoint[], point: ScreenPoint) {
+  let inside = false;
+  for (let index = 0, previous = polygon.length - 1; index < polygon.length; previous = index++) {
+    const a = polygon[previous], b = polygon[index];
+    if ((a.y > point.y) !== (b.y > point.y) && point.x < a.x + (b.x - a.x) * (point.y - a.y) / (b.y - a.y)) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+function fitComparisonViewport(points: ComparisonPoint[]): ProjectionViewport {
   const range = points.reduce((bounds, point) => ({
     xMin: Math.min(bounds.xMin, point.x),
     xMax: Math.max(bounds.xMax, point.x),
@@ -118,13 +150,20 @@ function chartGeometry(points: ComparisonPoint[], width: number, height: number)
   }), { xMin: 0, xMax: 0, yMin: 0, yMax: 0 });
   const xPad = (range.xMax - range.xMin || 1) * 0.07;
   const yPad = (range.yMax - range.yMin || 1) * 0.07;
-  const xMin = range.xMin - xPad;
-  const yMin = range.yMin - yPad;
-  const xSpan = range.xMax + xPad - xMin;
-  const ySpan = range.yMax + yPad - yMin;
+  return { x: { min: range.xMin - xPad, max: range.xMax + xPad }, y: { min: range.yMin - yPad, max: range.yMax + yPad } };
+}
+
+function chartGeometry(points: ComparisonPoint[], width: number, height: number, viewport: ProjectionViewport) {
+  const left = 80, right = width - 28, top = 18, bottom = height - 54;
+  const tickCount = width < 440 ? 4 : 5;
+  const { x: { min: xMin, max: xMax }, y: { min: yMin, max: yMax } } = viewport;
+  const xSpan = xMax - xMin;
+  const ySpan = yMax - yMin;
+  const visible = points.filter(({ x, y }) => x >= xMin && x <= xMax && y >= yMin && y <= yMax);
   return {
     bounds: { left, right, top, bottom },
-    coordinates: new Map(points.map((point) => [pointKey(point), {
+    visible,
+    coordinates: new Map(visible.map((point) => [pointKey(point), {
       x: left + ((point.x - xMin) / xSpan) * (right - left),
       y: bottom - ((point.y - yMin) / ySpan) * (bottom - top),
     }])),
@@ -144,6 +183,7 @@ function CompareScatter2D({
   blockId,
   axisTitles,
   selected,
+  mode,
   onSelect,
   onSelectMany,
 }: {
@@ -152,6 +192,7 @@ function CompareScatter2D({
   blockId?: number;
   axisTitles?: readonly [string, string];
   selected: string[];
+  mode: ComparisonDragMode;
   onSelect: (point: ComparisonPoint, additive: boolean) => void;
   onSelectMany: (points: ComparisonPoint[], additive: boolean) => void;
 }) {
@@ -159,9 +200,14 @@ function CompareScatter2D({
   const axes = axisTitles ?? [t("Component 1", "成分 1"), t("Component 2", "成分 2")];
   const { ref: plotRef, width } = useChartWidth(860);
   const height = Math.max(300, Math.min(600, Math.round(width * 480 / 860)));
-  const { coordinates, ticks, bounds: { left, right, top, bottom } } = useMemo(() => chartGeometry(points, width, height), [points, width, height]);
+  const clipId = useId();
+  const fittedViewport = useMemo(() => fitComparisonViewport(points), [points]);
+  const [viewport, setViewport] = useState<ProjectionViewport | null>(null);
+  const activeViewport = viewport ?? fittedViewport;
+  const { coordinates, ticks, bounds, visible } = useMemo(() => chartGeometry(points, width, height, activeViewport), [points, width, height, activeViewport]);
+  const { left, right, top, bottom } = bounds;
   const [keyboardPoint, setKeyboardPoint] = useState<string | null>(null);
-  const tabbablePoint = keyboardPoint && coordinates.has(keyboardPoint) ? keyboardPoint : points[0] ? pointKey(points[0]) : null;
+  const tabbablePoint = keyboardPoint && coordinates.has(keyboardPoint) ? keyboardPoint : visible[0] ? pointKey(visible[0]) : null;
   const testPrefix = blockId === undefined ? "comparison" : "comparison-block";
   const origin = useRef<{
     pointerId: number;
@@ -170,28 +216,35 @@ function CompareScatter2D({
     startX: number;
     startY: number;
     additive: boolean;
+    path: ScreenPoint[];
+    viewport: ProjectionViewport;
   } | null>(null);
   const dragged = useRef(false);
   const [box, setBox] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  const [freeform, setFreeform] = useState("");
+
+  function moveViewport(next: ProjectionViewport | null) {
+    if (next && isUsableProjectionViewport(next, fittedViewport)) setViewport(next);
+  }
 
   function onPointKeyDown(event: ReactKeyboardEvent<SVGGElement>, position: number) {
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
-      onSelect(points[position], event.ctrlKey || event.metaKey);
+      onSelect(visible[position], event.ctrlKey || event.metaKey);
       return;
     }
     let next: number;
     switch (event.key) {
       case "ArrowRight":
-      case "ArrowDown": next = Math.min(points.length - 1, position + 1); break;
+      case "ArrowDown": next = Math.min(visible.length - 1, position + 1); break;
       case "ArrowLeft":
       case "ArrowUp": next = Math.max(0, position - 1); break;
       case "Home": next = 0; break;
-      case "End": next = points.length - 1; break;
+      case "End": next = visible.length - 1; break;
       default: return;
     }
     event.preventDefault();
-    const target = points[next];
+    const target = visible[next];
     plotRef.current?.querySelector<SVGGElement>(`[data-group="${target.group}"][data-index="${target.index}"]`)?.focus();
   }
 
@@ -211,21 +264,38 @@ function CompareScatter2D({
       startX: event.clientX,
       startY: event.clientY,
       additive: event.ctrlKey || event.metaKey,
+      path: [{ x: p.x, y: p.y }],
+      viewport: activeViewport,
     };
     dragged.current = false;
-    if (event.target instanceof Element) {
+    if (mode !== "pan" && event.target instanceof Element) {
       event.target.setPointerCapture(event.pointerId);
     }
   }
 
   function onPointerMove(event: React.PointerEvent<SVGSVGElement>) {
     if (origin.current?.pointerId !== event.pointerId) return;
-    if (Math.hypot(event.clientX - origin.current.startX, event.clientY - origin.current.startY) > 7) {
+    const start = origin.current;
+    if (!dragged.current && Math.hypot(event.clientX - start.startX, event.clientY - start.startY) > 7) {
       dragged.current = true;
+      if (mode === "pan") event.currentTarget.setPointerCapture(event.pointerId);
     }
     if (!dragged.current) return;
     const p = toViewBox(event.currentTarget, event.clientX, event.clientY);
     if (!p) return;
+    if (mode === "pan") {
+      moveViewport(panProjectionViewport(start.viewport, bounds, start, p));
+      return;
+    }
+    if (mode === "lasso") {
+      const path = origin.current.path;
+      const last = path[path.length - 1];
+      if (Math.hypot(p.x - last.x, p.y - last.y) >= 2) {
+        path.push({ x: p.x, y: p.y });
+        setFreeform(path.map(({ x, y }) => `${x},${y}`).join(" "));
+      }
+      return;
+    }
     setBox({
       x: Math.min(origin.current.x, p.x),
       y: Math.min(origin.current.y, p.y),
@@ -239,21 +309,31 @@ function CompareScatter2D({
     const start = origin.current;
     const p = toViewBox(event.currentTarget, event.clientX, event.clientY);
     if (dragged.current && p) {
-      const selection = {
-        x: Math.min(start.x, p.x),
-        y: Math.min(start.y, p.y),
-        w: Math.abs(p.x - start.x),
-        h: Math.abs(p.y - start.y),
-      };
-      const picked = points.filter((point) => {
-        const at = coordinates.get(pointKey(point));
-        return at && at.x >= selection.x && at.x <= selection.x + selection.w
-          && at.y >= selection.y && at.y <= selection.y + selection.h;
-      });
-      if (picked.length) onSelectMany(picked, start.additive);
+      if (mode === "pan") {
+        moveViewport(panProjectionViewport(start.viewport, bounds, start, p));
+      } else if (mode === "zoom") {
+        moveViewport(boxProjectionViewport(start.viewport, bounds, start, p));
+      } else {
+        const selection = {
+          x: Math.min(start.x, p.x),
+          y: Math.min(start.y, p.y),
+          w: Math.abs(p.x - start.x),
+          h: Math.abs(p.y - start.y),
+        };
+        const polygon = [...start.path, { x: p.x, y: p.y }];
+        const picked = visible.filter((point) => {
+          const at = coordinates.get(pointKey(point));
+          if (!at) return false;
+          if (mode === "lasso") return polygon.length >= 3 && containsPoint(polygon, at);
+          return at.x >= selection.x && at.x <= selection.x + selection.w
+            && at.y >= selection.y && at.y <= selection.y + selection.h;
+        });
+        if (picked.length) onSelectMany(picked, start.additive);
+      }
     }
     origin.current = null;
     setBox(null);
+    setFreeform("");
     window.setTimeout(() => { dragged.current = false; }, 0);
   }
 
@@ -262,12 +342,19 @@ function CompareScatter2D({
     origin.current = null;
     dragged.current = false;
     setBox(null);
+    setFreeform("");
   }
 
   return (
     <div className="plot-frame" data-testid={`${testPrefix}-plot-2d`}>
+      <div className="dimension-switch comparison-viewport-tools" role="group" aria-label={t("Comparison view", "比較圖視野")}>
+        <button type="button" aria-label={t("Zoom in", "放大")} title={t("Zoom in", "放大")} onClick={() => moveViewport(zoomProjectionViewport(activeViewport, 0.5))}>+</button>
+        <button type="button" aria-label={t("Zoom out", "縮小")} title={t("Zoom out", "縮小")} onClick={() => moveViewport(zoomProjectionViewport(activeViewport, 2))}>−</button>
+        <button type="button" disabled={viewport === null} onClick={() => setViewport(null)}>{t("Reset view", "重設視野")}</button>
+      </div>
       <svg
         className="scatter compare-scatter comparison-chart"
+        data-drag-mode={mode}
         ref={plotRef}
         viewBox={`0 0 ${width} ${height}`}
         role="group"
@@ -279,6 +366,7 @@ function CompareScatter2D({
         onPointerCancel={onPointerCancel}
       >
         <rect width={width} height={height} fill="transparent" aria-hidden="true" />
+        <defs><clipPath id={clipId}><rect x={left} y={top} width={right - left} height={bottom - top} /></clipPath></defs>
         <g aria-hidden="true">
           {ticks.map(({ x, y, xLabel, yLabel }) => (
             <g key={x}>
@@ -292,7 +380,8 @@ function CompareScatter2D({
         </g>
         <text className="comparison-chart-label" x={(left + right) / 2} y={height - 13} textAnchor="middle">{axes[0]}</text>
         <text className="comparison-chart-label" transform={`translate(16 ${(top + bottom) / 2}) rotate(-90)`} textAnchor="middle">{axes[1]}</text>
-        {points.map((point, position) => {
+        <g clipPath={`url(#${clipId})`}>
+        {visible.map((point, position) => {
           const key = pointKey(point);
           const at = coordinates.get(key);
           if (!at) return null;
@@ -324,6 +413,8 @@ function CompareScatter2D({
           );
         })}
         {box && <rect x={box.x} y={box.y} width={box.w} height={box.h} className="selection-box" />}
+        {freeform && <polygon points={freeform} className="selection-box" />}
+        </g>
       </svg>
       <div className="chart-hint">{t("Ctrl/⌘-click to add or remove a point. Use Tab, then Arrow keys to move and Enter or Space to select.", "按住 Ctrl 或 ⌘ 點選可增減選取。也可用 Tab 和方向鍵移動，再按 Enter 或空白鍵選取。")}</div>
     </div>
@@ -396,17 +487,20 @@ function selectedRecord(
   return record ? { record, side } : null;
 }
 
-function uniqueRecords(points: ComparisonPoint[], run: ComparisonRun, side: Side) {
+function galleryRecords(points: ComparisonPoint[], run: ComparisonRun, side: Side, crop: boolean, limit: number) {
   const group = side === "a" ? "A" : "B";
-  const relevant = points.filter((point) => point.group === group);
   const source = side === "a" ? run.records_a : run.records_b;
   const seen = new Set<string>();
-  return relevant.flatMap((point) => {
+  const records = [];
+  for (const point of points) {
+    if (point.group !== group) continue;
     const record = source[point.index];
-    if (!record || seen.has(record.source_id)) return [];
+    if (!record || (!crop && seen.has(record.source_id))) continue;
     seen.add(record.source_id);
-    return [{ point, record }];
-  }).slice(0, 60);
+    records.push({ point, record });
+    if (records.length === limit) break;
+  }
+  return records;
 }
 
 function ImageCard({
@@ -414,20 +508,22 @@ function ImageCard({
   side,
   record,
   point,
+  crop,
   onSelect,
 }: {
   runId: string;
   side: Side;
   record: ComparisonRecord;
   point: ComparisonPoint;
+  crop: boolean;
   onSelect: () => void;
 }) {
   const { t } = useUiLanguage();
-  const bbox = record.bbox;
+  const bbox = crop ? null : record.bbox;
   return (
     <button className="compare-image-card" type="button" onClick={onSelect} title={record.filename}>
       <span className="compare-image-canvas">
-        <img src={api.comparisonImageUrl(runId, side, record.index)} alt={record.filename} loading="lazy" />
+        <img src={api.comparisonImageUrl(runId, side, record.index, crop)} alt={record.filename} loading="lazy" />
         {bbox && <i style={{ left: `${(bbox[0] - bbox[2] / 2) * 100}%`, top: `${(bbox[1] - bbox[3] / 2) * 100}%`, width: `${bbox[2] * 100}%`, height: `${bbox[3] * 100}%` }} />}
       </span>
       <strong>{record.filename}</strong>
@@ -441,6 +537,7 @@ export default function CompareDistributions({
   models,
   loadingModels,
   connected,
+  active = true,
   onCurationCountChange,
   onOpenCuration,
   onOpenGroupDiff,
@@ -448,6 +545,7 @@ export default function CompareDistributions({
   models: ModelOption[];
   loadingModels: boolean;
   connected: boolean;
+  active?: boolean;
   onCurationCountChange: (count: number) => void;
   onOpenCuration: () => void;
   onOpenGroupDiff: () => void;
@@ -463,8 +561,8 @@ export default function CompareDistributions({
   const [classNamesFile, setClassNamesFile] = useState<{ name: string; names: string[] } | null>(null);
   const [loadingClassNames, setLoadingClassNames] = useState(false);
   const [policyDraft, setPolicyDraft] = useState<ComparisonObjectPolicy>(defaultObjectPolicy);
-  const [appliedObjectPolicy, setAppliedObjectPolicy] = useState<ComparisonObjectPolicy | null>(null);
-  const [cropSettingsOpen, setCropSettingsOpen] = useState(() => !window.matchMedia(narrowComparison).matches);
+  const [manualPolicy, setManualPolicy] = useState<{ key: string; policy: ComparisonObjectPolicy } | null>(null);
+  const [setupOpen, setSetupOpen] = useState(true);
   const [busy, setBusy] = useState(false);
   const [addingToCuration, setAddingToCuration] = useState(false);
   const [job, setJob] = useState<ComparisonJobStatus | null>(null);
@@ -475,6 +573,9 @@ export default function CompareDistributions({
   const [selectedLabel, setSelectedLabel] = useState("");
   const [method, setMethod] = useState<ProjectionMethod>("sumap");
   const [dimension, setDimension] = useState<2 | 3>(2);
+  const [galleryView, setGalleryView] = useState<"crop" | "source">("crop");
+  const [selectionMode, setSelectionMode] = useState<ComparisonDragMode>("box");
+  const [visibility, setVisibility] = useState<{ key: string; hidden: PointRef["group"][] }>({ key: "", hidden: [] });
   const [blockCount, setBlockCount] = useState(12);
   const [selectedBlock, setSelectedBlock] = useState<{ key: string; id: number } | null>(null);
   const [blockResult, setBlockResult] = useState<BlockResult | null>(null);
@@ -487,6 +588,14 @@ export default function CompareDistributions({
   const [notice, setNotice] = useState("");
   const [curationFeedback, setCurationFeedback] = useState<{ message: string; complete: boolean } | null>(null);
   const resultHeading = useRef<HTMLHeadingElement>(null);
+  const effectiveA = foldersWithDraft(foldersA, draftA);
+  const effectiveB = foldersWithDraft(foldersB, draftB);
+  const policyKey = JSON.stringify([effectiveA, effectiveB, modelId]);
+  const appliedObjectPolicy = manualPolicy?.key === policyKey ? manualPolicy.policy : null;
+
+  useEffect(() => {
+    if (active) setSetupOpen(true);
+  }, [active]);
 
   function invalidateResult() {
     setRun(null);
@@ -503,13 +612,13 @@ export default function CompareDistributions({
 
   function applyManualObjectPolicy() {
     const policy = { ...policyDraft, pad: Number(policyDraft.pad.toFixed(2)) };
-    setAppliedObjectPolicy(policy);
+    setManualPolicy({ key: policyKey, policy });
     invalidateResult();
     setNotice(t("Manual object settings applied. Run the comparison again to use them.", "已套用手動物件設定。請重新執行比較以使用這些設定。"));
   }
 
   function restoreAutomaticObjectPolicy() {
-    setAppliedObjectPolicy(null);
+    setManualPolicy(null);
     invalidateResult();
     setNotice(t("Automatic object tuning restored. Run the comparison again to retune.", "已恢復自動物件調校。請重新執行比較以再次量測。"));
   }
@@ -537,7 +646,10 @@ export default function CompareDistributions({
     ? JSON.stringify([runId, selectedLabel, method, dimension, minConfidence, maxConfidence, minShortPx]) : "";
   const currentProjection = projectionResult?.key === projectionKey ? projectionResult : null;
   const projection = currentProjection?.data ?? null;
+  const hiddenGroups = visibility.key === projectionKey ? visibility.hidden : [];
+  const visiblePoints = projection?.points.filter((point) => !hiddenGroups.includes(point.group)) ?? [];
   const projectionError = currentProjection?.error ?? "";
+  const filteredOut = projectionError === "The current filters hide every object in this class.";
   const loadingProjection = Boolean(projectionKey && !currentProjection);
 
   useEffect(() => {
@@ -566,9 +678,9 @@ export default function CompareDistributions({
   }), [selectedLabel, method, requestedBlockCount, minConfidence, maxConfidence, minShortPx]);
   const blockKey = runId && dimension === 3 && !loadingProjection && projection?.dimension === 3
     ? JSON.stringify([runId, blockRequest]) : "";
-  const selectedBlockId = selectedBlock?.key === blockKey ? selectedBlock.id : null;
   const currentBlockResult = blockResult?.key === blockKey ? blockResult : null;
   const blockCenters = currentBlockResult?.layout.centers ?? [];
+  const selectedBlockId = selectedBlock?.key === blockKey ? selectedBlock.id : blockCenters[0]?.block_id ?? null;
   const hasDrilldown = selectedBlockId !== null && currentBlockResult?.blockId === selectedBlockId;
 
   useEffect(() => {
@@ -610,21 +722,19 @@ export default function CompareDistributions({
   async function chooseFolder(side: Side) {
     setError("");
     if (!window.cimHost?.chooseFile) {
-      document.getElementById(`compare-${side}-folder`)?.focus();
+      requestAnimationFrame(() => document.getElementById(`compare-${side}-folder`)?.focus());
       return;
     }
     try {
-      api.acceptFolderSelection(await window.cimHost.chooseFile()).forEach((path) => addChosenFolder(side, path));
+      (await api.chooseNativeFolders()).forEach((path) => addChosenFolder(side, path));
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : t("The folder picker failed.", "無法開啟資料夾選擇器。"));
     }
   }
 
   async function runComparison(tuneOnly = false) {
-    const selectedA = [...foldersA];
-    const selectedB = [...foldersB];
-    if (draftA.trim() && !selectedA.includes(draftA.trim())) selectedA.push(draftA.trim());
-    if (draftB.trim() && !selectedB.includes(draftB.trim())) selectedB.push(draftB.trim());
+    const selectedA = effectiveA;
+    const selectedB = effectiveB;
     if (!selectedA.length || !selectedB.length) {
       setError(t("Add at least one folder to both Folder A and Folder B.", "請為 A、B 各加入至少一個資料夾。"));
       return;
@@ -655,6 +765,10 @@ export default function CompareDistributions({
         class_names: classNamesFile?.names ?? classNamesText.split(/[\n,，]/).map((name) => name.trim()).filter(Boolean),
         ...(tuneOnly ? { tune_only: true } : unit === "object" && appliedObjectPolicy ? { object_policy: appliedObjectPolicy } : {}),
       });
+      if (!tuneOnly) {
+        setSetupOpen(false);
+        requestAnimationFrame(() => resultHeading.current?.focus());
+      }
       setJob({
         job_id: created.job_id, state: "queued", phase: "queued", done: 0, total: 0,
         percent: 0, message: "Waiting to start", run_id: null, error: null, can_cancel: true,
@@ -671,12 +785,13 @@ export default function CompareDistributions({
       }
       if (latest.state === "failed") throw new Error(latest.error?.message || t("The comparison failed.", "比較失敗。"));
       if (latest.state === "cancelled") {
+        setSetupOpen(true);
         setNotice(t("Comparison cancelled. Update the folders or settings and try again.", "已取消比較。請調整資料夾或設定後再試。"));
         return;
       }
       if (tuneOnly) {
         if (!latest.tuning_result) throw new Error(t("The worker did not return tuning results.", "本機運算服務未回傳量測結果。"));
-        setAppliedObjectPolicy(null);
+        setManualPolicy(null);
         setPolicyDraft(latest.tuning_result.policy);
         return;
       }
@@ -686,12 +801,8 @@ export default function CompareDistributions({
       setRunId(latest.run_id);
       if (value.policy) setPolicyDraft(value.policy);
       setSelectedLabel(value.rows[0]?.label ?? "");
-      setMethod("sumap");
-      setDimension(2);
-      setMinConfidence(0);
-      setMaxConfidence(1);
-      setMinShortPx(0);
     } catch (reason) {
+      setSetupOpen(true);
       setError(reason instanceof Error ? reason.message : t("The comparison failed.", "比較失敗。"));
     } finally {
       setBusy(false);
@@ -699,10 +810,13 @@ export default function CompareDistributions({
   }
 
   async function cancelComparison() {
-    if (!job?.job_id) return;
+    const jobId = job?.job_id;
+    if (!jobId) return;
     try {
-      await api.cancelComparison(job.job_id);
-      setJob((current) => current ? { ...current, state: "cancelling", message: "Cancellation requested" } : current);
+      await api.cancelComparison(jobId);
+      setJob((current) => current?.job_id === jobId && !["completed", "failed", "cancelled"].includes(current.state)
+        ? { ...current, state: "cancelling", message: "Cancellation requested" }
+        : current);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : t("Could not cancel the comparison.", "無法取消比較。"));
     }
@@ -768,16 +882,23 @@ export default function CompareDistributions({
   const largestDrift = Math.max(0.05, ...rows.map((row) => row.drift));
   const pointRefs = useMemo(() => selectedPoints.map(pointKey), [selectedPoints]);
   const selectedGroups = [...new Set(selectedPoints.map((point) => point.group))];
-  const cardsA = run && projection
-    ? uniqueRecords(selectedPoints.length ? projection.points.filter((point) => pointRefs.includes(pointKey(point))) : projection.points, run, "a")
-    : [];
-  const cardsB = run && projection
-    ? uniqueRecords(selectedPoints.length ? projection.points.filter((point) => pointRefs.includes(pointKey(point))) : projection.points, run, "b")
-    : [];
+  const selectedSources = new Set(selectedPoints.flatMap((point) => {
+    const record = run && selectedRecord(point, run)?.record;
+    return record ? [record.source_id] : [];
+  })).size;
+  const objectCropGallery = run?.unit === "object" && galleryView === "crop";
+  const selectedPlotPoints = projection?.points.filter((point) => pointRefs.includes(pointKey(point))) ?? [];
+  const feedback = (error || notice) && <div className={"alert " + (error ? "alert-error" : "alert-info")} role={error ? "alert" : "status"}>{error ? t(error, comparisonErrorZh(error)) : notice}</div>;
+  const cancel = busy && <button className="cancel-button" type="button" disabled={!job?.can_cancel || job.state === "cancelling"} onClick={() => void cancelComparison()}>{t("Cancel comparison", "取消比較")}</button>;
 
   return (
-    <div className="compare-workspace">
-      <aside className="compare-controls">
+    <div className={`compare-workspace compare-distributions${setupOpen ? " compare-setup-open" : ""}`}>
+      <div className="compare-setup-toolbar">
+        <button type="button" className="workspace-secondary" aria-controls="compare-setup" aria-expanded={setupOpen} onClick={() => setSetupOpen((open) => !open)}>
+          {setupOpen ? t("Hide comparison setup", "收起比較設定") : t("Show comparison setup", "展開比較設定")}
+        </button>
+      </div>
+      <aside id="compare-setup" className="compare-controls" hidden={!setupOpen}>
         <h1>{t("Compare image groups", "資料分布比較")}</h1>
         <p className="intro">{t("Measure how much two datasets differ overall or compare their shared object classes.", "比較兩組資料的整體漂移，或針對共有物件類別比較。")}</p>
         <FolderList side="a" folders={foldersA} draft={draftA} setDraft={setDraftA} add={() => addFolder("a")} remove={(path) => { setFoldersA((current) => current.filter((item) => item !== path)); invalidateResult(); }} choose={() => void chooseFolder("a")} disabled={busy} />
@@ -797,7 +918,7 @@ export default function CompareDistributions({
           </select>
           {unit === "object" ? (
             <>
-              <details className="comparison-disclosure" open={cropSettingsOpen} onToggle={(event) => setCropSettingsOpen(event.currentTarget.open)}>
+              <details className="comparison-disclosure" data-testid="compare-object-settings">
                 <summary>{t("Object crop settings", "物件裁切設定")}{appliedObjectPolicy ? t(" · Manual", "・手動") : t(" · Automatic", "・自動")}</summary>
                 <fieldset className="object-policy-editor" aria-label={t("Object embedding settings", "物件特徵設定")} data-testid="object-policy-editor" disabled={busy}>
                 <div className="object-policy-grid">
@@ -824,6 +945,8 @@ export default function CompareDistributions({
                 <p className="field-note">{appliedObjectPolicy ? t(`Manual policy active: pad ${appliedObjectPolicy.pad} · ${appliedObjectPolicy.target_res} · ${appliedObjectPolicy.head}.`, `已套用手動設定・留白 ${appliedObjectPolicy.pad}・解析度 ${appliedObjectPolicy.target_res}・${appliedObjectPolicy.head}。`) : t("Automatic tuning runs on the smaller group; apply a manual policy here when needed.", "自動調校會在資料量較小的組別量測。有需要時可在此套用手動設定。")}</p>
                 </fieldset>
               </details>
+              <details className="comparison-disclosure" data-testid="compare-class-source">
+              <summary>{t("Class source", "類別來源")} <small>{t("Automatic by default", "預設自動偵測 classes.txt")}</small></summary>
               <label className="field-label field-label-spaced" htmlFor="compare-classes">{t("Class names override (optional)", "手動指定類別名稱（選填）")}</label>
               <textarea id="compare-classes" rows={3} value={classNamesText} onChange={(event) => { invalidateResult(); setClassNamesText(event.target.value); }} placeholder={t("One class name per line", "每行一個類別名稱")} disabled={busy} />
               <label className="field-label field-label-spaced">
@@ -852,24 +975,27 @@ export default function CompareDistributions({
               </button>}
               <p className="field-note">{t("An uploaded file takes precedence over manually entered names.", "優先使用選取的檔案，其次使用手動輸入。")}</p>
               <p className="field-note">{t("Leave blank to use the classes.txt or data.yaml found beside each dataset.", "留空時使用各資料集的 classes.txt 或 data.yaml。")}</p>
+              </details>
             </>
           ) : <p className="field-note">{t("Use whole images when your datasets have different labels or no labels.", "資料沒有標註或類別系統不同時，可比較整張影像。")}</p>}
         </section>
 
-        {(error || notice) && <div className={"alert " + (error ? "alert-error" : "alert-info")} role={error ? "alert" : "status"}>{error || notice}</div>}
+        {setupOpen && feedback}
         <button className="run-button" type="button" onClick={() => void runComparison()}
           disabled={busy || Boolean(runRequirement)} aria-describedby={runRequirement ? "compare-run-requirement" : undefined}>
           {busy ? tuningOnly ? t("Measuring object settings…", "量測物件設定中…") : t("Comparison running…", "比較中…") : t("Run comparison", "開始比較")}
         </button>
         {runRequirement && !busy && <p id="compare-run-requirement" className="field-note">{runRequirement}</p>}
-        {busy && <button className="cancel-button" type="button" onClick={() => void cancelComparison()}>{t("Cancel comparison", "取消比較")}</button>}
+        {setupOpen && cancel}
       </aside>
 
       <main className="compare-results">
         <div className="results-header">
           <div><h2 ref={resultHeading} tabIndex={-1}>{run ? t(`${run.name_a} vs ${run.name_b}`, `${run.name_a} 與 ${run.name_b}`) : t("Your comparison workspace is ready", "比較工作區已就緒")}</h2><p>{run ? `${run.unit === "whole" ? t("Whole images", "整張影像") : t("Objects by class", "物件級・按類別")} · ${models.find((model) => model.model_id === run.model)?.name || run.model}` : t("Compare overall distributions for dataset versions, training splits or sources.", "比較不同版本、資料分割或來源的整體分布。")}</p></div>
         </div>
+        {!setupOpen && feedback}
         {busy && <div className="progress-card" data-testid="compare-job-status" role="status"><div className="progress-row"><span>{t(job?.message || "Preparing comparison", comparisonProgressZh(job))}</span><strong>{Math.round(job?.percent || 0)}%</strong></div><div className="progress-track"><div className="progress-fill" style={{ width: Math.max(3, job?.percent || 0) + "%" }} /></div><div className="progress-foot">{job?.done || 0} / {job?.total || "—"} {t("images or objects", "筆（影像或物件）")}</div></div>}
+        {!setupOpen && cancel}
         {!busy && job?.state === "completed" && <div className="completion-label" data-testid="compare-job-status">
           {job.tuning_result ? t("✓ Tuning complete", "✓ 量測完成") : t("✓ Completed", "✓ 比較完成")}
         </div>}
@@ -910,12 +1036,18 @@ export default function CompareDistributions({
               <div className="plot-toolbar">
                 <div className="plot-title"><div><strong>{t("A vs B embedding projection", "A／B 特徵散點圖")}</strong><small>{dimension === 2 ? t("Drag to select a group of points and see its images below", "拖曳框選後可在下方查看影像") : t("Rotate the plot or select a point to see its image", "可旋轉圖形，或點選資料點查看影像")}</small></div></div>
                 <div className="filters">
-                  <label><span>{t("Class", "類別")}</span><select aria-label={t("Comparison class", "比較類別")} value={selectedLabel} onChange={(event) => { setSelectedLabel(event.target.value); setSelectedPoints([]); setFocus(null); }}>{rows.map((row) => <option key={row.label} value={row.label}>{run.unit === "whole" ? t(row.label, "整體影像") : row.label}</option>)}</select></label>
+                  {run.unit === "object" && <label><span>{t("Class", "類別")}</span><select aria-label={t("Comparison class", "比較類別")} value={selectedLabel} onChange={(event) => { setSelectedLabel(event.target.value); setSelectedPoints([]); setFocus(null); }}>{rows.map((row) => <option key={row.label} value={row.label}>{row.label}</option>)}</select></label>}
                   <label><span>{t("Method", "投影方式")}</span><select aria-label={t("Comparison projection", "比較投影")} value={method} onChange={(event) => { setMethod(event.target.value as ProjectionMethod); setSelectedPoints([]); setFocus(null); }}>{methods.map((option) => <option key={option.value} value={option.value}>{t(option.label, option.zh)}</option>)}</select></label>
                 </div>
               </div>
               <div className="plot-subtoolbar">
                 <div className="dimension-switch" role="group" aria-label={t("Comparison projection dimension", "比較投影維度")}><button type="button" aria-pressed={dimension === 2} onClick={() => { setDimension(2); setSelectedPoints([]); setFocus(null); }}>2D</button><button type="button" aria-pressed={dimension === 3} onClick={() => { setDimension(3); setSelectedPoints([]); setFocus(null); }}>3D</button></div>
+                {(dimension === 2 || blockKey) && <div className="dimension-switch" role="group" aria-label={t("Comparison plot tool", "比較圖工具")}>
+                  <button type="button" aria-pressed={selectionMode === "pan"} onClick={() => setSelectionMode("pan")}>{t("Pan", "平移")}</button>
+                  <button type="button" aria-pressed={selectionMode === "zoom"} onClick={() => setSelectionMode("zoom")}>{t("Zoom to area", "框選縮放")}</button>
+                  <button type="button" aria-pressed={selectionMode === "box"} onClick={() => setSelectionMode("box")}>{t("Box select", "框選")}</button>
+                  <button type="button" aria-pressed={selectionMode === "lasso"} onClick={() => setSelectionMode("lasso")}>{t("Lasso", "套索")}</button>
+                </div>}
                 {run.unit === "object" && <div className="object-filters">
                   {availableConfidence && <label>{t("Confidence", "信心區間")} {minConfidence.toFixed(2)}–{maxConfidence.toFixed(2)}<div>
                     <input aria-label={t("Minimum confidence", "最低信心")} type="range" min="0" max="0.95" step="0.05" value={minConfidence} onChange={(event) => { setMinConfidence(Math.min(Number(event.target.value), maxConfidence)); setSelectedPoints([]); setFocus(null); }} />
@@ -926,25 +1058,30 @@ export default function CompareDistributions({
                   </label>
                 </div>}
                 {selectedPoints.length > 0 && <button type="button" className="clear-selection" onClick={() => { setSelectedPoints([]); setFocus(null); }}>{t(`Clear selection (${selectedPoints.length})`, `清除選取（${selectedPoints.length}）`)}</button>}
-                {selectedPoints.length > 0 && <button type="button" className="compare-add-curation" data-testid="add-comparison-selection-to-curation" disabled={addingToCuration || !runId} onClick={() => void addSelectedToCuration()}>{addingToCuration ? t("Adding…", "正在加入…") : t(`Add to Curation (${selectedPoints.length})`, `加入策展清單（${selectedPoints.length}）`)}</button>}
+                {selectedPoints.length > 0 && <button type="button" className="compare-add-curation" data-testid="add-comparison-selection-to-curation" disabled={addingToCuration || !runId} onClick={() => void addSelectedToCuration()}>{addingToCuration ? t("Adding…", "正在加入…") : t(`Add to Curation (${selectedSources})`, `加入策展清單（${selectedSources} 張原圖）`)}</button>}
               </div>
               {curationFeedback && <div className={`alert comparison-action-feedback ${curationFeedback.complete ? "alert-info" : "alert-error"}`} role={curationFeedback.complete ? "status" : "alert"}>
                 <span>{curationFeedback.message}</span>
                 {curationFeedback.complete && <button type="button" className="comparison-text-action" onClick={onOpenCuration}>{t("Open Curation", "開啟策展清單")}</button>}
               </div>}
               {loadingProjection ? <div className="plot-frame plot-loading" role="status">{t(`Computing ${method.toUpperCase()} projection…`, `正在計算${methods.find((option) => option.value === method)?.zh ?? method.toUpperCase()}投影…`)}</div>
+                : filteredOut ? <div className="plot-frame plot-loading" role="status">{t("The current filters hide every object in this class. Try relaxing the confidence or size limits.", "目前篩選條件已隱藏此類別的全部物件。請放寬信心或尺寸門檻。")}</div>
                 : projectionError ? <p className="alert alert-error" role="alert" title={projectionError}>{t(projectionError, "無法投影目前選取的比較資料。")}</p>
                 : projection?.points.length ? <>
                   <ul className="comparison-chart-legend" aria-label={t("Comparison plot legend", "比較圖例")}>
-                    {Object.entries(groups).map(([key, group]) => (
-                      <li key={key}><i aria-hidden="true" data-symbol={group.symbol} style={{ background: group.color }} />{group.name}</li>
-                    ))}
+                    {(["A", "B"] as const).map((key) => <li key={key}>
+                      <button type="button" aria-pressed={!hiddenGroups.includes(key)} onClick={() => setVisibility({
+                        key: projectionKey, hidden: hiddenGroups.includes(key) ? hiddenGroups.filter((group) => group !== key) : [...hiddenGroups, key],
+                      })}><i aria-hidden="true" data-symbol={groups[key].symbol} style={{ background: groups[key].color }} />{groups[key].name}</button>
+                    </li>)}
+                    <li><button type="button" onClick={() => setVisibility({ key: projectionKey, hidden: [] })}>{t("Show all groups", "全選群組")}</button></li>
+                    <li><button type="button" onClick={() => setVisibility({ key: projectionKey, hidden: ["A", "B"] })}>{t("Hide all groups", "全不選")}</button></li>
                   </ul>
                   {dimension === 3
                     ? <Suspense fallback={<div className="plot-frame plot-loading" role="status">{t("Loading 3D plot…", "正在載入 3D 圖…")}</div>}>
-                      <LazyCompareScatter3D points={projection.points} groups={groups} blockCenters={blockCenters} selected={pointRefs} onSelect={(point) => selectPoint(point, false)} viewKey={`${runId}-${selectedLabel}-${projection.method}-${dimension}-${minConfidence}-${maxConfidence}-${minShortPx}`} />
+                      <LazyCompareScatter3D points={visiblePoints} groups={groups} blockCenters={blockCenters} selected={pointRefs} onSelect={(point) => selectPoint(point, false)} viewKey={`${runId}-${selectedLabel}-${projection.method}-${dimension}-${minConfidence}-${maxConfidence}-${minShortPx}`} />
                     </Suspense>
-                    : <CompareScatter2D points={projection.points} groups={groups} selected={pointRefs} onSelect={selectPoint} onSelectMany={selectMany} />}
+                    : <CompareScatter2D key={projectionKey} points={visiblePoints} groups={groups} selected={pointRefs} mode={selectionMode} onSelect={selectPoint} onSelectMany={selectMany} />}
                   {blockKey && <section className="comparison-block-panel" aria-labelledby="compare-3d-block-title">
                     <h3 id="compare-3d-block-title">{t("Inspect a numbered block", "查看編號區塊")}</h3>
                     <p className="comparison-chart-caption">{t("Blocks group nearby points in the 3D projection. Open a block to inspect and select those records in 2D.", "區塊依 3D 座標分組。開啟區塊後，可在 2D 圖檢視並選取資料。")}</p>
@@ -959,7 +1096,7 @@ export default function CompareDistributions({
                         <select value={selectedBlockId ?? ""} disabled={!blockCenters.length} onChange={(event) => {
                           setSelectedBlock(event.target.value ? { key: blockKey, id: Number(event.target.value) } : null);
                         }}>
-                          <option value="">{t("Choose a block", "選擇區塊")}</option>
+                          {!blockCenters.length && <option value="">{t("Choose a block", "選擇區塊")}</option>}
                           {blockCenters.map((center) => <option key={center.block_id} value={center.block_id}>#{center.block_id} · {t(`${center.count} records`, `${center.count} 筆資料`)}</option>)}
                         </select>
                       </label>
@@ -969,9 +1106,9 @@ export default function CompareDistributions({
                     {selectedBlockId !== null && !hasDrilldown && <p className="comparison-chart-caption" role="status">{t(`Opening block #${selectedBlockId}…`, `正在開啟區塊 #${selectedBlockId}…`)}</p>}
                     {hasDrilldown && currentBlockResult.layout.drilldown_points.length > 0 && <>
                       <h4>{t(`Block #${selectedBlockId}`, `區塊 #${selectedBlockId}`)}</h4>
-                      <CompareScatter2D points={currentBlockResult.layout.drilldown_points} blockId={selectedBlockId}
+                      <CompareScatter2D key={`${blockKey}-${selectedBlockId}`} points={currentBlockResult.layout.drilldown_points.filter((point) => !hiddenGroups.includes(point.group))} blockId={selectedBlockId}
                         axisTitles={currentBlockResult.layout.drilldown_points.length > 2 ? ["PC1", "PC2"] : undefined}
-                        groups={groups} selected={pointRefs} onSelect={selectPoint} onSelectMany={selectMany} />
+                        groups={groups} selected={pointRefs} mode={selectionMode} onSelect={selectPoint} onSelectMany={selectMany} />
                     </>}
                   </section>}
                   <p className="comparison-chart-caption">
@@ -983,16 +1120,27 @@ export default function CompareDistributions({
                 </> : <div className="plot-frame plot-loading">{t("No points match the selected class and filters.", "沒有符合類別與篩選條件的資料點。")}</div>}
             </section>
 
-            <section className="compare-galleries">
+            {projection && <section className="compare-galleries">
               <div className="gallery-heading"><h2>{selectedPoints.length ? t(`Selected records (${selectedPoints.length})`, `選取結果（${selectedPoints.length}）`) : t("Sample records", "影像樣本")}</h2><span>{selectedGroups.length === 1 ? groups[selectedGroups[0]].name : t("Both groups", "兩組資料")}</span></div>
+              {run.unit === "object" && <div className="dimension-switch comparison-gallery-view" role="group" aria-label={t("Image previews", "預覽影像")}>
+                <button type="button" aria-pressed={galleryView === "crop"} onClick={() => setGalleryView("crop")}>{t("Object crops", "物件裁切圖")}</button>
+                <button type="button" aria-pressed={galleryView === "source"} onClick={() => setGalleryView("source")}>{t("Source images", "原圖與標註框")}</button>
+              </div>}
+              {!selectedPoints.length && <p className="comparison-chart-caption">{t(`Showing up to 12 samples per group (${groups.A.name}: ${projection.a_count} · ${groups.B.name}: ${projection.b_count}).`, `每組最多顯示 12 筆樣本（${groups.A.name}：${projection.a_count} · ${groups.B.name}：${projection.b_count}）。`)}</p>}
               <div className="compare-gallery-columns">
                 {(["a", "b"] as const).map((side) => {
-                  const cards = side === "a" ? cardsA : cardsB;
+                  const groupHasSelection = selectedGroups.includes(side === "a" ? "A" : "B");
+                  const cards = galleryRecords(groupHasSelection ? selectedPlotPoints : projection.points, run, side, objectCropGallery, groupHasSelection ? 60 : 12);
                   const name = side === "a" ? run.name_a : run.name_b;
-                  return <div className={`compare-gallery ${side}`} key={side}><h3>{name} <small>{t(`${cards.length} images`, `${cards.length} 張影像`)}</small></h3><div className="compare-gallery-grid">{cards.map(({ point, record }) => <ImageCard key={record.source_id} runId={runId} side={side} record={record} point={point} onSelect={() => selectPoint(point, false)} />)}</div>{!cards.length && <p className="field-note">{t("No selected images from this group.", "目前未選取此群組的影像。")}</p>}</div>;
+                  const sample = selectedPoints.length > 0 && !groupHasSelection;
+                  return <div className={`compare-gallery ${side}`} key={side}>
+                    <h3>{name} <small>{sample ? t(`${cards.length} samples`, `${cards.length} 筆樣本`) : t(`${cards.length} images`, `${cards.length} 張影像`)}</small></h3>
+                    <div className="compare-gallery-grid">{cards.map(({ point, record }) => <ImageCard key={pointKey(point)} runId={runId} side={side} record={record} point={point} crop={objectCropGallery} onSelect={() => selectPoint(point, false)} />)}</div>
+                    {!cards.length && <p className="field-note">{t("No records from this group match the filters.", "此群組沒有符合篩選條件的資料。")}</p>}
+                  </div>;
                 })}
               </div>
-            </section>
+            </section>}
             {focused && <aside className="compare-focus" data-testid="comparison-focused-record"><strong>{focused.record.filename}</strong><span>{t(`Group ${focused.side.toUpperCase()}`, `${focused.side.toUpperCase()} 組`)} · {focused.record.label}</span>{focused.record.bbox && <span>{t("Box", "標註框")} {focused.record.bbox.map((value) => value.toFixed(3)).join(", ")}</span>}</aside>}
           </>
         ) : (
@@ -1004,6 +1152,7 @@ export default function CompareDistributions({
               <div><dt>{t("Object by class", "物件級・按類別")}</dt><dd>{t("Compare matching classes from annotated images.", "使用標註框比較兩組共有類別。")}</dd></div>
             </dl>
             <button type="button" className="comparison-primary-action" onClick={() => {
+              setSetupOpen(true);
               if (!hasFolderA) void chooseFolder("a");
               else if (!hasFolderB) void chooseFolder("b");
               else document.getElementById("compare-unit")?.focus();

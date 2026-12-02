@@ -13,9 +13,11 @@ const AnomalyTrainingScatter = lazy(() => import("./AnomalyScoreCharts").then(({
 type Props = {
   models: ModelOption[];
   connected: boolean;
+  curationCount: number | null;
   onCurationCountChange: (count: number) => void;
   onOpenPatchPredictions?: (predictionFolder: string, scoredFolders: string[]) => void;
 };
+type ObjectSource = "yolo" | "whole_image";
 
 function splitLines(value: string) {
   return value.split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
@@ -25,8 +27,9 @@ function pause(ms: number) {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
-export default function AnomalyBankWorkspace({ models, connected, onCurationCountChange, onOpenPatchPredictions }: Props) {
+export default function AnomalyBankWorkspace({ models, connected, curationCount, onCurationCountChange, onOpenPatchPredictions }: Props) {
   const { t } = useUiLanguage();
+  const [step, setStep] = useState<"build" | "apply" | "sample">("build");
   const [foldersText, setFoldersText] = useState("");
   const [modelId, setModelId] = useState("");
   const [scoreMode, setScoreMode] = useState<"patch" | "object">("patch");
@@ -35,8 +38,10 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
   const [sampleN, setSampleN] = useState(64);
   const [semantic, setSemantic] = useState<"object" | "defect">("object");
   const [nMin, setNMin] = useState(8);
-  const [objectSource, setObjectSource] = useState<"yolo" | "whole_image">("yolo");
+  const [objectSource, setObjectSource] = useState<ObjectSource>("yolo");
   const [classNames, setClassNames] = useState("");
+  const [classFile, setClassFile] = useState<{ name: string; names: string[] } | null>(null);
+  const [offerWholeImage, setOfferWholeImage] = useState(false);
   const [savedModels, setSavedModels] = useState<AnomalyModel[]>([]);
   const [selectedSavedId, setSelectedSavedId] = useState("");
   const [legacyModelFolder, setLegacyModelFolder] = useState("");
@@ -66,6 +71,7 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
   const [heatmapIndex, setHeatmapIndex] = useState<number | null>(null);
   const [selectedCuration, setSelectedCuration] = useState<Set<number>>(() => new Set());
   const [curationWorking, setCurationWorking] = useState(false);
+  const [anomalyCurationCount, setAnomalyCurationCount] = useState(0);
   const [prelabelMinConf, setPrelabelMinConf] = useState(0.5);
   const [prelabelClasses, setPrelabelClasses] = useState<string[]>([]);
   const [prelabelOutputDir, setPrelabelOutputDir] = useState("");
@@ -78,6 +84,20 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
     ? trainingMarks.verdicts : activeModel?.training_confirmed ?? {};
   const trainingMarkedGood = Object.values(trainingVerdicts).filter((verdict) => verdict === "good").length;
   const trainingMarkedBad = Object.keys(trainingVerdicts).length - trainingMarkedGood;
+  const chosenClassNames = classFile?.names ?? classNames.split(/[\n,，]/).map((name) => name.trim()).filter(Boolean);
+
+  async function chooseClassesFile(file: File) {
+    const invalid = t("Choose a classes.txt file with 1 to 256 names.", "請選擇包含 1 至 256 個類別名稱的 classes.txt。");
+    try {
+      if (file.size > 64 * 1024) throw new Error(invalid);
+      const names = splitLines(await file.text());
+      if (!names.length || names.length > 256) throw new Error(invalid);
+      setClassFile({ name: file.name, names });
+      setError("");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : t("Could not read classes.txt.", "無法讀取 classes.txt。"));
+    }
+  }
 
   async function chooseAnomalyFolder(target: "training" | "score" | "prelabel" | "legacy" | "export-model") {
     setError("");
@@ -87,9 +107,8 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
       return;
     }
     try {
-      const result = await window.cimHost.chooseFile();
-      if (result.canceled) return;
-      const chosen = api.acceptFolderSelection(result);
+      const chosen = await api.chooseNativeFolders();
+      if (!chosen.length) return;
       if (chosen.length !== 1) throw new Error("請一次選擇一個本機資料夾。");
       const path = chosen[0];
       if (target === "prelabel") {
@@ -106,6 +125,7 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
         }
         const update = target === "training" ? setFoldersText : setTargetFoldersText;
         update((value) => [...new Set([...splitLines(value), path])].join("\n"));
+        if (target === "training") setOfferWholeImage(false);
       }
       setNotice(`已選擇「${api.folderName(path)}」。`);
     } catch (reason) {
@@ -131,14 +151,25 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
     });
   }, []);
 
-  async function build(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  useEffect(() => {
+    if (!connected || step !== "apply" || !run) return;
+    let current = true;
+    void api.anomalyCurationItems().then(({ total }) => {
+      if (current) setAnomalyCurationCount(total);
+    }).catch((reason: unknown) => {
+      if (current) setError(reason instanceof Error ? reason.message : t("Could not read the curation list.", "無法讀取策展清單。"));
+    });
+    return () => { current = false; };
+  }, [connected, curationCount, run, step, t]);
+
+  async function build(source: ObjectSource) {
     const folders = splitLines(foldersText);
     if (!folders.length || !modelId) {
       setError("請輸入至少一個訓練資料夾並選擇模型。");
       return;
     }
     setWorking(true);
+    setOfferWholeImage(false);
     setError("");
     setNotice("");
     setProgress("排入建模工作…");
@@ -151,11 +182,11 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
         mode: buildMode,
         target_res: targetRes,
         sample_n: sampleN,
-        label_semantic: semantic,
+        label_semantic: source === "yolo" ? semantic : "object",
         n_min: nMin,
-        object_source: objectSource,
-        class_names: splitLines(classNames.replaceAll(",", "\n")),
-        ...(activeModel?.training_available && (trainingMarkedGood || trainingMarkedBad) ? {
+        object_source: source,
+        class_names: source === "yolo" ? chosenClassNames : [],
+        ...(activeModel?.training_available && activeModel.meta.object_source === source && (trainingMarkedGood || trainingMarkedBad) ? {
           training_model_id: activeModel.model_id,
           confirmed: trainingVerdicts,
         } : {}),
@@ -168,6 +199,7 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
         job = await api.anomalyJob(created.job_id);
       }
       if (job.state !== "completed" || !job.result) {
+        setOfferWholeImage(source === "yolo" && job.error?.code === "ANOMALY_MISSING_YOLO");
         throw new Error(job.error?.message || job.message || "無法建立模型。");
       }
       setActiveModel(job.result);
@@ -274,17 +306,14 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
     setScoreWorking(true);
     setError("");
     setNotice("");
-    setRun(null);
-    setObjects([]);
-    setPrelabelPreview(null);
-    setSelectedCuration(new Set());
     setProgress("排入套用工作…");
+    let receivedResult = false;
     try {
       const created = await api.createAnomalyScoreJob({
         target_folders: folders,
         folder_grant_ids: api.folderGrantIds(folders),
         contamination,
-        class_names: splitLines(classNames.replaceAll(",", "\n")),
+        class_names: activeModel.meta.object_source === "yolo" ? chosenClassNames : [],
       });
       let job = await api.anomalyScoreJob(created.job_id);
       while (job.state === "queued" || job.state === "running" || job.state === "cancelling") {
@@ -295,7 +324,10 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
       if (job.state !== "completed" || !job.result) {
         throw new Error(job.error?.message || job.message || "套用瑕疵偵測模型失敗。");
       }
+      receivedResult = true;
       setRun(job.result);
+      setObjects([]);
+      setSelectedCuration(new Set());
       setScoredFolders(folders);
       setPrelabelClasses(activeModel.summary.eligible_classes);
       setPrelabelPreview(null);
@@ -305,6 +337,9 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
       setNotice("已完成目標資料夾評分。可在下方確認標籤，或前往挑樣送標註。");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "套用瑕疵偵測模型失敗。");
+      if (run && !receivedResult) {
+        setNotice(t("Showing the last completed scoring result.", "目前仍顯示上一次完成的評分結果。"));
+      }
     } finally {
       setScoreWorking(false);
       setProgress("");
@@ -352,21 +387,41 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
     } finally { setWorking(false); }
   }
 
-  async function addSelectedToCuration() {
-    if (!run || selectedCuration.size === 0) return;
+  async function addToCuration(indices: number[] | "all_bad") {
+    if (!run) return;
     setCurationWorking(true);
     setError("");
     setNotice("");
     try {
       const result = await api.addAnomalyCuration(run.run_id, {
         expected_revision: run.revision,
-        indices: [...selectedCuration],
+        indices,
       });
       setSelectedCuration(new Set());
+      setAnomalyCurationCount(result.anomaly_originals);
       onCurationCountChange(result.total);
-      setNotice(`已加入策展清單 ${result.added} 個原圖候選；重複略過 ${result.skipped} 個。可到 Curation 匯出原始影像。`);
+      setNotice(t(`Added ${result.added} original-image candidates to curation. Skipped ${result.skipped} duplicates.`,
+        `已加入策展清單 ${result.added} 個原圖候選，略過 ${result.skipped} 個重複項目。`));
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "加入策展清單失敗。");
+    } finally {
+      setCurationWorking(false);
+    }
+  }
+
+  async function exportCuration() {
+    setCurationWorking(true);
+    setError("");
+    try {
+      const blob = await api.exportAnomalyCuration();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = "anomaly_subset.zip";
+      anchor.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : t("Could not export original images.", "無法匯出原始影像。"));
     } finally {
       setCurationWorking(false);
     }
@@ -396,7 +451,8 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
   }
 
   async function exportPrelabels() {
-    if (!run || !prelabelPreview || !prelabelOutputDir.trim()) return;
+    if (!run || !prelabelPreview) return;
+    const outputDir = prelabelOutputDir.trim();
     setPrelabelWorking(true);
     setError("");
     setNotice("");
@@ -405,10 +461,9 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
         expected_revision: run.revision,
         min_conf: prelabelMinConf,
         target_classes: prelabelClasses,
-        output_dir: prelabelOutputDir.trim(),
-        output_folder_grant_id: api.folderGrantIds([prelabelOutputDir.trim()])[0] ?? null,
+        ...(outputDir ? { output_dir: outputDir, output_folder_grant_id: api.folderGrantIds([outputDir])[0] ?? null } : {}),
       });
-      setNotice(`預標匯出完成：接受 ${result.accepted} 個物件，寫入 ${result.written} 個標註檔。來源資料未修改。`);
+      setNotice(`預標匯出完成：接受 ${result.accepted} 個物件，寫入 ${result.written} 個標註檔${outputDir ? "。" : "至應用程式快取。"}`);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "預標匯出失敗。");
     } finally {
@@ -418,10 +473,10 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
 
   const canPrelabel = Boolean(run && activeModel?.summary.has_head && activeModel.model_id === run.model_bundle_id);
   const steps = [
-    ["anomaly-model-title", t("Build or load a model", "建模／載入模型")],
-    ["anomaly-score-title", t("Apply detection", "套用偵測")],
-    ["anomaly-sampling-title", t("Select samples for labeling", "挑樣送人工標註")],
-  ];
+    ["build", t("Build or load a model", "建模／載入模型")],
+    ["apply", t("Apply detection", "套用偵測")],
+    ["sample", t("Select samples for labeling", "挑樣送人工標註")],
+  ] as const;
   const scoreLabels = {
     patch: t("Patch-level score", "局部區塊分數"),
     object: t("Object-level score", "物件級分數"),
@@ -433,21 +488,25 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
         <h1 id="anomaly-title">瑕疵偵測</h1>
         <p>用良品建立正常參考，再找出與良品不同的物件。</p>
         <nav className="anomaly-workflow-steps" aria-label={t("Anomaly detection steps", "瑕疵偵測步驟")}>
-          {steps.map(([id, label], index) => <button key={id} type="button" className="secondary-action" onClick={() => {
-            const heading = document.getElementById(id);
-            heading?.focus({ preventScroll: true });
-            heading?.scrollIntoView({ block: "start" });
-          }}>{index + 1}. {label}</button>)}
+          {steps.map(([id, label], index) => <button key={id} type="button" className="secondary-action"
+            data-testid={`anomaly-step-${id}`} aria-current={step === id ? "step" : undefined}
+            aria-controls={`anomaly-step-panel-${id}`} onClick={() => setStep(id)}>{index + 1}. {label}</button>)}
         </nav>
         {!connected && <div className="alert alert-error" role="alert">本機分析服務尚未連線。</div>}
         {error && <div className="alert alert-error" role="alert" data-testid="anomaly-error">{error}</div>}
         {notice && <div className="alert alert-info" role="status" data-testid="anomaly-notice">{notice}</div>}
         {progress && <div className="anomaly-progress" role="status" aria-live="polite" data-testid="anomaly-progress">{progress}</div>}
+      </section>
 
+      <div className="anomaly-step-panel" id="anomaly-step-panel-build" hidden={step !== "build"}>
+      <section className="anomaly-card" aria-labelledby="anomaly-model-title">
         <h2 id="anomaly-model-title" tabIndex={-1}>建模／載入模型</h2>
-        <form className="anomaly-build-form" onSubmit={(event) => void build(event)}>
+        <form className="anomaly-build-form" onSubmit={(event) => { event.preventDefault(); void build(objectSource); }}>
           <LocalFolderListInput caption="訓練／參考資料夾（每行一個本機路徑）" aria-label="瑕疵偵測訓練資料夾"
-            data-testid="anomaly-train-folders" rows={3} value={foldersText} disabled={working} onChangeValue={setFoldersText}
+            data-testid="anomaly-train-folders" rows={3} value={foldersText} disabled={working} onChangeValue={(value) => {
+              setFoldersText(value);
+              setOfferWholeImage(false);
+            }}
             placeholder="選擇資料夾，或貼上本機路徑" description="YOLO 模式需有 images/ 與 labels/。沒有標註框時，可改用整張影像。" />
           <button type="button" className="secondary-action anomaly-wide" disabled={working} onClick={() => void chooseAnomalyFolder("training")}>選擇訓練／參考資料夾</button>
           <label>特徵模型
@@ -468,36 +527,59 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
               <option value="one_stage">{t("One stage (process all images)", "單階段（直接處理整批影像）")}</option>
             </select>
           </label>
-          <label>局部分析解析度
-            <select aria-label="局部分析解析度" data-testid="anomaly-resolution" value={targetRes} disabled={working || scoreMode === "object"} onChange={(event) => setTargetRes(Number(event.target.value))}>
+          {scoreMode === "patch" && <label>局部分析解析度
+            <select aria-label="局部分析解析度" data-testid="anomaly-resolution" value={targetRes} disabled={working} onChange={(event) => setTargetRes(Number(event.target.value))}>
               {[224, 336, 448, 560].map((value) => <option key={value} value={value}>{value} × {value}</option>)}
             </select>
-          </label>
+          </label>}
           <label>物件來源
-            <select aria-label="瑕疵偵測物件來源" data-testid="anomaly-object-source" value={objectSource} disabled={working} onChange={(event) => setObjectSource(event.target.value as "yolo" | "whole_image")}>
+            <select aria-label="瑕疵偵測物件來源" data-testid="anomaly-object-source" value={objectSource} disabled={working} onChange={(event) => {
+              setObjectSource(event.target.value as ObjectSource);
+              setOfferWholeImage(false);
+            }}>
               <option value="yolo">YOLO 標註框</option>
               <option value="whole_image">整張影像</option>
             </select>
           </label>
-          <label>標籤語義
+          {objectSource === "yolo" && <><label>標籤語義
             <select aria-label="瑕疵標籤語義" data-testid="anomaly-label-semantic" value={semantic} disabled={working} onChange={(event) => setSemantic(event.target.value as "object" | "defect")}>
               <option value="object">物件類別（不訓練分類頭）</option>
               <option value="defect">瑕疵類別（資料達門檻時訓練）</option>
             </select>
           </label>
-          <label>分類頭最小樣本數
-            <input aria-label="分類頭最小樣本數" type="number" min={2} max={10000} value={nMin} disabled={working || semantic !== "defect"} onChange={(event) => setNMin(Number(event.target.value))} />
-          </label>
+          <details className="comparison-disclosure">
+            <summary>{t("Classification-head training settings", "分類頭訓練進階設定")}</summary>
+            <label>分類頭最小樣本數
+              <input aria-label="分類頭最小樣本數" type="number" min={2} max={30} value={nMin} disabled={working || semantic !== "defect"} onChange={(event) => setNMin(Number(event.target.value))} />
+            </label>
+          </details></>}
           {buildMode === "two_stage" && <label>兩階段抽樣數
             <input aria-label="兩階段抽樣數" type="range" min={16} max={256} value={sampleN} disabled={working} onChange={(event) => setSampleN(Number(event.target.value))} />
             <output>{sampleN}</output>
           </label>}
-          <label className="anomaly-wide">手動類別名稱（選填，逗號或換行分隔）
-            <input aria-label="瑕疵偵測手動類別" value={classNames} disabled={working} onChange={(event) => setClassNames(event.target.value)} />
-          </label>
+          {objectSource === "yolo" && <details className="anomaly-wide comparison-disclosure" data-testid="anomaly-class-source">
+            <summary>{t("Class source (auto-detect classes.txt by default)", "類別來源（預設自動偵測 classes.txt）")}</summary>
+            <label>{t("Choose classes.txt (optional)", "選擇 classes.txt（選填）")}
+              <input type="file" accept=".txt,text/plain" disabled={working} onChange={(event) => {
+                const file = event.currentTarget.files?.[0];
+                event.currentTarget.value = "";
+                if (file) void chooseClassesFile(file);
+              }} />
+            </label>
+            {classFile && <button type="button" className="secondary-action" disabled={working}
+              onClick={() => setClassFile(null)}>{t(`Clear ${classFile.name}`, `清除 ${classFile.name}`)}</button>}
+            <label>手動類別名稱（選填，逗號或換行分隔）
+              <input aria-label="瑕疵偵測手動類別" value={classNames} disabled={working} onChange={(event) => setClassNames(event.target.value)} />
+            </label>
+          </details>}
           <button type="submit" className="run-button anomaly-wide" data-testid="anomaly-build" disabled={working || scoreWorking || !connected || !modelId || !splitLines(foldersText).length}>
             {working ? "正在處理…" : "建立模型"}
           </button>
+          {offerWholeImage && <button type="button" className="secondary-action anomaly-wide" data-testid="anomaly-retry-whole-image"
+            disabled={working || scoreWorking || !connected || !splitLines(foldersText).length} onClick={() => {
+              setObjectSource("whole_image");
+              void build("whole_image");
+            }}>{t("Rebuild with whole images", "改用整張影像重新建模")}</button>}
         </form>
       </section>
 
@@ -559,12 +641,14 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
           </Suspense>}
         </details>}
       </section>
+      </div>
 
+      <div className="anomaly-step-panel" id="anomaly-step-panel-apply" hidden={step !== "apply"}>
       <section className="anomaly-card" aria-labelledby="anomaly-score-title" data-testid="anomaly-score-workspace">
         <h2 id="anomaly-score-title" tabIndex={-1}>套用偵測</h2>
         <p>選擇要偵測的目標資料夾。可分批掃描來選樣，也可對整批影像評分，檢查散點圖並校準門檻。</p>
         {!activeModel && <p role="status">請先在「建模／載入模型」建立或載入模型。</p>}
-        <form className="anomaly-score-form" onSubmit={(event) => void scoreTargets(event)}>
+        {activeModel && <form className="anomaly-score-form" onSubmit={(event) => void scoreTargets(event)}>
           <LocalFolderListInput caption="目標資料夾（每行一個本機路徑）" aria-label="瑕疵偵測目標資料夾"
             data-testid="anomaly-target-folders" rows={3} value={targetFoldersText} disabled={scoreWorking || working}
             onChangeValue={setTargetFoldersText} placeholder="選擇資料夾，或貼上本機路徑"
@@ -576,7 +660,7 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
           <button type="submit" className="run-button anomaly-wide" data-testid="anomaly-score" disabled={working || scoreWorking || !connected || !activeModel || !splitLines(targetFoldersText).length}>
             {scoreWorking ? "正在評分…" : "套用目前模型"}
           </button>
-        </form>
+        </form>}
         {run && <div className="anomaly-run-summary" data-testid="anomaly-run-summary">
           <div><strong>{run.n_objects}</strong><span>個物件</span></div>
           <div><strong>{run.verdict_counts.bad}</strong><span>異常候選</span></div>
@@ -586,8 +670,8 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
         </div>}
       </section>
 
-      <AnomalySelectionWorkspace model={activeModel} targets={splitLines(targetFoldersText)} run={run}
-        disabled={!connected || working || scoreWorking} onCurationCountChange={onCurationCountChange} onModelSaved={refreshModels} />
+      {activeModel && <AnomalySelectionWorkspace model={activeModel} targets={splitLines(targetFoldersText)} run={run}
+        disabled={!connected || working || scoreWorking} onCurationCountChange={onCurationCountChange} onModelSaved={refreshModels} />}
       {run && <AnomalyPatchPredictions key={`${run.run_id}-${run.revision}`} run={run} disabled={!connected || working || scoreWorking}
         onOpen={onOpenPatchPredictions ? (predictionFolder) => onOpenPatchPredictions(predictionFolder, scoredFolders) : undefined} />}
 
@@ -644,10 +728,10 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
             <div className="anomaly-prelabel-export">
               <label>YOLO 標註輸出資料夾（須位於來源資料夾之外）
                 <LocalFolderInput aria-label="預標輸出資料夾" data-testid="anomaly-prelabel-output-dir" value={prelabelOutputDir} disabled={prelabelWorking}
-                  onChangeValue={setPrelabelOutputDir} placeholder="選擇來源以外的資料夾" />
+                  onChangeValue={setPrelabelOutputDir} placeholder="預設儲存在應用程式快取" />
               </label>
               <button type="button" className="secondary-action" disabled={prelabelWorking} onClick={() => void chooseAnomalyFolder("prelabel")}>選擇輸出資料夾</button>
-              <button type="button" className="run-button" data-testid="anomaly-prelabel-export" disabled={prelabelWorking || !prelabelOutputDir.trim() || !connected} onClick={() => void exportPrelabels()}>
+              <button type="button" className="run-button" data-testid="anomaly-prelabel-export" disabled={prelabelWorking || !connected} onClick={() => void exportPrelabels()}>
                 {prelabelWorking ? "正在匯出…" : `匯出接受的預標（${prelabelPreview.accepted}）`}
               </button>
             </div>
@@ -691,8 +775,14 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
               onClick={() => void stageReviewSeeds(false)}>{t("Mark the 12 lowest scores as normal", "標記分數最低的 12 個為正常")}</button>
             <button type="button" className="secondary-action" disabled={working || scoreWorking || !(run.confirmed_count || Object.keys(draftConfirmed).length)}
               onClick={() => void stageReviewSeeds(true)}>{t("Clear review marks", "清除人工標記")}</button>
-            <button type="button" className="secondary-action" data-testid="anomaly-add-selected-curation" disabled={working || scoreWorking || curationWorking || selectedCuration.size === 0} onClick={() => void addSelectedToCuration()}>
-              {curationWorking ? "正在加入…" : `加入策展清單（${selectedCuration.size}）`}
+            <button type="button" className="secondary-action" data-testid="anomaly-add-all-bad" disabled={!connected || working || scoreWorking || curationWorking || run.n_bad === 0} onClick={() => void addToCuration("all_bad")}>
+              {t(`Add all ${run.n_bad} anomaly candidates to curation`, `將全部 ${run.n_bad} 個異常候選加入策展清單`)}
+            </button>
+            <button type="button" className="secondary-action" data-testid="anomaly-add-selected-curation" disabled={!connected || working || scoreWorking || curationWorking || selectedCuration.size === 0} onClick={() => void addToCuration([...selectedCuration])}>
+              {t(`Add selected to curation (${selectedCuration.size})`, `加入策展清單（${selectedCuration.size}）`)}
+            </button>
+            <button type="button" className="secondary-action" data-testid="anomaly-export-originals" disabled={!connected || curationWorking || anomalyCurationCount === 0} onClick={() => void exportCuration()}>
+              {t(`Export original images ZIP (${anomalyCurationCount})`, `匯出原圖 ZIP（${anomalyCurationCount}）`)}
             </button>
             <button type="button" className="run-button" data-testid="anomaly-reapply" disabled={working || scoreWorking || Object.keys(draftConfirmed).length === 0} onClick={() => void reapply()}>
               套用標註並重算門檻{Object.keys(draftConfirmed).length ? `（${Object.keys(draftConfirmed).length} 筆變更）` : ""}
@@ -748,10 +838,14 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
           <button type="button" className="secondary-action" disabled={objectOffset + objects.length >= objectTotal} onClick={() => void loadObjects(objectOffset + 40).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : "讀取評分清單失敗。"))}>下一頁</button>
         </div>
       </section>}
-      {run ? <AnomalyInteractiveSampling key={run.run_id} run={run} trainingModelId={activeModel?.training_available ? activeModel.model_id : undefined}
+      </div>
+
+      <div className="anomaly-step-panel" id="anomaly-step-panel-sample" hidden={step !== "sample"}>
+      {run && activeModel ? <AnomalyInteractiveSampling key={run.run_id} run={run} trainingModelId={activeModel.training_available ? activeModel.model_id : undefined}
         disabled={!connected || working || scoreWorking} onCurationCountChange={onCurationCountChange} />
         : <section className="anomaly-card"><h2 id="anomaly-sampling-title" tabIndex={-1}>挑樣送人工標註</h2>
-          <p>先選擇目標資料夾並套用偵測，完成評分後即可挑選要送標註的物件。</p></section>}
+          <p role="status">{activeModel ? "先選擇目標資料夾並套用偵測，完成評分後即可挑選要送標註的物件。" : "請先建立或載入模型，再套用偵測。"}</p></section>}
+      </div>
       <p className="anomaly-boundary" data-testid="anomaly-boundary">{t("Review candidate images before labeling or exporting.", "送標或匯出前，請人工覆核候選影像。")}</p>
     </main>
   );

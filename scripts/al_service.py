@@ -39,7 +39,7 @@ def init_workspace(workspace_dir, *, name, watch_folders, model_dir, **over) -> 
 
 
 def run_once(workspace_dir, *, embed_fn=None, extractor=None,
-             max_batches=None, now=None, progress=None) -> dict:
+             max_batches=None, now=None, progress=None, profile=None) -> dict:
     import al_batch
     import al_workspace as ws
     from object_eval import classes_for
@@ -50,7 +50,7 @@ def run_once(workspace_dir, *, embed_fn=None, extractor=None,
 
     # 1. 設定(在取鎖前;缺/壞 → error,不建鎖/不寫檔)
     try:
-        profile = ws.load_profile(wsd)
+        profile = ws.load_profile(wsd) if profile is None else profile
     except Exception as e:
         return {"status": "error", "reason": f"設定讀取失敗:{e}", "run_id": run_id}
     watch_folders = [Path(f) for f in profile["watch_folders"]]

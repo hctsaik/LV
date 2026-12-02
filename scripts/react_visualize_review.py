@@ -225,6 +225,19 @@ def health_card(records: list[dict], raw: np.ndarray, index: int, consistency: f
 def health_report(records: list[dict], card: dict) -> str:
     record = records[card["index"]]
     name = escape(record["filename"])
+    gate = card["gate"]
+    if gate["source"] == "config:type" and card["image_type"] is not None:
+        gate_scope = f"此類型「{escape(card['image_type'])}」"
+    elif gate["source"] == "config:global":
+        gate_scope = "全域"
+    else:
+        gate_scope = "預設"
+    gate_state = "已校準" if gate["calibrated"] else "未校準"
+    gate_count = f"，校準樣本 {escape(str(gate['n']))} 筆" if gate["n"] is not None else ""
+    score_line = "未提供模型分數"
+    if card["score"] is not None:
+        score_line = f"模型分數 {card['score']:.3f}"
+        score_line += f" · 閾值 {card['score_threshold']:.3f}" if card["score_threshold"] is not None else "（未提供閾值）"
     rows = []
     for neighbor in card["neighbors"]:
         row = records[neighbor["index"]]
@@ -239,10 +252,10 @@ td,th{{padding:.4rem .8rem;border-bottom:1px solid #ddd;text-align:start}}</styl
 <h2>{escape(card['cause'])}</h2><p>{escape(card['add_data'])}。{escape(card['action'])}</p>
 <p>{escape(card['caveat'])}</p><dl>
 <dt>S0 訊號強度</dt><dd>{escape(card['signal_level'])} · {escape(card['signal_source'])}
-（確無門檻 {card['gate']['snr_none']}，明顯門檻 {card['gate']['snr_obvious']}）</dd>
+<br>桶①閘門檻：{gate_state}（{gate_scope}，來源 {escape(gate['source'])}，確無 {gate['snr_none']}，明顯 {gate['snr_obvious']}{gate_count}）</dd>
 <dt>S1 人類一致性</dt><dd>{card['consistency']:.0%}</dd>
 <dt>S2 命中密度</dt><dd>{card['density']} · 半徑 {card['radius']:.4f}</dd>
-<dt>S3 模型不確定度</dt><dd>{card['uncertainty']:.3f} · {escape(card['uncertainty_source'])}</dd>
+<dt>S3 模型不確定度</dt><dd>{card['uncertainty']:.3f} · {escape(card['uncertainty_source'])}<br>{score_line}</dd>
 </dl><h2>最近鄰</h2><table><thead><tr><th>檔名</th><th>類別</th><th>分割</th><th>Cosine 距離</th>
 </tr></thead><tbody>{''.join(rows)}</tbody></table></html>"""
 

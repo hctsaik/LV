@@ -17,7 +17,7 @@ from sklearn.exceptions import ConvergenceWarning
 from _utils import extract_embeddings, load_model
 from interaction import discover_yolo_objects
 from object_eval import DEFAULT_CANDIDATES, DEFAULT_POLICY, classes_for, embed_objects, run_autotune
-from react_visualize import JobCancelled, _project_embeddings
+from react_visualize import JobCancelled
 from safe_io import partition_readable
 
 
@@ -413,6 +413,57 @@ def run_comparison(
     }
 
 
+def _comparison_coordinates(
+    embeddings: np.ndarray, group_a_count: int, method: str, dimension: int,
+) -> tuple[np.ndarray, str, list[str]]:
+    """Fit the Compare projection at the requested dimensionality."""
+    count = len(embeddings)
+    if count <= dimension + 1:
+        return np.zeros((count, dimension)), method, []
+
+    def pca(components: int) -> np.ndarray:
+        available = min(components, embeddings.shape[1])
+        result = PCA(n_components=available, random_state=42).fit_transform(embeddings)
+        return np.pad(result, ((0, 0), (0, components - available)))
+
+    if method == "pca":
+        return pca(dimension), method, []
+
+    warning = f"{method} skipped because at least two classes are required."
+    labels = np.r_[np.zeros(group_a_count, dtype=int), np.ones(count - group_a_count, dtype=int)]
+    supervised = method in {"lda", "sumap"}
+    if not supervised or 0 < group_a_count < count:
+        try:
+            if method == "lda":
+                from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
+
+                coordinates = LinearDiscriminantAnalysis(n_components=1).fit_transform(embeddings, labels)
+                coordinates = np.hstack([coordinates, pca(dimension - coordinates.shape[1])])
+            elif method == "tsne":
+                from sklearn.manifold import TSNE
+                from threadpoolctl import threadpool_limits
+
+                estimator = TSNE(n_components=dimension, random_state=42, perplexity=min(30, count - 1))
+                if count < 32:
+                    with threadpool_limits(limits=1):
+                        coordinates = estimator.fit_transform(embeddings)
+                else:
+                    coordinates = estimator.fit_transform(embeddings)
+            else:
+                import umap
+
+                estimator = umap.UMAP(n_components=dimension, n_neighbors=min(15, count - 1), random_state=42)
+                coordinates = estimator.fit_transform(embeddings, y=labels) if supervised else estimator.fit_transform(embeddings)
+            if coordinates.shape == (count, dimension) and np.isfinite(coordinates).all():
+                return coordinates, method, []
+            warning = f"{method} returned invalid coordinates."
+        except ImportError:
+            warning = f"{method} is unavailable in this local runtime."
+        except (TypeError, ValueError) as exc:
+            warning = f"{method} could not be computed: {str(exc).splitlines()[0][:180]}"
+    return pca(dimension), "pca", [warning, "PCA was used because none of the selected projections were available."]
+
+
 def project_comparison(
     comparison: dict,
     *,
@@ -447,20 +498,7 @@ def project_comparison(
     emb_a = comparison["_embeddings_a"][keep_a]
     emb_b = comparison["_embeddings_b"][keep_b]
     combined = np.vstack([emb_a, emb_b])
-    groups = ["A"] * len(emb_a) + ["B"] * len(emb_b)
-    if len(combined) <= dimension + 1:
-        # Match the legacy Streamlit comparison: too few objects for the
-        # requested dimensionality are placed at the origin without fitting.
-        actual_method = method
-        warnings = []
-        coordinates = np.zeros((len(combined), dimension), dtype=float)
-    else:
-        projections, warnings, _umap_reference_status = _project_embeddings(combined, groups, [method])
-        actual_method = method if method in projections else next(iter(projections))
-        coordinates = projections[actual_method]
-        if coordinates.shape[1] < dimension:
-            coordinates = np.pad(coordinates, ((0, 0), (0, dimension - coordinates.shape[1])))
-        coordinates = coordinates[:, :dimension]
+    coordinates, actual_method, warnings = _comparison_coordinates(combined, len(emb_a), method, dimension)
     points = []
     cursor = 0
     for side, indices, rows in (("A", keep_a, comparison["records_a"]),

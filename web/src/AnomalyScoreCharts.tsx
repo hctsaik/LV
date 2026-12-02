@@ -1,32 +1,14 @@
 import { useEffect, useState } from "react";
 import createPlotlyComponent from "react-plotly.js/factory";
 import Plotly from "plotly.js-dist-min";
-import type { Config, Data, Layout, PlotMouseEvent, PlotSelectionEvent } from "plotly.js";
+import type { Data, Layout, PlotMouseEvent, PlotSelectionEvent } from "plotly.js";
 import { api, type AnomalyCostCurve, type AnomalyMethodComparison, type AnomalyMethodMetadata, type AnomalyMethodSlot, type AnomalyMethodSlots, type AnomalyObjectFilters, type AnomalyProjection, type AnomalyProjectionPoint, type AnomalyRun } from "./api";
 import { useUiLanguage } from "./UiLanguage";
+import { plotlyToolbar } from "./plotlyToolbar";
 import { streamlitTurboColorscale } from "./visualizeChartPresentation";
 import "./anomalyScoreCharts.css";
 
 const Plot = createPlotlyComponent(Plotly);
-const plotConfig: Partial<Config> = { responsive: true, displaylogo: false };
-const chinesePlotConfig: Partial<Config> = {
-  ...plotConfig,
-  locale: "zh-TW",
-  locales: { "zh-TW": { dictionary: {
-    "Download plot as a PNG": "下載圖表為 PNG",
-    "Download plot": "下載圖表",
-    Zoom: "框選縮放",
-    Pan: "平移",
-    "Box Select": "矩形框選",
-    "Lasso Select": "套索選取",
-    "Zoom in": "放大",
-    "Zoom out": "縮小",
-    Autoscale: "自動縮放",
-    "Reset axes": "重設座標軸",
-    "Show closest data on hover": "游標停留時顯示最近的資料點",
-    "Compare data on hover": "游標停留時比較資料",
-  } } },
-};
 
 function escapePlotText(text: string) {
   return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
@@ -158,7 +140,7 @@ function ScoreScatter({ run, filters, onQueueCandidates, onMarkSelection, traini
         {(plotted.points.length < plotted.total || plotted.reference.length < plotted.reference_total) &&
           <p>圖上顯示 {plotted.points.length.toLocaleString()}／{plotted.total.toLocaleString()} 個目標物件、{plotted.reference.length.toLocaleString()}／{plotted.reference_total.toLocaleString()} 個參考點。目標點優先顯示符合篩選且分數較高的物件；下方清單仍可逐頁查看。</p>}
         <div className="anomaly-plot" data-testid={training ? "anomaly-training-score-plot" : "anomaly-score-plot"}>
-          <Plot data={traces} layout={layout} config={language === "zh-Hant" ? chinesePlotConfig : plotConfig} useResizeHandler style={{ width: "100%", height: 420 }}
+          <Plot data={traces} layout={layout} config={plotlyToolbar[language]} useResizeHandler style={{ width: "100%", height: 420 }}
             onClick={inspect} onSelected={select} onDeselect={clearSelection} />
         </div>
         <div className="anomaly-plot-tools">
@@ -259,7 +241,7 @@ function ThresholdCost({ run }: { run: AnomalyRun }) {
         <button type="submit" className="secondary-action" disabled={!curve || !validDraft || draftRatio === ratio}>更新試算</button>
       </form>
       {curve && <>
-        <Plot data={marker} layout={layout} config={language === "zh-Hant" ? chinesePlotConfig : plotConfig} useResizeHandler style={{ width: "100%", height: 330 }} />
+        <Plot data={marker} layout={layout} config={plotlyToolbar[language]} useResizeHandler style={{ width: "100%", height: 330 }} />
         <p data-testid="anomaly-cost-recommendation">建議工作點 {curve.thresholds[best].toFixed(3)} · 預期相對代價 {curve.cost[best]}，會標記 {curve.flagged[best]}／{curve.n} 筆確認樣本。</p>
       </>}
     </details>

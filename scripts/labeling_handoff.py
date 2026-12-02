@@ -38,6 +38,7 @@ import manifest as _manifest  # file_sha256 / compute_phash — framework-free
 
 HANDOFF_ROOT_NAME = "lv_labeling_handoff"
 HANDOFF_SPEC_NAME = "_handoff.json"
+ANNOTATION_EXPORT_RECEIPT = "_annotation_exported.json"
 PENDING_NAME = "_pending.json"
 RESULTS_NAME = "_results.json"
 
@@ -102,6 +103,21 @@ def delete_pending(handoff_id: str, log_dir=None) -> None:
         _save_pending(reg, log_dir)
 
 
+def _has_annotation_export_receipt(directory: Path, handoff_id: str) -> bool:
+    images = directory / "images"
+    receipt = images / ANNOTATION_EXPORT_RECEIPT
+    if directory.name != handoff_id or directory.is_symlink() or images.is_symlink():
+        return False
+    try:
+        if receipt.is_symlink() or not receipt.is_file():
+            return False
+        with receipt.open("rb") as handle:
+            payload = handle.read(1025)
+        return len(payload) <= 1024 and json.loads(payload) == {"version": 1, "handoff_id": handoff_id}
+    except (OSError, ValueError):
+        return False
+
+
 def list_pending(log_dir=None) -> list[dict]:
     """All known handoffs, newest first, each enriched with live status counts."""
     reg = _load_pending(log_dir)
@@ -112,7 +128,9 @@ def list_pending(log_dir=None) -> list[dict]:
         if d.exists():
             n_ann = _count_annotated(d)
             row["n_annotated"] = n_ann
-            if info.get("status") != STATUS_READ:
+            if _has_annotation_export_receipt(d, hid):
+                row["status"] = STATUS_READ
+            elif info.get("status") != STATUS_READ:
                 row["status"] = STATUS_ANNOTATING if n_ann else info.get("status", STATUS_SENT)
         out.append(row)
     out.sort(key=lambda r: r.get("created_at", ""), reverse=True)

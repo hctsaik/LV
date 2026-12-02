@@ -5,6 +5,7 @@ import type { ComparisonBlockCenter, ComparisonPoint } from "./api";
 import type { ComparisonGroups } from "./CompareDistributions";
 import PlotCameraControls, { usePlotCamera } from "./PlotCameraControls";
 import { ChartPointList } from "./ChartPointControls";
+import { plotlyToolbar } from "./plotlyToolbar";
 import { useUiLanguage } from "./UiLanguage";
 
 const Plot = createPlotlyComponent(Plotly);
@@ -25,7 +26,7 @@ export default function CompareScatter3D({
   onSelect: (point: ComparisonPoint) => void;
   viewKey: string;
 }) {
-  const { t } = useUiLanguage();
+  const { language, t } = useUiLanguage();
   const axisTitles = [t("Component 1", "成分 1"), t("Component 2", "成分 2"), t("Component 3", "成分 3")] as const;
   const { plot, setPlot, camera, onRelayout } = usePlotCamera(viewKey, defaultEye);
   const selectedKeys = new Set(selected);
@@ -90,7 +91,7 @@ export default function CompareScatter3D({
       <Plot
         data={data}
         layout={layout}
-        config={{ responsive: true, displaylogo: false, scrollZoom: true }}
+        config={{ ...plotlyToolbar[language], scrollZoom: true }}
         useResizeHandler
         style={{ width: "100%", height: "440px" }}
         onInitialized={(_, graph) => setPlot(graph)}
