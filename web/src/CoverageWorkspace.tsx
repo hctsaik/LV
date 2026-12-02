@@ -92,6 +92,7 @@ export default function CoverageWorkspace({
   const [blockAddCount, setBlockAddCount] = useState(12);
   const [worklistCount, setWorklistCount] = useState(12);
   const [rankedExportBusy, setRankedExportBusy] = useState(false);
+  const [addingMainToCuration, setAddingMainToCuration] = useState(false);
   const [classNamesDraft, setClassNamesDraft] = useState("");
   const [classFile, setClassFile] = useState<{ filename: string; names: string[] } | null>(null);
   const [fullContext, setFullContext] = useState(false);
@@ -158,20 +159,18 @@ export default function CoverageWorkspace({
   const visibleScores = run?.unit === "object" ? (objectView?.sparsity || []) : (run?.sparsity || []);
   const plottedPoints = candidateView?.main_points || visiblePoints;
   const plottedScores = candidateView?.main_sparsity || visibleScores;
-  const sparseThreshold = candidateView?.main_sparse_threshold ?? objectView?.sparse_threshold ?? run?.sparse_threshold ?? 0;
-  const sparseExamples = useMemo(() => plottedPoints
-    .map((record, position) => ({ record, score: plottedScores[position] ?? 0 }))
-    .filter(({ score }) => score >= sparseThreshold).sort((left, right) => right.score - left.score)
-    .slice(0, galleryLimit), [plottedPoints, plottedScores, sparseThreshold, galleryLimit]);
+  const scoredPoints = useMemo(() => plottedPoints.map((record, position) => ({ record, score: plottedScores[position] })),
+    [plottedPoints, plottedScores]);
+  const pointsByIndex = useMemo(() => new Map(scoredPoints.map((entry) => [entry.record.index, entry])), [scoredPoints]);
+  const selectedRecords = selectedIndices.flatMap((index) => pointsByIndex.get(index) ?? []);
+  const hasSelectedRecords = selectedRecords.length > 0;
+  const sparseExamples = useMemo(() => [...scoredPoints].sort((left, right) => right.score - left.score
+    || right.record.index - left.record.index).slice(0, galleryLimit), [scoredPoints, galleryLimit]);
+  const mainGalleryRecords = hasSelectedRecords ? selectedRecords.slice(0, galleryLimit) : sparseExamples;
+  const plotSelectionCount = selectedIndices.length + selectedCandidateIndices.length;
   const labels = useMemo(() => [...new Set(plottedPoints.map((point) => point.label))].sort(), [plottedPoints]);
   const classColors = useMemo(() => coverageClassColors(run?.points ?? []), [run]);
   const effectiveColorMode = labels.length > 1 ? colorMode : "sparsity";
-  const selectedRecords = useMemo(() => {
-    if (!run) return [];
-    return selectedIndices
-      .filter((index) => Number.isInteger(index) && run.records[index] !== undefined)
-      .map((index) => run.records[index]);
-  }, [run, selectedIndices]);
   const candidatePoints = candidateView?.candidate_points || [];
   const worklistLimit = Math.min(10000, candidateView?.work_indices.length ?? 0);
   const rankedCount = Math.min(worklistLimit, candidateView?.block_id == null ? worklistCount : blockAddCount);
@@ -739,14 +738,18 @@ export default function CoverageWorkspace({
       : [...current, index]);
   }
 
-  function addSelection(indices: number[]) {
-    const valid = indices.filter((index) => run?.records[index] !== undefined);
-    if (!valid.length) return;
-    setSelectedIndices([...new Set(valid)].sort((left, right) => left - right));
+  function replaceAreaSelection(mainIndices: number[], candidateIndices: number[]) {
+    const visibleCandidates = new Set(candidatePoints.map((point) => point.index));
+    const main = [...new Set(mainIndices.filter((index) => pointsByIndex.has(index)))];
+    const candidates = [...new Set(candidateIndices.filter((index) => visibleCandidates.has(index)))];
+    if (!main.length && !candidates.length) return;
+    setSelectedIndices(main.sort((left, right) => left - right));
+    setSelectedCandidateIndices(candidates.sort((left, right) => left - right));
   }
 
   function clearSelection() {
     setSelectedIndices([]);
+    setSelectedCandidateIndices([]);
   }
 
   function toggleCandidateSelection(index: number) {
@@ -755,9 +758,22 @@ export default function CoverageWorkspace({
       : [...current, index]);
   }
 
-  function addCandidateSelection(indices: number[]) {
-    const valid = indices.filter((index) => candidatePoints.some((point) => point.index === index));
-    if (valid.length) setSelectedCandidateIndices([...new Set(valid)].sort((left, right) => left - right));
+  async function curateMainGallery() {
+    if (!run || !mainGalleryRecords.length || addingMainToCuration) return;
+    const indices = mainGalleryRecords.map(({ record }) => record.index);
+    const scores = Object.fromEntries(mainGalleryRecords.map(({ record, score }) => [record.index, score]));
+    setAddingMainToCuration(true);
+    setError("");
+    try {
+      const result = await api.addCoverageMainToCuration(run.run_id, indices, scores);
+      onCurationCountChange?.(result.total);
+      setNotice(t(`Added ${result.added} main dataset record(s) to curation; skipped ${result.skipped} duplicate(s).`,
+        `清單已加入 ${result.added} 筆主資料，略過 ${result.skipped} 筆重複。`));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : t("Could not add main dataset records to curation.", "無法將主資料加入清單。"));
+    } finally {
+      setAddingMainToCuration(false);
+    }
   }
 
   async function addCandidatesToCuration(records: Array<Pick<CoverageCandidateWorkRecord, "index">>, blockViewId?: string) {
@@ -1438,8 +1454,8 @@ export default function CoverageWorkspace({
               <p>{dimension === 2
                 ? t("Drag across the 2D map to select images. Empty plot events keep the current selection; use Clear selection to clear it.", "在 2D 圖上框選或套索以檢視一群點。用「取消框選」清除。")
                 : t("3D supports point selection. Switch to 2D to box-select images; use Clear selection to clear the current selection.", "3D 可點選。若要拖曳框選，請切回 2D。")}</p>
-              <button type="button" data-testid="coverage-clear-selection" className="clear-selection" onClick={clearSelection} disabled={!selectedIndices.length}>
-                {t(`Clear selection (${selectedIndices.length})`, `取消框選（${selectedIndices.length}）`)}
+              <button type="button" data-testid="coverage-clear-selection" className="clear-selection" onClick={clearSelection} disabled={!plotSelectionCount}>
+                {t(`Clear selection (${plotSelectionCount})`, `取消框選（${plotSelectionCount}）`)}
               </button>
             </div>
             <figure className="coverage-plot" data-testid="coverage-plot" aria-labelledby="coverage-plot-title">
@@ -1463,11 +1479,10 @@ export default function CoverageWorkspace({
                   points={plottedPoints}
                   selectedIndices={selectedIndices}
                   onToggleSelection={toggleSelection}
-                  onAddSelection={addSelection}
+                  onAddSelection={replaceAreaSelection}
                   candidatePoints={candidatePoints}
                   selectedCandidateIndices={selectedCandidateIndices}
                   onToggleCandidateSelection={toggleCandidateSelection}
-                  onAddCandidateSelection={addCandidateSelection}
                   viewKey={`${run.run_id}:${run.unit}:${objectView?.method || run.method}:2:${effectiveColorMode}:${classFilter}`}
                   testIdPrefix="coverage"
                   colorValues={colorValues}
@@ -1489,46 +1504,48 @@ export default function CoverageWorkspace({
                 />
               )}
             </figure>
-            <section className="coverage-selection" aria-label={run.unit === "object" ? t("Selected objects", "已選物件") : t("Selected images", "已選影像")}>
-              <div className="coverage-selection-heading">
-              <div><h3>{run.unit === "object" ? t("Selected objects", "已選物件") : t("Selected images", "已選影像")}</h3>
-                <span data-testid="coverage-selected-count">{t(`${selectedRecords.length} selected`, `已選 ${selectedRecords.length} 筆`)}</span></div>
-              {run.unit === "object" && <label className="coverage-context-toggle">
-                <input type="checkbox" data-testid="coverage-full-context" checked={fullContext} onChange={(event) => setFullContext(event.target.checked)} />
-                {t("Original image with boxes", "原圖（含框）")}
-              </label>}
+            <section className="coverage-selection" aria-labelledby="coverage-main-gallery-title">
+              <div className="coverage-selection-heading coverage-main-gallery-heading">
+                <div>
+                  <h3 id="coverage-main-gallery-title">{hasSelectedRecords
+                    ? (run.unit === "object" ? t("Selected objects", "已選物件") : t("Selected images", "已選影像"))
+                    : t("Main dataset: sparsest examples", "主資料 · 最稀疏盲區（由稀到密）")}</h3>
+                  <span data-testid="coverage-selected-count">{t(`${selectedRecords.length} selected`, `已選 ${selectedRecords.length} 筆`)}</span>
+                </div>
+                <div className="coverage-main-gallery-actions">
+                  <label className="coverage-block-add-count">{t("Thumbnail limit", "縮圖張數")}
+                    <input type="number" min={3} max={60} value={galleryLimit}
+                      onChange={(event) => setGalleryLimit(Math.max(3, Math.min(60, event.target.valueAsNumber || 3)))} />
+                  </label>
+                  {run.unit === "object" && <label className="coverage-context-toggle">
+                    <input type="checkbox" data-testid="coverage-full-context" checked={fullContext} onChange={(event) => setFullContext(event.target.checked)} />
+                    {t("Original image with boxes", "原圖（含框）")}
+                  </label>}
+                  {coverageObjectMode !== "blocks" && mainGalleryRecords.length > 0 && <button type="button" className="workspace-secondary"
+                    data-testid="coverage-add-main-to-curation" onClick={() => void curateMainGallery()}
+                    disabled={addingMainToCuration || projectionBusy || sparsityBusy || candidateBusy || candidateViewBusy}>
+                    {addingMainToCuration ? t("Adding…", "正在加入…")
+                      : t(`Add ${mainGalleryRecords.length} to curation`, `加入 ${mainGalleryRecords.length} 筆至清單`)}
+                  </button>}
+                </div>
               </div>
-              {selectedRecords.length ? (
+              {mainGalleryRecords.length > 0 ? (
                 <div className="coverage-gallery">
-                  {selectedRecords.map((record) => (
-                    <article className="coverage-image-card" key={record.index} data-testid="coverage-selected-image" data-index={record.index}>
+                  {mainGalleryRecords.map(({ record, score }) => (
+                    <article className="coverage-image-card" key={record.index} data-index={record.index}
+                      data-testid={hasSelectedRecords ? "coverage-selected-image" : "coverage-sparse-image"}>
                       <img src={api.coverageThumbnailUrl(run.run_id, record.index, fullContext)} alt={record.filename} loading="lazy" />
                       <strong>{record.filename}</strong>
                       <CoverageClassBadge colors={classColors} label={record.label} />
-                      <small>{record.split}</small>
-                      {record.obj_index != null && <small>{t(`Object ${record.obj_index + 1} · short side ${record.short_px ?? "?"} px`,
+                      {hasSelectedRecords && <small>{record.split}</small>}
+                      {hasSelectedRecords && record.obj_index != null && <small>{t(`Object ${record.obj_index + 1} · short side ${record.short_px ?? "?"} px`,
                         `物件 ${record.obj_index + 1} · 短邊 ${record.short_px ?? "?"} px`)}</small>}
+                      <small>{t("Sparsity", "稀疏度")} {score.toFixed(3)}</small>
                     </article>
                   ))}
                 </div>
-              ) : <p className="coverage-empty-selection">{t("Click a point or drag a box on the map to view its images.", "在散點圖點選或框選即可檢視影像。")}</p>}
+              ) : <p className="coverage-empty-selection">{t("There are no images to display.", "目前沒有可顯示的影像。")}</p>}
             </section>
-            {!selectedRecords.length && sparseExamples.length > 0 && <section className="coverage-selection" aria-labelledby="coverage-sparse-examples">
-              <div className="coverage-selection-heading">
-                <h3 id="coverage-sparse-examples">{t("Main dataset: sparsest examples", "主資料 · 最稀疏盲區（由稀到密）")}</h3>
-                <label className="coverage-block-add-count">{t("Images", "張數")}
-                  <input type="number" min={3} max={60} value={galleryLimit} onChange={(event) => setGalleryLimit(Math.max(3, Math.min(60, event.target.valueAsNumber || 3)))} />
-                </label>
-              </div>
-              <div className="coverage-gallery">
-                {sparseExamples.map(({ record, score }) => <article key={record.index} className="coverage-image-card" data-testid="coverage-sparse-image">
-                  <img src={api.coverageThumbnailUrl(run.run_id, record.index, fullContext)} alt={record.filename} loading="lazy" />
-                  <strong>{record.filename}</strong>
-                  <CoverageClassBadge colors={classColors} label={record.label} />
-                  <small>{t("Sparsity", "稀疏度")} {score.toFixed(3)}</small>
-                </article>)}
-              </div>
-            </section>}
             {coverageObjectMode !== "blocks" && <details className="coverage-details coverage-root-causes" data-testid="coverage-root-causes">
               <summary>{t("Root causes: Would collecting more data help? (H1–H5)", "根因：這些稀疏區補資料有沒有用？（H1–H5 誠實閘）")}</summary>
               <label className="field-label" htmlFor="coverage-s1-consistency">{t("S1 human consistency (quiz or gauge study)", "S1 此概念的人類一致性（來自組考卷／gauge study）")}</label>

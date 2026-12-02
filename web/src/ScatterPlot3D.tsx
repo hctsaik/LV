@@ -4,6 +4,8 @@ import type { Data, Layout, PlotMouseEvent } from "plotly.js";
 import type { CoverageCandidatePoint, EmbeddingPoint, KMeansCenter, LabelDisagreementView } from "./api";
 import ChartPointControls from "./ChartPointControls";
 import PlotCameraControls, { usePlotCamera } from "./PlotCameraControls";
+import { plotlyToolbar } from "./plotlyToolbar";
+import { useUiLanguage } from "./UiLanguage";
 import { disagreementColorscale, splitSymbol, streamlitTurboColorscale, visibleDisagreementPairs } from "./visualizeChartPresentation";
 import { coverageCandidateColor, coverageCandidateLabel, unknownCoverageClassColor, type CoveragePlotPresentation } from "./coverageChartPresentation";
 
@@ -52,6 +54,7 @@ export default function ScatterPlot3D({
   visualizeDisagreement?: LabelDisagreementView;
   coveragePresentation?: CoveragePlotPresentation;
 }) {
+  const { language } = useUiLanguage();
   const defaultEye = visualizeClassColors ? visualizeEye : standardEye;
   const { plot, setPlot, camera, onRelayout } = usePlotCamera(viewKey, defaultEye);
   const colors = coveragePresentation?.colors ?? visualizeClassColors ?? colorMap(points, labelColors);
@@ -217,7 +220,7 @@ export default function ScatterPlot3D({
       <Plot
         data={data}
         layout={layout}
-        config={{ responsive: true, displaylogo: false, scrollZoom: true }}
+        config={{ ...plotlyToolbar[language], scrollZoom: true }}
         useResizeHandler
         style={{ width: "100%", height: chartHeight }}
         onInitialized={(_, graph) => setPlot(graph)}

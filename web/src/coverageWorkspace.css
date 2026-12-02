@@ -116,6 +116,8 @@
 .coverage-block-add-count, .coverage-context-toggle { display: inline-flex; align-items: center; gap: 7px; }
 .coverage-block-add-count input { width: 65px; }
 .coverage-context-toggle { font-size: 13px; }
+.coverage-main-gallery-heading,
+.coverage-main-gallery-heading .coverage-main-gallery-actions { flex-wrap: wrap; align-items: center; }
 .coverage-start .workspace-secondary { margin-inline-start: 8px; }
 .coverage-setup-intro { display: none; margin: 6px 0 0; color: var(--lv-muted); font-size: 13px; line-height: 1.45; }
 .coverage-workspace .control-section { margin-top: 19px; padding-top: 16px; }

@@ -4,6 +4,7 @@ import Plotly from "plotly.js-dist-min";
 import type { Data, Layout, PlotMouseEvent, PlotSelectionEvent } from "plotly.js";
 import type { CoverageCandidatePoint, EmbeddingPoint, LabelDisagreementView } from "./api";
 import ChartPointControls from "./ChartPointControls";
+import { plotlyToolbar } from "./plotlyToolbar";
 import { coverageCandidateColor, coverageCandidateLabel, unknownCoverageClassColor, type CoveragePlotPresentation } from "./coverageChartPresentation";
 import { disagreementColorscale, streamlitTurboColorscale } from "./visualizeChartPresentation";
 import { useUiLanguage } from "./UiLanguage";
@@ -25,7 +26,6 @@ export default function ScatterPlot2D({
   candidatePoints = [],
   selectedCandidateIndices = [],
   onToggleCandidateSelection,
-  onAddCandidateSelection,
   viewKey,
   testIdPrefix = "embedding",
   colorValues,
@@ -39,11 +39,10 @@ export default function ScatterPlot2D({
   selectedIndices: number[];
   onToggleSelection: (index: number) => void;
   onPointerSelect?: (index: number, additive: boolean) => void;
-  onAddSelection: (indices: number[]) => void;
+  onAddSelection: (indices: number[], candidateIndices: number[]) => void;
   candidatePoints?: CoverageCandidatePoint[];
   selectedCandidateIndices?: number[];
   onToggleCandidateSelection?: (index: number) => void;
-  onAddCandidateSelection?: (indices: number[]) => void;
   viewKey: string;
   testIdPrefix?: string;
   colorValues?: number[];
@@ -53,7 +52,7 @@ export default function ScatterPlot2D({
   visualizeMain?: boolean;
   visualizeDisagreement?: LabelDisagreementView;
 }) {
-  const { t } = useUiLanguage();
+  const { language, t } = useUiLanguage();
   const [selectionMode, setSelectionMode] = useState<false | "select" | "lasso">(coveragePresentation ? "select" : false);
   const colors = coveragePresentation?.colors ?? classColors ?? colorMap(points, labelColors);
   const scores = visualizeDisagreement ? points.map((point) => visualizeDisagreement.scores[point.index]) : colorValues;
@@ -181,8 +180,7 @@ export default function ScatterPlot2D({
       .map((point) => point.customdata)
       .filter((custom): custom is number => typeof custom === "number")
       .filter(Number.isInteger);
-    if (mainIndices.length) onAddSelection(mainIndices);
-    if (candidateIndices.length) onAddCandidateSelection?.(candidateIndices);
+    if (mainIndices.length || candidateIndices.length) onAddSelection(mainIndices, candidateIndices);
   }
 
   return (
@@ -205,7 +203,7 @@ export default function ScatterPlot2D({
         data={data}
         layout={layout}
         config={{
-          responsive: true, displaylogo: false, scrollZoom: true, displayModeBar: true,
+          ...plotlyToolbar[language], scrollZoom: true, displayModeBar: true,
           ...(coveragePresentation || testIdPrefix === "block" ? { modeBarButtonsToRemove: ["select2d", "lasso2d"] } : {}),
         }}
         useResizeHandler

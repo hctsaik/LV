@@ -2257,6 +2257,11 @@ export const api = {
     "/api/v1/coverage/runs/" + encodeURIComponent(runId) + "/candidates/curation",
     { method: "POST", body: JSON.stringify({ indices, source, scores, block_view_id }) },
   ),
+  addCoverageMainToCuration: (runId: string, indices: number[], scores: Record<number, number>) =>
+    request<AddCurationResponse>(`/api/v1/coverage/runs/${encodeURIComponent(runId)}/curation/items`, {
+      method: "POST",
+      body: JSON.stringify({ indices, scores }),
+    }),
   coverageRun: (runId: string) => request<CoverageRun>(
     "/api/v1/coverage/runs/" + encodeURIComponent(runId),
   ),

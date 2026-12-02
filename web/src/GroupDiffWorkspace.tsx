@@ -1,10 +1,27 @@
-import { useEffect, useMemo, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import createPlotlyComponent from "react-plotly.js/factory";
+import Plotly from "plotly.js-dist-min";
+import type { Config, Data, Layout } from "plotly.js";
 import { api, type GroupDiffPca, type GroupDiffRegion, type GroupDiffRun, type JobStatus, type ModelOption } from "./api";
 import { LocalFolderInput } from "./AnomalyFolderFields";
+import { plotlyToolbar } from "./plotlyToolbar";
 import { useUiLanguage } from "./UiLanguage";
 import "./comparisonCharts.css";
 
 type Side = "good" | "bad";
+
+const Plot = createPlotlyComponent(Plotly);
+const pcaPlotConfig: Partial<Config> = {
+  ...plotlyToolbar.en,
+  responsive: false,
+  displayModeBar: true,
+  modeBarButtonsToRemove: ["select2d", "lasso2d"],
+};
+const chinesePcaPlotConfig: Partial<Config> = {
+  ...pcaPlotConfig,
+  ...plotlyToolbar["zh-Hant"],
+  responsive: false,
+};
 
 function FolderList({
   side, title, folders, draft, setDraft, add, remove, choose, disabled,
@@ -40,47 +57,88 @@ function GroupPca({ pca }: { pca: GroupDiffPca }) {
   const { language, t } = useUiLanguage();
   const good = t("Good", "良品");
   const bad = t("Bad", "不良品");
-  const all = [...pca.xy_good, ...pca.xy_bad];
-  if (!all.length) return <p className="field-note">PCA 沒有可繪製的樣本。</p>;
-  const xs = all.map((point) => point[0]);
-  const ys = all.map((point) => point[1]);
-  const xMin = Math.min(...xs), xMax = Math.max(...xs), yMin = Math.min(...ys), yMax = Math.max(...ys);
-  const xPad = (xMax - xMin || 1) * 0.08, yPad = (yMax - yMin || 1) * 0.08;
-  const xSpan = xMax - xMin + 2 * xPad, ySpan = yMax - yMin + 2 * yPad;
-  const left = 66, right = 638, top = 24, bottom = 324;
-  const xLabel = `PC1（${(pca.evr[0] * 100).toFixed(0)}%）`;
-  const yLabel = `PC2（${(pca.evr[1] * 100).toFixed(0)}%）`;
-  const format = new Intl.NumberFormat(language === "zh-Hant" ? "zh-TW" : "en-US", { maximumSignificantDigits: 3 });
-  const ticks = Array.from({ length: 5 }, (_, index) => index / 4);
-  const at = (point: number[]) => ({
-    x: left + ((point[0] - xMin + xPad) / xSpan) * (right - left),
-    y: bottom - ((point[1] - yMin + yPad) / ySpan) * (bottom - top),
-  });
-  return <figure className="groupdiff-pca" data-testid="groupdiff-pca">
-    <ul className="comparison-chart-legend" aria-label="PCA 圖例">
-      <li><i className="groupdiff-pca-key-good" data-symbol="circle" aria-hidden="true" />{good}</li>
-      <li><i className="groupdiff-pca-key-bad" data-symbol="square" aria-hidden="true" />{bad}</li>
-    </ul>
-    <svg className="comparison-chart" viewBox="0 0 660 380" role="img" aria-label={good + "／" + bad + " 非監督式 PCA：" + xLabel + "、" + yLabel}>
-      <g aria-hidden="true">
-        {ticks.map((step) => {
-          const x = left + step * (right - left), y = bottom - step * (bottom - top);
-          return <g key={step}>
-            <line className="comparison-chart-grid" x1={x} y1={top} x2={x} y2={bottom} />
-            <line className="comparison-chart-grid" x1={left} y1={y} x2={right} y2={y} />
-            <text className="comparison-chart-tick" x={x} y={bottom + 19} textAnchor="middle">{format.format(xMin - xPad + step * xSpan)}</text>
-            <text className="comparison-chart-tick" x={left - 8} y={y} dominantBaseline="middle" textAnchor="end">{format.format(yMin - yPad + step * ySpan)}</text>
-          </g>;
-        })}
-        <path className="comparison-chart-axis" d={`M ${left} ${top} V ${bottom} H ${right}`} />
-      </g>
-      <text className="comparison-chart-label" x={(left + right) / 2} y="371" textAnchor="middle">{xLabel}</text>
-      <text className="comparison-chart-label" transform={`translate(16 ${(top + bottom) / 2}) rotate(-90)`} textAnchor="middle">{yLabel}</text>
-      {pca.xy_good.map((point, index) => { const pos = at(point); return <circle key={`g-${index}`} cx={pos.x} cy={pos.y} r="5" className="groupdiff-pca-good"><title>{good} {index + 1}</title></circle>; })}
-      {pca.xy_bad.map((point, index) => { const pos = at(point); return <rect key={`b-${index}`} x={pos.x - 4.5} y={pos.y - 4.5} width="9" height="9" rx="1" className="groupdiff-pca-bad"><title>{bad} {index + 1}</title></rect>; })}
-    </svg>
-    <figcaption className="comparison-chart-caption">PCA 軸以兩組的影像特徵計算。括號內是各軸可解釋的變異比例。兩群若重疊，應更保守解讀局部差異。</figcaption>
-  </figure>;
+  const figure = useRef<HTMLElement>(null);
+  const expandButton = useRef<HTMLButtonElement>(null);
+  const plotContainer = useRef<HTMLDivElement>(null);
+  const plot = useRef<HTMLElement | null>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [plotSize, setPlotSize] = useState({ width: 0, height: 380 });
+  const xLabel = `PC1 (${(pca.evr[0] * 100).toFixed(0)}%)`;
+  const yLabel = `PC2 (${(pca.evr[1] * 100).toFixed(0)}%)`;
+  useEffect(() => {
+    const container = plotContainer.current;
+    const chart = figure.current;
+    if (!container || !chart) return;
+    const updateExpanded = () => {
+      const open = chart.matches(":popover-open");
+      if (!open) chart.removeAttribute("popover");
+      setExpanded(open);
+      expandButton.current?.focus({ preventScroll: true });
+    };
+    chart.addEventListener("toggle", updateExpanded);
+    const observer = new ResizeObserver(([entry]) => {
+      const width = Math.round(entry.contentRect.width);
+      const height = Math.round(entry.contentRect.height);
+      if (width > 0 && height > 0) {
+        const graph = plot.current;
+        if (graph) {
+          // Update the existing graph so expanding or resizing keeps the current zoom and legend.
+          void Plotly.relayout(graph, { width, height });
+        } else {
+          setPlotSize((current) => current.width === width && current.height === height ? current : { width, height });
+        }
+      }
+    });
+    observer.observe(container);
+    return () => {
+      observer.disconnect();
+      chart.removeEventListener("toggle", updateExpanded);
+    };
+  }, []);
+  const data = useMemo<Data[]>(() => [{
+    type: "scatter", mode: "markers", name: good,
+    x: pca.xy_good.map(([x]) => x), y: pca.xy_good.map(([, y]) => y),
+    marker: { color: "#2b8a3e", size: 7, symbol: "circle" },
+  }, {
+    type: "scatter", mode: "markers", name: bad,
+    x: pca.xy_bad.map(([x]) => x), y: pca.xy_bad.map(([, y]) => y),
+    marker: { color: "#c92a2a", size: 7, symbol: "square" },
+  }], [pca, good, bad]);
+  const layout = useMemo<Partial<Layout>>(() => ({
+    ...plotSize, dragmode: "zoom", uirevision: "groupdiff-pca",
+    margin: { l: 55, r: 16, t: 34, b: 87 },
+    xaxis: { title: { text: xLabel }, gridcolor: "#e4eaf2" },
+    yaxis: { title: { text: yLabel }, gridcolor: "#e4eaf2" },
+    legend: { orientation: "h", x: 0.5, xanchor: "center", y: -0.2, yanchor: "top" },
+  }), [plotSize, xLabel, yLabel]);
+
+  function toggleExpanded() {
+    const chart = figure.current;
+    if (!chart) return;
+    if (chart.matches(":popover-open")) {
+      chart.hidePopover();
+    } else {
+      chart.setAttribute("popover", "auto");
+      chart.showPopover();
+    }
+  }
+
+  if (!pca.xy_good.length && !pca.xy_bad.length) return <p className="field-note">PCA 沒有可繪製的樣本。</p>;
+  return (
+    <figure ref={figure} className="groupdiff-pca" data-testid="groupdiff-pca"
+      aria-label={t("Good and bad samples in unsupervised PCA", "良品與不良品的非監督式 PCA")}>
+      <div className="groupdiff-pca-toolbar">
+        <button ref={expandButton} type="button" className="secondary-action" onClick={toggleExpanded} aria-expanded={expanded}>
+          {expanded ? t("Exit full screen", "離開全螢幕") : t("Full screen", "全螢幕")}
+        </button>
+      </div>
+      <div ref={plotContainer} className="groupdiff-pca-plot">
+        {plotSize.width > 0 && <Plot data={data} layout={layout} config={language === "zh-Hant" ? chinesePcaPlotConfig : pcaPlotConfig}
+          onInitialized={(_, graph) => { plot.current = graph; }} />}
+      </div>
+      <figcaption className="comparison-chart-caption">PCA 軸以兩組的影像特徵計算。括號內是各軸可解釋的變異比例。兩群若重疊，應更保守解讀局部差異。</figcaption>
+    </figure>
+  );
 }
 
 function RegionGallery({ runId, region, side }: { runId: string; region: GroupDiffRegion; side: Side }) {
@@ -335,7 +393,7 @@ export default function GroupDiffWorkspace({
             <div className="groupdiff-region-grid"><RegionGallery runId={run.run_id} region={selectedRegion} side="good" /><RegionGallery runId={run.run_id} region={selectedRegion} side="bad" /></div>
           </section> : run.verdict && <div className="alert alert-info">統計顯著，但沒有連通區域超過門檻。可查看上方熱圖。</div>}
           <details className="groupdiff-pca-card"><summary>整體旁證（PCA，非監督）</summary>
-            {pca ? <GroupPca pca={pca} /> : <p className="field-note" role="status">{loadingPca ? "正在計算 PCA 旁證…" : "目前無法繪製 PCA 旁證。"}</p>}
+            {pca ? <GroupPca key={run.run_id} pca={pca} /> : <p className="field-note" role="status">{loadingPca ? "正在計算 PCA 旁證…" : "目前無法繪製 PCA 旁證。"}</p>}
           </details>
           <section className="drift-card groupdiff-export-card">
             <div className="section-heading"><h2>匯出差異報告</h2></div>

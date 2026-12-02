@@ -989,6 +989,10 @@ class AddCurationRequest(BaseModel):
     reason: str = Field(default="", max_length=2000)
 
 
+class AddCoverageMainCurationRequest(AddCurationRequest):
+    source: Literal["sparse"] = "sparse"
+
+
 class AddAnomalyCurationRequest(BaseModel):
     expected_revision: int = Field(ge=1)
     indices: Annotated[list[int], Field(min_length=1, max_length=10000)] | Literal["all_bad"]
@@ -9254,10 +9258,9 @@ def create_app(
             "journal_recorded": journal_recorded,
         }
 
-    @app.post("/api/v1/runs/{run_id}/curation/items", status_code=201)
-    def add_run_records_to_curation(run_id: str, request: AddCurationRequest) -> dict:
+    def add_records_to_curation(runs: dict[str, dict], run_id: str, request: AddCurationRequest) -> dict:
         with app.state.lock:
-            run = app.state.runs.get(run_id)
+            run = runs.get(run_id)
             if run is None:
                 raise HTTPException(status_code=404, detail="Run not found")
             records = run.get("records", [])
@@ -9327,6 +9330,14 @@ def create_app(
             "items": [public_curation_item(item) for item in items],
             "total": len(items),
         }
+
+    @app.post("/api/v1/runs/{run_id}/curation/items", status_code=201)
+    def add_run_records_to_curation(run_id: str, request: AddCurationRequest) -> dict:
+        return add_records_to_curation(app.state.runs, run_id, request)
+
+    @app.post("/api/v1/coverage/runs/{run_id}/curation/items", status_code=201)
+    def add_coverage_records_to_curation(run_id: str, request: AddCoverageMainCurationRequest) -> dict:
+        return add_records_to_curation(app.state.coverage_runs, run_id, request)
 
     @app.patch("/api/v1/curation/items/reason")
     def set_curation_reason(request: SetCurationReasonRequest) -> dict:

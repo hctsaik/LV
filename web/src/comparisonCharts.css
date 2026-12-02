@@ -103,14 +103,6 @@
   line-height: 1.45;
 }
 
-.groupdiff-pca-key-good {
-  background: #2b8a3e;
-}
-
-.groupdiff-pca-key-bad {
-  background: #c92a2a;
-}
-
 .comparison-workspace-layer[hidden] {
   display: none;
 }

@@ -2360,7 +2360,7 @@ def test_lv_web_01_view_01_selected_gallery_navigation_and_yolo_overlay(
 def test_lv_web_03_img_01_visible_coverage_projection_box_selection_and_clear(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
-    """Coverage runs independently, colors classes, switches projection and reads selected images back."""
+    """Coverage runs independently, inspects selected images, and curates the visible gallery."""
     if not (ROOT / "web" / "dist" / "index.html").is_file():
         pytest.skip("build the web workspace with npm run build before running this E2E")
 
@@ -2448,15 +2448,34 @@ def test_lv_web_03_img_01_visible_coverage_projection_box_selection_and_clear(
             expect(page.get_by_test_id("coverage-class-legend-item")).to_have_count(0)
             page.locator("input[name='coverage-color-mode'][value='class']").check()
 
+            gallery_limit = page.get_by_label("Thumbnail limit")
+            sparse_gallery = page.get_by_test_id("coverage-sparse-image")
+            main_cart = page.get_by_test_id("coverage-add-main-to-curation")
+            expect(gallery_limit).to_have_value("12")
+            expect(sparse_gallery).to_have_count(4)
+            gallery_limit.fill("3")
+            expect(sparse_gallery).to_have_count(3)
             page.get_by_test_id("coverage-selection-mode-box").click()
             plot = page.locator("[data-testid='coverage-plot'] .js-plotly-plot")
             _drag_plot_surface(page, plot)
-            expect(page.get_by_test_id("coverage-selected-count")).not_to_have_text("0 selected")
-            expect(page.get_by_test_id("coverage-selected-image")).not_to_have_count(0)
-            selected = page.get_by_test_id("coverage-selected-image").first
+            expect(page.get_by_test_id("coverage-selected-count")).to_have_text("4 selected")
+            selected_gallery = page.get_by_test_id("coverage-selected-image")
+            expect(selected_gallery).to_have_count(3)
+            selected = selected_gallery.first
             thumbnail_src = selected.locator("img").get_attribute("src")
             assert thumbnail_src
             assert page.request.get(base_url + thumbnail_src).status == 200
+            coverage_url = base_url + thumbnail_src.split("/images/", 1)[0]
+            run_scores = page.request.get(coverage_url).json()["sparsity"]
+            selected_indices = [int(card.get_attribute("data-index")) for card in selected_gallery.all()]
+            expect(main_cart).to_have_text("Add 3 to curation")
+            with page.expect_response(lambda response: response.url == coverage_url + "/curation/items"
+                                      and response.request.method == "POST" and response.ok) as selected_saved:
+                main_cart.click()
+            selected_items = selected_saved.value.json()["items"]
+            assert {item["index"] for item in selected_items} == set(selected_indices)
+            assert all(item["source"] == "sparse" and item["level"] == "image"
+                       and item["score"] == pytest.approx(run_scores[item["index"]]) for item in selected_items)
 
             with page.expect_response(lambda response: "/coverage/runs/" in response.url
                                       and response.url.endswith("/projections")
@@ -2535,6 +2554,22 @@ def test_lv_web_03_img_01_visible_coverage_projection_box_selection_and_clear(
             expect(page.get_by_test_id("coverage-selected-count")).to_have_text("0 selected")
             expect(page.get_by_test_id("coverage-selected-image")).to_have_count(0)
             assert page.get_by_test_id("coverage-clear-selection").is_disabled()
+            expect(sparse_gallery).to_have_count(3)
+            ranked_scores = page.request.get(coverage_url).json()["sparsity"]
+            ranked_indices = [int(card.get_attribute("data-index")) for card in sparse_gallery.all()]
+            assert ranked_indices == np.argsort(ranked_scores)[::-1][:3].tolist()
+            expect(main_cart).to_have_text("Add 3 to curation")
+            with page.expect_response(lambda response: response.url == coverage_url + "/curation/items"
+                                      and response.request.method == "POST" and response.ok) as ranked_saved:
+                main_cart.click()
+            ranked_request = ranked_saved.value.request.post_data_json
+            assert ranked_request["indices"] == ranked_indices
+            assert ranked_request["scores"] == pytest.approx({str(index): ranked_scores[index] for index in ranked_indices})
+            curated_indices = set(selected_indices) | set(ranked_indices)
+            expect(page.get_by_role("status").filter(has_text="main dataset record(s) to curation")).to_be_visible()
+            page.get_by_role("button", name=re.compile(r"^Curation\b")).click()
+            expect(page.get_by_test_id("curation-item")).to_have_count(len(curated_indices))
+            page.get_by_role("button", name="Coverage", exact=True).click()
             expect(page.get_by_text("Top 20% sparsity candidates")).to_be_visible()
             page.get_by_test_id("coverage-root-causes").locator("summary").click()
             page.get_by_test_id("coverage-root-run").click()
@@ -3171,6 +3206,16 @@ def test_lv_web_03_obj_01_visible_object_coverage_filters_blocks_and_crop_readba
             expect(image).to_have_js_property("naturalWidth", 64)
             page.get_by_test_id("coverage-full-context").uncheck()
             expect(image).to_have_attribute("src", thumbnail_src)
+            coverage_url = base_url + thumbnail_src.split("/images/", 1)[0]
+            with page.expect_response(lambda response: response.url == coverage_url + "/curation/items"
+                                      and response.request.method == "POST" and response.ok) as object_saved:
+                page.get_by_test_id("coverage-add-main-to-curation").click()
+            [curated_object] = object_saved.value.json()["items"]
+            source_record = page.request.get(coverage_url).json()["records"][curated_object["index"]]
+            assert curated_object["source"] == "sparse" and curated_object["level"] == "object"
+            assert curated_object["index"] == int(selected.get_attribute("data-index"))
+            assert curated_object["obj_index"] == source_record["obj_index"]
+            assert curated_object["bbox"] == source_record["bbox"]
             page.get_by_test_id("coverage-toggle-setup").click()
             page.get_by_test_id("coverage-object-mode").select_option("blocks")
             expect(page.get_by_test_id("coverage-method")).to_have_value("pca")
@@ -3603,6 +3648,70 @@ def test_lv_web_03_ref_01_visible_candidate_pool_reference_and_curation_journey(
             page.get_by_test_id("coverage-top-n").fill("3")
 
             pool_point = page.get_by_test_id("coverage-candidate-point")
+            main_count = page.get_by_test_id("coverage-selected-count")
+            candidate_count = page.get_by_test_id("coverage-selected-candidate-count")
+            clear_map = page.get_by_test_id("coverage-clear-selection")
+            pool_point.nth(0).press("Enter")
+            expect(clear_map).to_have_text("Clear selection (1)")
+            page.get_by_test_id("coverage-point").first.press("Enter")
+            expect(clear_map).to_have_text("Clear selection (2)")
+            clear_map.click()
+            expect(main_count).to_have_text("0 selected")
+            expect(candidate_count).to_have_text("0 selected")
+
+            joint_plot = page.locator("[data-testid='coverage-plot'] .js-plotly-plot")
+            surface = joint_plot.locator(".nsewdrag").first
+
+            def draw_plot_selection(*, group=None, lasso=False):
+                surface.scroll_into_view_if_needed()
+                positions = joint_plot.evaluate("""plot => {
+                    const frame = plot.getBoundingClientRect();
+                    const { xaxis, yaxis } = plot._fullLayout;
+                    return plot.data.flatMap((trace, group) => trace.x.map((x, i) => ({
+                        group, x: frame.left + xaxis._offset + xaxis.d2p(x),
+                        y: frame.top + yaxis._offset + yaxis.d2p(trace.y[i]),
+                    })));
+                }""")
+                bounds = surface.bounding_box()
+                assert bounds is not None
+                corners = [(bounds["x"] + x, bounds["y"] + y)
+                           for x in (18, bounds["width"] - 18) for y in (18, bounds["height"] - 18)]
+                targets = corners if group is None else [(point["x"], point["y"]) for point in positions if point["group"] == group]
+
+                def clearance(target):
+                    x, y = target
+                    distances = [max(abs(point["x"] - x), abs(point["y"] - y)) for point in positions
+                                 if (point["x"], point["y"]) != target]
+                    return min(distances)
+
+                x, y = target = max(targets, key=clearance)
+                assert clearance(target) > 12
+                assert sum((point["x"], point["y"]) == target for point in positions) == (0 if group is None else 1)
+                left, right, top, bottom = x - 10, x + 10, y - 10, y + 10
+                path = [(right, top), (right, bottom), (left, bottom), (left, top)] if lasso else [(right, bottom)]
+                page.mouse.move(left, top)
+                page.mouse.down()
+                for end_x, end_y in path:
+                    page.mouse.move(end_x, end_y, steps=8)
+                page.mouse.up()
+
+            pool_point.nth(0).press("Enter")
+            page.get_by_test_id("coverage-selection-mode-box").click()
+            draw_plot_selection(group=0)
+            expect(main_count).to_have_text("1 selected")
+            expect(candidate_count).to_have_text("0 selected")
+            page.get_by_test_id("coverage-selection-mode-lasso").click()
+            draw_plot_selection(group=1, lasso=True)
+            expect(main_count).to_have_text("0 selected")
+            expect(candidate_count).to_have_text("1 selected")
+            expect(clear_map).to_have_text("Clear selection (1)")
+            page.get_by_test_id("coverage-selection-mode-box").click()
+            draw_plot_selection()
+            expect(candidate_count).to_have_text("1 selected")
+            clear_map.click()
+            expect(candidate_count).to_have_text("0 selected")
+            expect(clear_map).to_be_disabled()
+
             pool_point.nth(0).focus()
             pool_point.nth(0).press("Enter")
             expect(page.get_by_test_id("coverage-selected-candidate-count")).to_have_text("1 selected")

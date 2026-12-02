@@ -236,8 +236,67 @@ def test_lv_web_08_diff_01_visible_signal_null_heatmap_regions_and_export(tmp_pa
             assert page.locator(".groupdiff-heat-images").evaluate(
                 "element => getComputedStyle(element).getPropertyValue('--groupdiff-width').trim()"
             ) == "660px"
-            page.get_by_text("整體旁證（PCA，非監督）", exact=True).click()
-            expect(page.get_by_test_id("groupdiff-pca")).to_be_visible()
+            pca_fold = page.get_by_text("整體旁證（PCA，非監督）", exact=True)
+            pca = page.get_by_test_id("groupdiff-pca")
+            expect(pca).to_be_hidden()
+            pca_fold.click()
+            graph = pca.locator(".js-plotly-plot")
+            expect(graph.get_by_text(re.compile(r"^PC1 \(\d+%\)$"))).to_be_visible()
+            expect(graph.get_by_text(re.compile(r"^PC2 \(\d+%\)$"))).to_be_visible()
+            expect(graph.get_by_role("button", name="Share chart...")).to_have_count(0)
+            initial_range = graph.evaluate("plot => [...plot._fullLayout.xaxis.range]")
+            graph.get_by_role("button", name="Zoom in", exact=True).press("Enter")
+            zoomed_range = graph.evaluate("plot => [...plot._fullLayout.xaxis.range]")
+            assert initial_range[0] < zoomed_range[0] < zoomed_range[1] < initial_range[1]
+            graph.get_by_role("button", name="Pan", exact=True).click()
+            drag_area = graph.locator(".nsewdrag")
+            drag_area.scroll_into_view_if_needed()
+            bounds = drag_area.bounding_box()
+            x = bounds["x"] + bounds["width"] / 2
+            y = bounds["y"] + bounds["height"] / 2
+            page.mouse.move(x, y)
+            page.mouse.down()
+            page.mouse.move(x + 45, y + 30, steps=8)
+            page.mouse.up()
+            panned_range = graph.evaluate("plot => [...plot._fullLayout.xaxis.range]")
+            assert panned_range[0] < zoomed_range[0]
+            assert panned_range[1] - panned_range[0] == pytest.approx(zoomed_range[1] - zoomed_range[0])
+            graph.get_by_role("button", name="Reset axes", exact=True).press("Enter")
+            assert graph.evaluate("plot => plot._fullLayout.xaxis.range") == pytest.approx(initial_range)
+
+            good_trace = graph.locator(".traces").filter(has_text=re.compile(r"^Good$")).locator(".legendtoggle")
+            bad_trace = graph.locator(".traces").filter(has_text=re.compile(r"^Bad$")).locator(".legendtoggle")
+            graph_element = graph.element_handle()
+            good_trace.click()
+            page.wait_for_function("plot => plot._fullData[0].visible === 'legendonly'", arg=graph_element)
+            good_trace.click()
+            page.wait_for_function("plot => plot._fullData[0].visible === true", arg=graph_element)
+            bad_trace.dblclick()
+            page.wait_for_function("plot => plot._fullData[0].visible === 'legendonly' && plot._fullData[1].visible === true", arg=graph_element)
+            bad_trace.dblclick()
+            page.wait_for_function("plot => plot._fullData[0].visible === true", arg=graph_element)
+            assert graph.evaluate("plot => plot._fullData.map(trace => trace.visible)") == [True, True]
+
+            page.get_by_label("Interface language").select_option("zh-Hant")
+            expect(graph.get_by_text("良品", exact=True)).to_be_visible()
+            graph.get_by_role("button", name="放大", exact=True).press("Enter")
+            before_fullscreen = graph.evaluate("plot => [...plot._fullLayout.xaxis.range]")
+            size = graph.evaluate("plot => [plot._fullLayout.width, plot._fullLayout.height]")
+            fullscreen = pca.get_by_role("button", name="全螢幕", exact=True)
+            fullscreen.press("Enter")
+            expect(pca.get_by_role("button", name="離開全螢幕", exact=True)).to_be_focused()
+            page.wait_for_function("plot => plot._fullLayout.height > 380", arg=graph_element)
+            assert graph.evaluate("plot => plot._fullLayout.xaxis.range") == pytest.approx(before_fullscreen)
+            page.keyboard.press("Escape")
+            expect(fullscreen).to_be_focused()
+            page.wait_for_function("plot => plot._fullLayout.height === 380", arg=graph_element)
+            assert graph.evaluate("plot => [plot._fullLayout.width, plot._fullLayout.height]") == size
+            assert graph.evaluate("plot => plot._fullLayout.xaxis.range") == pytest.approx(before_fullscreen)
+            expect(graph.get_by_role("button", name="重設座標軸", exact=True)).to_be_visible()
+            with page.expect_download() as plot_download:
+                graph.get_by_role("button", name="下載圖表為 PNG", exact=True).click()
+            assert plot_download.value.path().read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+            page.get_by_label("介面語言").select_option("en")
 
             page.get_by_label("報告輸出資料夾").fill(str(report_dir))
             page.get_by_role("button", name="匯出報告", exact=True).click()

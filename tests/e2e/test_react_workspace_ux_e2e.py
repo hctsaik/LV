@@ -291,6 +291,8 @@ def test_previous_result_survives_failed_run_and_source_image_can_be_inspected(b
 
         page.get_by_test_id("dimension-3d").click()
         chart = page.get_by_test_id("embedding-plot-3d")
+        expect(chart.get_by_role("button", name="Orbital rotation", exact=True)).to_have_count(1)
+        expect(chart.get_by_role("button", name="Share chart...", exact=True)).to_have_count(0)
         camera = chart.get_by_role("group", name="3D camera views")
         top_view = camera.get_by_role("button", name="View C1 and C2")
         expect(top_view).to_be_enabled()
@@ -317,6 +319,7 @@ def test_previous_result_survives_failed_run_and_source_image_can_be_inspected(b
         page.wait_for_function("selector => document.querySelector(selector)?.layout.scene.camera.eye.z === 1.42", arg=plot_query)
 
         page.get_by_label("Interface language").select_option("zh-Hant")
+        expect(chart.get_by_role("button", name="環繞旋轉", exact=True)).to_have_count(1)
         localized_points = chart.get_by_role("group", name="以鍵盤選取資料點")
         localized_point = localized_points.locator("button[tabindex='0']")
         expect(localized_point).to_have_accessible_name(re.compile(r"^選取 part-\d+\.png，資料集 · 類別 surface · 資料分割 train，第 2／3 點$"))
