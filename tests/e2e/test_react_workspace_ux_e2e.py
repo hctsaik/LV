@@ -47,6 +47,10 @@ def test_traditional_chinese_tool_map_and_direct_labeling_feedback(base_url):
         expect(nav.get_by_test_id("open-anomaly-bank")).to_contain_text("瑕疵偵測")
         expect(nav.get_by_test_id("open-fewshot-samples")).to_contain_text("以樣搜樣")
         expect(nav.get_by_test_id("open-groupdiff")).to_contain_text("差異探索")
+        # LV-WEB-10-HIDDEN-01 applies to the primary toolbar and expanded tool map.
+        retired_tools = re.compile("組考卷|灰帶覆核")
+        expect(nav.get_by_role("button", name=retired_tools)).to_have_count(0)
+        expect(nav.get_by_role("link", name=retired_tools)).to_have_count(0)
         page.keyboard.press("Escape")
         nav.get_by_test_id("open-labeling-feedback").click()
         expect(page.get_by_role("heading", name="標註回饋", exact=True)).to_be_focused()
@@ -55,7 +59,13 @@ def test_traditional_chinese_tool_map_and_direct_labeling_feedback(base_url):
         expect(page.get_by_role("heading", name="Labeling feedback", exact=True)).to_be_visible()
         page.reload()
         expect(page.locator("html")).to_have_attribute("lang", "en")
-        expect(page.get_by_role("navigation", name="LV tools")).to_be_visible()
+        english_nav = page.get_by_role("navigation", name="LV tools")
+        expect(english_nav).to_be_visible()
+        english_nav.get_by_role("button", name="More tools", exact=True).click()
+        expect(english_nav.get_by_test_id("open-groupdiff")).to_be_visible()
+        retired_tools_english = re.compile(r"quiz|gr[ae]y[ -]zone", re.IGNORECASE)
+        expect(english_nav.get_by_role("button", name=retired_tools_english)).to_have_count(0)
+        expect(english_nav.get_by_role("link", name=retired_tools_english)).to_have_count(0)
         browser.close()
 
 
@@ -106,6 +116,44 @@ def test_workspace_tasks_are_visible_and_keyboard_operable(base_url, width):
         expect(more).to_have_accessible_name("More tools: Image differences")
         expect(more).to_have_attribute("aria-expanded", "false")
         expect(page.get_by_test_id("groupdiff-run")).to_be_visible()
+        browser.close()
+
+
+@pytest.mark.react_default_locale
+def test_folder_picker_failure_cancel_and_retry_follow_the_interface_language(base_url):
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        page.add_init_script("""(() => {
+            let calls = 0;
+            window.cimHost = { chooseFile: async () => {
+                calls += 1;
+                if (calls === 1) return { canceled: true, code: 'FOLDER_GRANT_REJECTED', error: 'NativeApp rejected the permission.' };
+                if (calls === 2) return { canceled: true };
+                if (calls === 3) return { grant_id: 'qa-live-folder', display_name: '已授權資料集' };
+                throw new Error('choose_folder requires the requesting App ID and instance ID');
+            } };
+        })()""")
+        page.goto(base_url)
+        pick = page.get_by_role("button", name="從裝置選擇資料夾", exact=True)
+        folders = page.get_by_role("list", name="已加入的資料夾")
+
+        pick.click()
+        expect(page.get_by_role("alert")).to_have_text("NativeApp 無法驗證此資料夾的授權。請用「從裝置選擇資料夾」重新選取。")
+        expect(folders).to_have_count(0)
+        pick.click()
+        expect(page.get_by_role("alert")).to_have_count(0)
+        expect(folders).to_have_count(0)
+        pick.click()
+        expect(folders).to_contain_text("已授權資料集")
+        expect(page.get_by_role("alert")).to_have_count(0)
+
+        page.get_by_role("button", name="資料分布比較", exact=True).click()
+        page.get_by_role("button", name="從裝置選擇資料夾 A", exact=True).click()
+        expect(page.get_by_role("alert")).to_have_text("NativeApp 無法授權這個資料夾，請重新選取。")
+        page.get_by_role("combobox", name="介面語言").select_option("en")
+        page.get_by_role("button", name="Choose Folder A from device", exact=True).click()
+        expect(page.get_by_role("alert")).to_have_text("NativeApp could not authorize the folder. Try selecting it again.")
         browser.close()
 
 

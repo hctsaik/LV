@@ -36,6 +36,8 @@ import {
   type RankingResult,
   type SimilarSearchResult,
   type TextSearchResult,
+  type VisualizeSetupFolder,
+  type VisualizeSetupPreferences,
   type VisualizeUnit,
   type VisualizationRun,
 } from "./api";
@@ -546,6 +548,10 @@ function loadVisualizeSetup(): VisualizeSetup {
   }
 }
 
+function setupFolder(selection: string): VisualizeSetupFolder {
+  return { name: api.folderName(selection), selection, grant_id: api.folderGrantIds([selection])[0] };
+}
+
 export default function App() {
   const { t } = useUiLanguage();
   const projectionLabel = (method: ProjectionMethod) => {
@@ -592,6 +598,12 @@ export default function App() {
   const [dimension, setDimension] = useState<2 | 3>(2);
   const [folders, setFolders] = useState<string[]>(savedSetup.folders);
   const [folderDraft, setFolderDraft] = useState(savedSetup.folderDraft);
+  const [rememberedFolderNames, setRememberedFolderNames] = useState<string[]>([]);
+  const [rememberedPredictionName, setRememberedPredictionName] = useState("");
+  const [setupStorageMode, setSetupStorageMode] = useState<"managed" | "standalone" | null>(null);
+  const setupRevision = useRef(0);
+  const setupWrite = useRef<Promise<unknown>>(Promise.resolve());
+  const setupRead = useRef(false);
   const [workerStatus, setWorkerStatus] = useState<WorkerStatus>("connecting");
   const [workerAttempt, setWorkerAttempt] = useState(0);
   const connected = workerStatus === "connected";
@@ -604,7 +616,12 @@ export default function App() {
   const [job, setJob] = useState<JobStatus | null>(null);
   const [run, setRun] = useState<VisualizationRun | null>(null);
   const [currentRunId, setCurrentRunId] = useState<string | null>(null);
-  const [lastRunSetup, setLastRunSetup] = useState<string | null>(null);
+  const [lastRunSetup, setLastRunSetup] = useState<{ key: string; folders: string[] } | null>(null);
+  const pendingVisualization = useRef<{
+    mode: "classifier" | "detector";
+    folders: string[];
+    showResult: boolean;
+  } | null>(null);
   const [plotColorBy, setPlotColorBy] = useState<"class" | "disagreement">("class");
   const [disagreementResponse, setDisagreementResponse] = useState<{ key: string; result: LabelDisagreementView | null } | null>(null);
   const [diagnosticReference, setDiagnosticReference] = useState<DiagnosticReference | null>(null);
@@ -687,23 +704,53 @@ export default function App() {
   const restoringView = useRef(false);
 
   useEffect(() => {
+    setupRevision.current += 1;
+    const generatedPrediction = predictionFolder.startsWith("lv-anomaly-predictions:");
     const setup: VisualizeSetup = {
       mode: analysisMode, unit: analysisUnit,
-      folders: folders.filter((folder) => !folder.startsWith("@nativeapp-folder:")),
-      folderDraft, classNames: classNamesDraft,
+      folders: setupStorageMode === "managed" ? [] : folders.filter((folder) => !api.folderGrantIds([folder])[0]),
+      folderDraft: setupStorageMode === "managed" ? "" : folderDraft, classNames: classNamesDraft,
       models: selectedModelIds, methods: selectedMethods,
-      predictionFolder: predictionFolder.startsWith("@nativeapp-folder:") ? "" : predictionFolder,
+      predictionFolder: (setupStorageMode === "managed" && !generatedPrediction) || api.folderGrantIds([predictionFolder])[0]
+        ? "" : predictionFolder,
       objectPolicy, umapReference: umapReferenceEnabled, classFile,
     };
     try { localStorage.setItem(visualizeSetupKey, JSON.stringify(setup)); } catch { /* storage is optional */ }
+
+    if (!setupStorageMode) return;
+    const serverFolders = folders.map(setupFolder);
+    const seen = [...serverFolders];
+    const pending = rememberedFolderNames.filter((name) => {
+      const current = seen.findIndex((folder) => folder.name === name && folder.grant_id);
+      if (current < 0) return true;
+      seen.splice(current, 1);
+      return false;
+    });
+    const predict = predictionFolder && !generatedPrediction ? setupFolder(predictionFolder) : null;
+    const pendingPrediction = predict?.grant_id || generatedPrediction ? "" : rememberedPredictionName;
+    if (pending.length !== rememberedFolderNames.length) setRememberedFolderNames(pending);
+    if (pendingPrediction !== rememberedPredictionName) setRememberedPredictionName(pendingPrediction);
+    const prefs: VisualizeSetupPreferences = {
+      mode: analysisMode, unit: analysisUnit, models: selectedModelIds, methods: selectedMethods,
+      object_policy: objectPolicy, umap_reference: umapReferenceEnabled, class_file: classFile, class_names: classNamesDraft,
+      folders: [...serverFolders, ...pending.map((name) => ({ name }))],
+      folder_draft: setup.folderDraft,
+      prediction_folder: predict ?? (pendingPrediction ? { name: pendingPrediction } : null),
+    };
+    const timer = window.setTimeout(() => {
+      setupWrite.current = setupWrite.current.then(() => api.saveVisualizeSetup(prefs)).catch(() => undefined);
+    }, 100);
+    return () => window.clearTimeout(timer);
   }, [analysisMode, analysisUnit, folders, folderDraft, classNamesDraft, selectedModelIds,
-    selectedMethods, predictionFolder, objectPolicy, umapReferenceEnabled, classFile]);
+    selectedMethods, predictionFolder, objectPolicy, umapReferenceEnabled, classFile,
+    setupStorageMode, rememberedFolderNames, rememberedPredictionName]);
 
   useEffect(() => {
     let active = true;
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 6500);
     async function connect() {
+      const revision = setupRevision.current;
       try {
         const health = await api.health(controller.signal);
         if (!active) return;
@@ -715,12 +762,36 @@ export default function App() {
           setWorkerStatus("incompatible");
           return;
         }
-        const response = await api.models(controller.signal);
+        const [response, settings] = await Promise.all([
+          api.models(controller.signal),
+          setupRead.current ? null : api.visualizeSetup(controller.signal).catch(() => null),
+        ]);
         if (!active) return;
         const available = response.items.filter((item) => item.available);
+        const restored = settings?.setup;
+        const restore = restored && setupRevision.current === revision;
+        if (restore) {
+          setAnalysisMode(restored.mode);
+          setAnalysisUnit(restored.unit);
+          setObjectPolicy(restored.object_policy);
+          setUmapReferenceEnabled(restored.umap_reference);
+          setSelectedMethods(restored.methods);
+          setClassNamesDraft(restored.class_names);
+          setClassFile(restored.class_file);
+          setFolders(restored.folders.map(api.restoreVisualizeFolder).filter(Boolean));
+          setFolderDraft(restored.folder_draft);
+          setRememberedFolderNames(restored.folders.filter((folder) => !folder.selection).map((folder) => folder.name));
+          if (restored.prediction_folder) setPredictionFolder(api.restoreVisualizeFolder(restored.prediction_folder));
+          else setPredictionFolder((current) => current.startsWith("lv-anomaly-predictions:") ? current : "");
+          setRememberedPredictionName(restored.prediction_folder && !restored.prediction_folder.selection ? restored.prediction_folder.name : "");
+        }
+        if (settings) {
+          setupRead.current = true;
+          setSetupStorageMode(settings.managed ? "managed" : "standalone");
+        }
         setModels(available);
         setSelectedModelIds((current) => {
-          const stillAvailable = current.filter((id) => available.some((item) => item.model_id === id));
+          const stillAvailable = (restore ? restored.models : current).filter((id) => available.some((item) => item.model_id === id));
           if (stillAvailable.length) return stillAvailable;
           const preferred = available.find((item) => item.model_id === "dinov2_vits14") || available[0];
           return preferred ? [preferred.model_id] : [];
@@ -1508,7 +1579,7 @@ export default function App() {
       return;
     }
     try {
-      const chosen = api.acceptFolderSelection(await window.cimHost.chooseFile());
+      const chosen = await api.chooseNativeFolders();
       chosen.forEach((path) => addFolder(path));
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : t("The folder picker failed.", "無法開啟資料夾選擇視窗。"));
@@ -1518,7 +1589,7 @@ export default function App() {
   async function choosePredictionFolder() {
     if (!window.cimHost?.chooseFile) return;
     try {
-      const paths = api.acceptFolderSelection(await window.cimHost.chooseFile());
+      const paths = await api.chooseNativeFolders();
       if (!paths.length) return;
       if (paths.length !== 1) throw new Error(t("Choose one predictions folder.", "請選擇一個預測資料夾。"));
       setPredictionFolder(paths[0]);
@@ -1545,7 +1616,9 @@ export default function App() {
       setAnalysisMode(analysisMode);
       setAnalysisUnit(analysisUnit);
       setFolders(folders);
+      setRememberedFolderNames(rememberedFolderNames);
       setFolderDraft(folderDraft);
+      setPredictionFolder(predictionFolder);
       setClassNamesDraft(classNamesDraft);
       setClassFile(classFile);
       setObjectPolicy(objectPolicy);
@@ -1578,6 +1651,7 @@ export default function App() {
     setUmapReferenceEnabled(false);
     setUmapRebuildRequested(false);
     setFolders([]);
+    setRememberedFolderNames([]);
     setFolderDraft("");
     setClassNamesDraft("");
     clearDisplayedRun();
@@ -1606,6 +1680,10 @@ export default function App() {
   }
 
   async function runAnalysis() {
+    if (rememberedFolderNames.length) {
+      setError(t("Choose the remaining folders again or remove them from the saved setup.", "請重新選取其餘資料夾，或從已儲存的設定移除它們。"));
+      return;
+    }
     const selectedFolders = [...folders];
     const draft = folderDraft.trim();
     if (draft && !selectedFolders.includes(draft)) selectedFolders.push(draft);
@@ -1637,26 +1715,31 @@ export default function App() {
         folderGrantIds: api.folderGrantIds(selectedFolders),
         ...(analysisUnit === "object" ? { objectPolicy } : {}),
       }),
+      selectedFolders,
     );
   }
 
   async function runDemoAnalysis() {
-    await executeVisualization(api.createVisualizeDemo, true);
+    await executeVisualization(api.createVisualizeDemo, [], true);
   }
 
-  async function executeVisualization(createJob: () => Promise<{ job_id: string }>, demo = false) {
+  async function executeVisualization(createJob: () => Promise<{ job_id: string }>, submittedFolders: string[], demo = false) {
     const launchFocus = document.activeElement;
+    const submission = { mode: analysisMode, folders: submittedFolders, showResult: true };
+    pendingVisualization.current = submission;
     setError("");
     setNotice("");
     setBusy(true);
     setJob(null);
     try {
       const created = await createJob();
-      setSetupOpen(false);
-      requestAnimationFrame(() => {
-        const active = document.activeElement;
-        if (active === launchFocus || active === document.body) visualizeHeading.current?.focus();
-      });
+      if (submission.showResult) {
+        setSetupOpen(false);
+        requestAnimationFrame(() => {
+          const active = document.activeElement;
+          if (active === launchFocus || active === document.body) visualizeHeading.current?.focus();
+        });
+      }
       setJob({
         job_id: created.job_id,
         state: "queued",
@@ -1676,6 +1759,7 @@ export default function App() {
         if (["completed", "failed", "cancelled"].includes(latest.state)) break;
         await pause(350);
       }
+      if (!submission.showResult) return;
       if (!latest || !["completed", "failed", "cancelled"].includes(latest.state)) {
         throw new Error(t("The analysis is taking too long. Cancel it and retry with a smaller dataset.", "分析等待時間過長。可取消後改用較小的資料集重試。"));
       }
@@ -1687,10 +1771,11 @@ export default function App() {
       }
       if (!latest.run_id) throw new Error(t("The worker completed without returning a run result.", "分析服務已完成，但未回傳結果。"));
       const result = await api.run(latest.run_id);
+      if (!submission.showResult) return;
       resetResultViewport();
       setRun(result);
       setCurrentRunId(latest.run_id);
-      setLastRunSetup(currentSetup);
+      setLastRunSetup({ key: currentSetup, folders: submittedFolders });
       setModeUndo(null);
       setPlotColorBy("class");
       setDisagreementResponse(null);
@@ -1698,10 +1783,14 @@ export default function App() {
       const demoNotice = demo ? t("The detector sample is ready. Your own analysis setup is still available.", "偵測範例已完成。原先的分析設定已保留。") : "";
       setNotice([demoNotice, ...result.warnings.map((warning) => t(warning, traditionalRunWarning(warning)))].filter(Boolean).join(" "));
     } catch (reason) {
-      setSetupOpen(true);
-      setError(reason instanceof Error ? reason.message : t("The analysis failed.", "分析失敗。"));
+      if (submission.showResult) {
+        setSetupOpen(true);
+        setError(reason instanceof Error ? reason.message : t("The analysis failed.", "分析失敗。"));
+      }
     } finally {
+      pendingVisualization.current = null;
       setBusy(false);
+      if (!submission.showResult) setJob(null);
     }
   }
 
@@ -1921,11 +2010,12 @@ export default function App() {
     return selectedIndices.filter((index) => !visible.has(index)).length;
   }, [selectedIndices, plottedRecords]);
   const displayingPreviousRun = Boolean(run && job?.run_id !== currentRunId);
-  const setupChanged = Boolean(run && lastRunSetup && currentSetup !== lastRunSetup);
+  const setupChanged = Boolean(run && lastRunSetup && currentSetup !== lastRunSetup.key);
   const runRequirement = workerStatus === "connecting" ? t("Waiting for the local worker.", "等待本機運算服務連線。")
     : workerStatus === "offline" ? t("Start the LV local worker, then select Retry in the header.", "請啟動 LV 本機服務，再按上方的「重試」。")
     : workerStatus === "incompatible" ? t("Start the worker that came with this version of LV, then retry.", "請啟動與此版本相符的 LV 服務後重試。")
     : !models.length ? t("A local feature model is required.", "請先安裝本機特徵模型。")
+    : rememberedFolderNames.length ? t("Choose the remaining folders again or remove them from the saved setup.", "請重新選取其餘資料夾，或從已儲存的設定移除它們。")
     : !hasFolders ? t("Add at least one image folder.", "請先加入至少一個影像資料夾。")
     : !selectedModelIds.length ? t("Select a feature model.", "請選擇特徵模型。")
     : !selectedMethods.length ? t("Select a projection method.", "請選擇投影方法。")
@@ -2276,10 +2366,28 @@ export default function App() {
           <Suspense fallback={<WorkspaceLoading title={t("Anomaly detection", "瑕疵偵測")} />}>
             <LazyAnomalyBankWorkspace models={models} connected={connected} curationCount={curationCount} onCurationCountChange={setCurationCount}
               onOpenPatchPredictions={(folder, scoredFolders: string[] = []) => {
+                const matchesScoredFolders = (checkedFolders: string[]) => checkedFolders.length === scoredFolders.length
+                  && scoredFolders.every((source) => checkedFolders.includes(source));
+                const staleRun = scoredFolders.length > 0 && analysisMode === "detector"
+                  && run && !matchesScoredFolders(lastRunSetup?.folders ?? []);
+                const pending = pendingVisualization.current;
+                const staleSubmission = scoredFolders.length > 0 && pending
+                  && (pending.mode !== "detector" || !matchesScoredFolders(pending.folders));
+                if (staleSubmission) pending.showResult = false;
+                if (staleRun) {
+                  clearDisplayedRun();
+                  setModeUndo(null);
+                }
                 changeAnalysisMode("detector");
+                if (pending && (staleRun || analysisMode !== "detector")) setJob(job);
+                if (staleRun || staleSubmission) {
+                  setError("");
+                  setNotice(t("Run analysis with the scored images to review these predictions.", "請分析剛才評分的影像，再比對這批預標。"));
+                }
                 setPredictionFolder(folder);
                 if (scoredFolders.length) {
                   setFolders(scoredFolders);
+                  setRememberedFolderNames([]);
                   setFolderDraft("");
                 }
                 navigateTo("visualize");
@@ -2614,6 +2722,14 @@ export default function App() {
                 ))}
               </ul>
             )}
+            {rememberedFolderNames.length > 0 && <div className="field-note" role="status" data-testid="visualize-reauthorize-folders">
+              <strong>{t("Choose these folders again to restore access", "請重新選擇這些資料夾以恢復存取")}</strong>
+              <ul className="folder-list">{rememberedFolderNames.map((name, index) => <li key={index}>
+                <span className="folder-chip-name">{name}</span>
+                <button type="button" aria-label={t(`Forget ${name}`, `不再記住 ${name}`)}
+                  onClick={() => setRememberedFolderNames((current) => current.filter((_, position) => position !== index))}>×</button>
+              </li>)}</ul>
+            </div>}
             <div className="field-note" id="source-folder-note">{t("Add multiple folders to map them together. Source images stay on this device.", "可加入多個資料夾一起分析，來源影像留在本機。")}</div>
             {(analysisMode === "detector" || run?.mode === "detector") && <>
               <label className="field-label field-label-spaced" htmlFor="prediction-folder">{t("Model predictions folder (optional)", "模型預測資料夾（選填）")}</label>
@@ -2629,6 +2745,12 @@ export default function App() {
               <div className="field-note">{predictionFolder.startsWith("lv-anomaly-predictions:")
                 ? t("YOLO predictions from the Anomaly patch heatmaps are ready to use.", "已載入瑕疵偵測 Patch 熱圖產生的 YOLO 預標。")
                 : t("Use YOLO prediction text files for error mining and confidence sampling.", "使用 YOLO 預測文字檔，找出模型錯誤與低信心樣本。")}</div>
+              {!predictionFolder && rememberedPredictionName && <div className="field-note" role="status" data-testid="visualize-reauthorize-predictions">
+                {t(`Choose the previous predictions folder again: ${rememberedPredictionName}`, `請重新選擇先前的模型預測資料夾 ${rememberedPredictionName}。`)}
+                <button type="button" className="workspace-secondary" onClick={() => setRememberedPredictionName("")}>
+                  {t("Forget folder", "不再記住")}
+                </button>
+              </div>}
             </>}
           </section>
 

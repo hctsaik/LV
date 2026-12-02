@@ -327,7 +327,7 @@ export default function CoverageWorkspace({
       return;
     }
     try {
-      const chosen = api.acceptFolderSelection(await window.cimHost.chooseFile());
+      const chosen = await api.chooseNativeFolders();
       chosen.forEach((path) => addFolder(path));
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : t("The folder picker failed.", "無法開啟資料夾選擇器。"));
@@ -351,7 +351,7 @@ export default function CoverageWorkspace({
       return;
     }
     try {
-      const chosen = api.acceptFolderSelection(await window.cimHost.chooseFile());
+      const chosen = await api.chooseNativeFolders();
       if (!chosen.length) return;
       chosen.forEach((path) => addCandidateFolder(path));
       if (coverageObjectMode === "scatter" && activeBlockId === null && run && !busy && !candidateBusy) {

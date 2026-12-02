@@ -726,7 +726,7 @@ export default function CompareDistributions({
       return;
     }
     try {
-      api.acceptFolderSelection(await window.cimHost.chooseFile()).forEach((path) => addChosenFolder(side, path));
+      (await api.chooseNativeFolders()).forEach((path) => addChosenFolder(side, path));
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : t("The folder picker failed.", "無法開啟資料夾選擇器。"));
     }

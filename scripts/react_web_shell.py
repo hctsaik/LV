@@ -56,6 +56,7 @@ from interaction import (
     yolo_label_path_for,
 )
 from curation_store import CurationStore, CurationStoreError, curation_item_id
+from react_visualize_setup import VisualizeSetup, VisualizeSetupStore
 from fp_case_store import FalsePositiveCaseStore, public_case
 from fp_external_models import ExternalModelRegistry, MAX_MODEL_BYTES
 from fp_external_runtime import Runtime as ExternalOnnxRuntime, compare_reference as compare_external_reference
@@ -1348,6 +1349,7 @@ def create_app(
     app.state.raw_embeddings = {}
     app.state.ranking_scores = {}
     app.state.visualize_calibration_lock = threading.Lock()
+    visualize_setup = VisualizeSetupStore()
     app.state.visualize_health_radii = {}
     app.state.text_encoders = {}
     app.state.text_vectors = {}
@@ -1448,6 +1450,19 @@ def create_app(
             "model_catalog_ready": model_catalog_ready,
             "models_available": models_available,
         }
+
+    @app.get("/api/v1/visualize/setup")
+    def get_visualize_setup() -> dict:
+        app_id = os.environ.get("NATIVEAPP_APP_ID", "").strip()
+        return {"managed": bool(app_id), "setup": visualize_setup.read(app_id, _resolve_nativeapp_folder_grant)}
+
+    @app.put("/api/v1/visualize/setup")
+    def save_visualize_setup(setup: VisualizeSetup) -> dict:
+        try:
+            visualize_setup.write(setup, managed=bool(os.environ.get("NATIVEAPP_APP_ID", "").strip()))
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail="Could not save the Visualize setup.") from exc
+        return {"saved": True}
 
     def get_fp_case(case_id: str) -> dict:
         try:
@@ -9339,7 +9354,9 @@ def create_app(
             "journal_recorded": journal_recorded,
         }
 
-    def add_records_to_curation(runs: dict[str, dict], run_id: str, request: AddCurationRequest) -> dict:
+    def add_records_to_curation(
+        runs: dict[str, dict], run_id: str, request: AddCurationRequest, *, whole_images: bool = False,
+    ) -> dict:
         with app.state.lock:
             run = runs.get(run_id)
             if run is None:
@@ -9365,6 +9382,7 @@ def create_app(
                     "message": "Curation scores must be finite numbers.",
                     "request_id": uuid.uuid4().hex,
                 })
+            level = "image" if whole_images else run.get("unit", "image")
             entries = []
             for index in dict.fromkeys(request.indices):
                 record = records[index]
@@ -9384,7 +9402,7 @@ def create_app(
                     }) from exc
                 entry = {
                     "index": index,
-                    "filename": str(record.get("filename", path.name)),
+                    "filename": path.name if whole_images else str(record.get("filename", path.name)),
                     "path": str(path),
                     "label": str(record.get("label", "")),
                     "split": str(record.get("split", "")),
@@ -9392,9 +9410,9 @@ def create_app(
                     "source": request.source,
                     "score": request.scores.get(index),
                     "reason": request.reason.strip(),
-                    "level": run.get("unit", "image"),
+                    "level": level,
                 }
-                if run.get("unit") == "object":
+                if level == "object":
                     entry["image_path"] = str(path)
                     entry["bbox"] = record.get("bbox")
                     entry["obj_index"] = record.get("obj_index")
@@ -9414,7 +9432,11 @@ def create_app(
 
     @app.post("/api/v1/runs/{run_id}/curation/items", status_code=201)
     def add_run_records_to_curation(run_id: str, request: AddCurationRequest) -> dict:
-        return add_records_to_curation(app.state.runs, run_id, request)
+        from react_visualize_review import PREDICTION_QUEUES
+
+        # Each prediction queue index represents an original image even in an object run.
+        whole_images = request.source in {f"pred_diff_{queue}" for queue in PREDICTION_QUEUES}
+        return add_records_to_curation(app.state.runs, run_id, request, whole_images=whole_images)
 
     @app.post("/api/v1/coverage/runs/{run_id}/curation/items", status_code=201)
     def add_coverage_records_to_curation(run_id: str, request: AddCoverageMainCurationRequest) -> dict:

@@ -12,7 +12,7 @@ import numpy as np
 from PIL import Image
 from sklearn.decomposition import PCA
 
-from _utils import extract_embeddings, load_model
+from _utils import extract_embeddings, load_model, yaml_class_names
 from interaction import compute_label_disagreement_with_pairs, compute_outlier_scores
 from manifest import (
     manifest_path_for,
@@ -189,30 +189,31 @@ def _project_embeddings(
 def _detector_class_names(
     folders: Sequence[Path], manual: Sequence[str], *, coverage_discovery: bool = False,
 ) -> list[str]:
-    """Resolve detector labels with legacy classes-file precedence.
+    """Resolve the shared detector taxonomy used to label every selected split.
 
-    The legacy UI checks the dataset-adjacent classes.txt before its manual
-    names field. A shared taxonomy must resolve identically for every selected
-    split; silently mixing class-id maps would corrupt point labels.
+    Visualize checks classes.txt then data.yaml at each location around the
+    first selected folder. Coverage checks all selected folders and looks
+    through all classes.txt locations before falling back to data.yaml.
     """
     detected: list[list[str]] = []
-    for folder in folders:
+    source_folders = folders if coverage_discovery else folders[:1]
+    for folder in source_folders:
         names: list[str] | None = None
-        for candidate in (folder.parent / "classes.txt", folder / "classes.txt", folder.parent.parent / "classes.txt"):
-            if not candidate.is_file():
-                continue
-            lines = [line.strip() for line in safe_read_text(candidate).splitlines() if line.strip()]
-            if lines:
-                names = lines
+        roots = (folder.parent, folder, folder.parent.parent)
+        for root in roots:
+            candidate = root / "classes.txt"
+            if candidate.is_file():
+                names = [line.strip() for line in safe_read_text(candidate).splitlines() if line.strip()]
+            if not names and not coverage_discovery:
+                names = yaml_class_names(root / "data.yaml")
+            if names:
                 break
-        if names is None and coverage_discovery:
-            from _utils import yaml_class_names
-
-            for root in (folder.parent, folder, folder.parent.parent):
+        if not names and coverage_discovery:
+            for root in roots:
                 names = yaml_class_names(root / "data.yaml")
                 if names:
                     break
-        if names is not None:
+        if names:
             detected.append(names)
     if detected:
         first = detected[0]
@@ -223,14 +224,15 @@ def _detector_class_names(
             )
         return first
 
-    fallback = list(dict.fromkeys(name.strip() for name in manual if name.strip()))
+    fallback = [name.strip() for name in manual if name.strip()]
     if fallback:
-        return fallback
+        return list(dict.fromkeys(fallback)) if coverage_discovery else fallback
     if coverage_discovery:
         return []
     raise VisualizationInputError(
         "CLASS_NAMES_UNAVAILABLE",
-        "No classes.txt was found. Enter class names separated by commas to continue.",
+        "No classes.txt was found with usable class names, and no data.yaml provides them. "
+        "Enter class names separated by commas to continue.",
     )
 
 
@@ -357,11 +359,12 @@ def run_image_visualization(
         invalid = [folder for folder in resolved_folders
                    if not (folder / "images").is_dir()
                    and not (folder / "JPEGImages").is_dir()
-                   and not (coverage_discovery and folder_has_annotations(folder))]
+                   and not folder_has_annotations(folder)]
         if invalid:
             raise VisualizationInputError(
                 "INVALID_DETECTOR_DATASET",
-                "Each detector folder must contain an images/ or JPEGImages/ directory.",
+                "Each detector folder must contain an images/ or JPEGImages/ directory, "
+                "or supported annotations (COCO JSON, VOC XML, LabelMe, or NDJSON).",
             )
         records = discover_images(resolved_folders, resolved_class_names)
     else:

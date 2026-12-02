@@ -76,17 +76,59 @@ def test_labeling_feedback_recovers_history_and_shows_exact_batch_changes_after_
             page.goto(base_url, wait_until="networkidle")
             page.get_by_test_id("open-curation").click()
             audit = page.get_by_test_id("labeling-readback-audit")
+            correction_log = audit.get_by_test_id("labeling-correction-log")
+            log_toggle = correction_log.locator("summary")
+            log_table = correction_log.get_by_role("table", include_hidden=True)
             history = page.get_by_test_id("labeling-batch-history")
             rows = page.get_by_test_id("labeling-handoff-row")
+            inbox_error = page.get_by_test_id("labeling-inbox-error")
+            inbox_route = "**/api/v1/labeling/handoffs"
+            audit_route = "**/api/v1/readback/audit"
 
             expect(audit).to_contain_text("22 筆事件")
-            expect(audit.locator("tbody tr")).to_have_count(20)
-            expect(audit).to_contain_text("顯示 20／22 筆")
-            expect(audit.get_by_role("columnheader", name="時間")).to_be_visible()
-            expect(audit.locator("time").first).to_have_attribute("datetime", readback_store.load_changelog()[-1]["ts"])
-            audit.get_by_role("button", name="顯示較早的變更").click()
-            expect(audit.locator("tbody tr")).to_have_count(22)
-            expect(audit.get_by_role("button", name="顯示較早的變更")).to_have_count(0)
+            expect(log_toggle).to_have_text("變更日誌")
+            expect(log_table).to_be_hidden()
+            version = audit.get_by_role("button", name="建立修正版本")
+            expect(version).to_be_visible()
+            expect(version).to_be_enabled()
+            log_toggle.click()
+            expect(log_table).to_be_visible()
+            expect(log_table.locator("tbody tr")).to_have_count(20)
+            expect(correction_log).to_contain_text("顯示 20／22 筆")
+            expect(log_table.get_by_role("columnheader", name="時間")).to_be_visible()
+            expect(log_table.locator("time").first).to_have_attribute("datetime", readback_store.load_changelog()[-1]["ts"])
+            correction_log.get_by_role("button", name="顯示較早的變更").click()
+            expect(log_table.locator("tbody tr")).to_have_count(22)
+            expect(correction_log.get_by_role("button", name="顯示較早的變更")).to_have_count(0)
+            log_toggle.press("Space")
+            expect(log_table).to_be_hidden()
+            expect(version).to_be_visible()
+            log_toggle.press("Enter")
+            expect(log_table).to_be_visible()
+            expect(log_table.locator("tbody tr")).to_have_count(22)
+            expect(log_table.get_by_text("reviewed-b", exact=True)).to_be_visible()
+
+            page.route(inbox_route, lambda route: route.fulfill(status=200, json={"items": []}))
+            page.route(audit_route, lambda route: route.fulfill(status=503))
+            page.get_by_role("button", name="重新整理批次").click()
+            expect(inbox_error).to_have_text("無法重新整理標註回饋。下方顯示上次載入的資料。")
+            expect(rows.filter(has_text="legacy-a")).to_be_visible()
+            expect(audit).to_contain_text("22 筆事件")
+
+            labeling_handoff.update_pending(
+                "legacy-retry", status=labeling_handoff.STATUS_READ, n_total=1, n_annotated=1,
+                dir=str(tmp_path / "legacy-retry"), source="cart", task=labeling_handoff.TASK_RELABEL,
+            )
+            readback_store.record_corrections([{
+                "sha256": hashlib.sha256(b"legacy-retry").hexdigest(),
+                "filename": "retry.png", "old_label": "original", "new_label": "reviewed-retry",
+            }], batch_id="legacy-retry", round_id=round_id, annotator="Legacy Reviewer")
+            page.unroute(inbox_route)
+            page.unroute(audit_route)
+            page.get_by_role("button", name="重試載入批次").click()
+            expect(rows.filter(has_text="legacy-retry")).to_be_visible()
+            expect(audit).to_contain_text("23 筆事件")
+            expect(inbox_error).to_have_count(0)
 
             for batch_id, size, label in (("legacy-a", 21, "reviewed-a"), ("legacy-b", 1, "reviewed-b")):
                 batch = rows.filter(has_text=batch_id)
@@ -129,9 +171,15 @@ def test_labeling_feedback_recovers_history_and_shows_exact_batch_changes_after_
             thread.join(timeout=10)
             assert not thread.is_alive()
             server, thread, reopened_url = open_worker()
+            page.route(audit_route, lambda route: route.fulfill(status=503))
             page.goto(reopened_url, wait_until="networkidle")
             page.get_by_test_id("open-curation").click()
+            expect(inbox_error).to_have_text("無法載入標註回饋，請重試。")
+            expect(page.get_by_test_id("labeling-inbox-empty")).to_have_count(0)
+            page.unroute(audit_route)
+            page.get_by_role("button", name="重試載入批次").click()
             rows.filter(has_text=pending_id).get_by_role("button", name="查看批次變更").click()
+            expect(inbox_error).to_have_count(0)
             expect(history.get_by_role("row").filter(has_text="live.png")).to_contain_text("reviewed-live")
             expect(apply).to_be_disabled()
             assert source.read_bytes() == original

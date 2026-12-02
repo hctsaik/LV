@@ -47,6 +47,21 @@ export type ComparisonObjectPolicy = {
   head: "cls" | "meanpool";
 };
 
+export type VisualizeSetupFolder = { name: string; selection?: string | null; grant_id?: string | null };
+export type VisualizeSetupPreferences = {
+  mode: "classifier" | "detector";
+  unit: VisualizeUnit;
+  models: string[];
+  methods: ProjectionMethod[];
+  object_policy: ComparisonObjectPolicy;
+  umap_reference: boolean;
+  folders: VisualizeSetupFolder[];
+  folder_draft: string;
+  class_names: string;
+  class_file: { name: string; names: string[] } | null;
+  prediction_folder: VisualizeSetupFolder | null;
+};
+
 export type ObjectPolicyAutotuneResult = {
   rows: Array<{
     policy: ComparisonObjectPolicy;
@@ -1634,6 +1649,24 @@ const grantErrorZh: Record<string, string> = {
   FOLDER_GRANT_MISMATCH: "此資料夾與 NativeApp 的授權不符，請重新選取。",
 };
 
+type LocalApiFailure = {
+  code?: unknown;
+  message?: unknown;
+  error?: unknown;
+  detail?: string | { code?: unknown; message?: unknown };
+};
+
+function localApiError(payload: LocalApiFailure | null, fallback: string): Error {
+  const detail = payload?.detail;
+  const code = payload?.code ?? (typeof detail === "object" ? detail?.code : undefined);
+  if (document.documentElement.lang !== "en" && typeof code === "string" && grantErrorZh[code]) {
+    return new Error(grantErrorZh[code]);
+  }
+  const message = [payload?.message, typeof detail === "string" ? detail : detail?.message, payload?.error]
+    .find((value): value is string => typeof value === "string" && Boolean(value.trim()));
+  return new Error(message ?? fallback);
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const base = window.NATIVEAPP_LOCAL_API || "";
   const response = await fetch(base + path, {
@@ -1642,13 +1675,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
   const body = await response.json().catch(() => null);
   if (!response.ok) {
-    const detail = body?.detail;
-    const code = body?.code ?? detail?.code;
-    if (document.documentElement.lang === "zh-Hant" && typeof code === "string" && grantErrorZh[code]) {
-      throw new Error(grantErrorZh[code]);
-    }
-    const message = body?.message || (typeof detail === "string" ? detail : detail?.message);
-    throw new Error(message || "Local API request failed (" + response.status + ")");
+    const action = document.documentElement.lang === "en" ? "Local request failed" : "本機請求失敗";
+    throw localApiError(body, `${action}（${response.status}）`);
   }
   return body as T;
 }
@@ -1671,15 +1699,23 @@ async function uploadFile<T>(path: string, file: File): Promise<T> {
   });
   const body = await response.json().catch(() => null);
   if (!response.ok) {
-    const detail = body?.detail;
-    const message = body?.message || (typeof detail === "string" ? detail : detail?.message);
-    throw new Error(message || "ONNX 模型匯入失敗 (" + response.status + ")");
+    const action = document.documentElement.lang === "en" ? "Could not import the ONNX model" : "ONNX 模型匯入失敗";
+    throw localApiError(body, `${action}（${response.status}）`);
   }
   return body as T;
 }
 
 export const api = {
   health: (signal?: AbortSignal) => request<{ ok: boolean; api_version: string; models_available: number }>("/api/v1/health", { signal }),
+  visualizeSetup: (signal?: AbortSignal) => request<{ managed: boolean; setup: VisualizeSetupPreferences | null }>("/api/v1/visualize/setup", { signal }),
+  saveVisualizeSetup: (input: VisualizeSetupPreferences) => request<{ saved: boolean }>("/api/v1/visualize/setup", {
+    method: "PUT", body: JSON.stringify(input),
+  }),
+  restoreVisualizeFolder: ({ selection, name, grant_id }: VisualizeSetupFolder) => {
+    if (!selection) return "";
+    if (grant_id) nativeFolderGrants.set(selection, { grantId: grant_id, displayName: name });
+    return selection;
+  },
   models: (signal?: AbortSignal) => request<{ items: ModelOption[] }>("/api/v1/models", { signal }),
   createLabelQualityResult: (runId: string, input: { model_id: string; k: number }) =>
     request<LabelQualityResult>(
@@ -2110,16 +2146,34 @@ export const api = {
   rememberFolderGrant: (path: string, grantId: string) => {
     nativeFolderGrants.set(path, { grantId });
   },
-  acceptFolderSelection: (selected: HostFolderResult): string[] => {
-    if (selected.canceled) return [];
-    const paths = selected.paths?.length ? selected.paths : selected.path ? [selected.path] : [];
+  chooseNativeFolders: async (): Promise<string[]> => {
     const english = document.documentElement.lang === "en";
-    if (selected.grant_id) {
+    const guidance = english
+      ? "NativeApp could not authorize the folder. Try selecting it again."
+      : "NativeApp 無法授權這個資料夾，請重新選取。";
+    const host = window.cimHost;
+    if (!host?.chooseFile) throw new Error(guidance);
+    let selected: HostFolderResult;
+    try {
+      selected = await host.chooseFile();
+    } catch {
+      throw new Error(guidance);
+    }
+    if (!selected || typeof selected !== "object") throw new Error(guidance);
+    if (selected.error) {
+      const original = typeof selected.error === "string" && english ? selected.error : undefined;
+      throw localApiError({ code: selected.code, message: original }, guidance);
+    }
+    if (selected.canceled) return [];
+    const paths = Array.isArray(selected.paths) && selected.paths.length
+      ? selected.paths.filter((path) => typeof path === "string" && Boolean(path.trim()))
+      : typeof selected.path === "string" && selected.path.trim() ? [selected.path] : [];
+    if (typeof selected.grant_id === "string" && selected.grant_id.trim()) {
       if (paths.length > 1) throw new Error(english ? "Choose one folder at a time." : "請一次選擇一個資料夾。");
       const value = paths[0] ?? `@nativeapp-folder:${selected.grant_id}`;
       nativeFolderGrants.set(value, {
         grantId: selected.grant_id,
-        displayName: paths.length ? undefined : selected.display_name?.trim() || (english ? "Selected folder" : "已選資料夾"),
+        displayName: paths.length ? undefined : (typeof selected.display_name === "string" && selected.display_name.trim()) || (english ? "Selected folder" : "已選資料夾"),
       });
       return [value];
     }
@@ -2793,7 +2847,7 @@ async function requestBlob(path: string, body: unknown): Promise<Blob> {
   });
   if (!response.ok) {
     const payload = await response.json().catch(() => null);
-    throw new Error(payload?.message || payload?.detail || "Could not export the results.");
+    throw localApiError(payload, document.documentElement.lang === "en" ? "Could not export the results." : "無法匯出結果。");
   }
   return response.blob();
 }
@@ -2802,13 +2856,15 @@ async function requestGetBlob(path: string): Promise<Blob> {
   const response = await fetch((window.NATIVEAPP_LOCAL_API || "") + path);
   if (!response.ok) {
     const payload = await response.json().catch(() => null);
-    throw new Error(payload?.message || payload?.detail || "Could not export the results.");
+    throw localApiError(payload, document.documentElement.lang === "en" ? "Could not export the results." : "無法匯出結果。");
   }
   return response.blob();
 }
 
 export type HostFolderResult = {
   canceled?: boolean;
+  code?: string;
+  error?: string;
   path?: string;
   paths?: string[];
   display_name?: string;

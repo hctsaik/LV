@@ -129,9 +129,8 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
       return;
     }
     try {
-      const result = await window.cimHost.chooseFile();
-      if (result.canceled) return;
-      const chosen = api.acceptFolderSelection(result);
+      const chosen = await api.chooseNativeFolders();
+      if (!chosen.length) return;
       if (chosen.length !== 1) throw new Error("請一次選擇一個本機資料夾。");
       const path = chosen[0];
       if (target === "export") {

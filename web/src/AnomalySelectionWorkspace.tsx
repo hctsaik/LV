@@ -280,9 +280,8 @@ export default function AnomalySelectionWorkspace({ model, targets, run, disable
             placeholder={t("Default: application cache / al_watch", "預設：本機快取 / al_watch")} />
         </label>
         {window.cimHost?.chooseFile && <button type="button" className="secondary-action" disabled={disabledActions} onClick={() => void action(async () => {
-          const selected = await window.cimHost?.chooseFile?.();
-          if (!selected || selected.canceled) return;
-          const folders = api.acceptFolderSelection(selected);
+          const folders = await api.chooseNativeFolders();
+          if (!folders.length) return;
           if (folders.length !== 1) throw new Error(t("Choose one workspace folder.", "請選一個監看工作區資料夾。"));
           setWorkspaceDir(folders[0]);
         })}>{t("Choose workspace folder", "選擇工作區資料夾")}</button>}

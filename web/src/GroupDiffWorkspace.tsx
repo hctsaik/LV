@@ -233,10 +233,8 @@ export default function GroupDiffWorkspace({
     setError("");
     if (!window.cimHost?.chooseFile) { document.getElementById(`groupdiff-${side}-folder`)?.focus(); return; }
     try {
-      const result = await window.cimHost.chooseFile();
-      if (result.canceled) return;
-      const paths = api.acceptFolderSelection(result);
-      if (!paths.length) throw new Error("請選擇一個本機資料夾。");
+      const paths = await api.chooseNativeFolders();
+      if (!paths.length) return;
       if (side === "good") setGoodFolders((current) => [...new Set([...current, ...paths])]);
       else setBadFolders((current) => [...new Set([...current, ...paths])]);
     } catch (reason) { setError(reason instanceof Error ? reason.message : "無法選擇本機資料夾。"); }
@@ -246,9 +244,8 @@ export default function GroupDiffWorkspace({
     setExportFeedback(null);
     if (!window.cimHost?.chooseFile) { document.getElementById("groupdiff-output-folder")?.focus(); return; }
     try {
-      const result = await window.cimHost.chooseFile();
-      if (result.canceled) return;
-      const paths = api.acceptFolderSelection(result);
+      const paths = await api.chooseNativeFolders();
+      if (!paths.length) return;
       if (paths.length !== 1) throw new Error("請選擇一個輸出資料夾。");
       setOutputDir(paths[0]);
     } catch (reason) { setExportFeedback({ message: reason instanceof Error ? reason.message : "無法選擇輸出資料夾。", complete: false }); }

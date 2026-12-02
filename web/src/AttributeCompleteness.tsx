@@ -175,7 +175,7 @@ export default function AttributeCompleteness({ run }: { run: CoverageRun }) {
       return;
     }
     try {
-      api.acceptFolderSelection(await window.cimHost.chooseFile()).forEach(addCandidateFolder);
+      (await api.chooseNativeFolders()).forEach(addCandidateFolder);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : t("The candidate folder picker failed.", "無法開啟候選資料夾選擇器。"));
     }

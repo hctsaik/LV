@@ -161,6 +161,8 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
   const [orphanEventCount, setOrphanEventCount] = useState(0);
   const [handoffs, setHandoffs] = useState<LabelingHandoff[]>([]);
   const [readbackAudit, setReadbackAudit] = useState<ReadbackAuditResponse | null>(null);
+  const [inboxStatus, setInboxStatus] = useState<"loading" | "ready" | "error">("loading");
+  const inboxLoading = inboxStatus === "loading";
   const [batchHistoryId, setBatchHistoryId] = useState("");
   const [visibleAuditCount, setVisibleAuditCount] = useState(auditPageSize);
   const [readbackBusyId, setReadbackBusyId] = useState("");
@@ -280,16 +282,18 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
   }, [activeCurveMetric, rounds]);
 
   useEffect(() => {
+    if (!inboxLoading) return;
     let active = true;
     Promise.all([api.labelingHandoffs(), api.readbackAudit()]).then(([pending, audit]) => {
       if (!active) return;
       setHandoffs(pending.items);
       setReadbackAudit(audit);
-    }).catch((reason: unknown) => {
-      if (active) setError(reason instanceof Error ? reason.message : "Could not load Labeling read-back records.");
+      setInboxStatus("ready");
+    }).catch(() => {
+      if (active) setInboxStatus("error");
     });
     return () => { active = false; };
-  }, []);
+  }, [inboxLoading]);
 
   async function removeItem(itemId: string) {
     setBusy(true);
@@ -429,14 +433,14 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
       return;
     }
     try {
-      const result = await window.cimHost.chooseFile();
-      const paths = api.acceptFolderSelection(result);
+      const paths = await api.chooseNativeFolders();
       if (!paths.length) return;
       if (paths.length !== 1) throw new Error(t("Choose one destination folder at a time.", "請一次選擇一個目的資料夾。"));
+      const grantId = api.folderGrantIds(paths)[0];
       setSubsetDestination(paths[0]);
-      setSubsetDestinationGrantId(result.grant_id || null);
+      setSubsetDestinationGrantId(grantId);
       setSubsetPreview(null);
-      setNotice(result.grant_id
+      setNotice(grantId
         ? t("Output folder selected. NativeApp will verify its folder permission before preview and export.", "已選取輸出資料夾。NativeApp 會在預覽與匯出前確認授權。")
         : t("Output folder selected.", "已選取輸出資料夾。"));
     } catch (reason) {
@@ -551,6 +555,7 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
       const response = await api.applyLabelingReadback(handoff.handoff_id, currentRunId);
       if (response.n_changed) onRunUpdated(await api.run(currentRunId));
       await Promise.all([refreshHandoffs(), refreshReadbackAudit(), refreshRounds()]);
+      setInboxStatus("ready");
       setBatchHistoryId(handoff.handoff_id);
       setNotice(
         `Applied ${response.n_labeled} labeled image(s) from ${handoff.handoff_id}; `
@@ -724,7 +729,7 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
             </label>
           )}
           <div className="curation-subset-buttons">
-            <button type="button" className="primary" data-testid="curation-send-labeling" disabled={busy || !visibleItemIds.length || !handoffPreview?.sendable_images || (!newRound && rounds.length > 0 && !selectedRoundId)} onClick={() => void sendToLabeling()}>
+            <button type="button" className="primary" data-testid="curation-send-labeling" disabled={busy || inboxLoading || !visibleItemIds.length || !handoffPreview?.sendable_images || (!newRound && rounds.length > 0 && !selectedRoundId)} onClick={() => void sendToLabeling()}>
               {handoffPreview
                 ? t(`Send (${handoffPreview.sendable_images}) to Labeling`, `送 ${handoffPreview.sendable_images} 張影像到 Labeling`)
                 : t("Send to Labeling", "送到 Labeling")}
@@ -755,11 +760,23 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
             <h2 ref={feedbackTitle} tabIndex={-1}>{t("Labeling feedback", "標註回饋")}</h2>
             <p>{t("Refresh after the annotator exports results. Read-back matches images by SHA-256, records corrections locally, and never edits the source dataset.", "標註人員匯出後請重新整理。LV 以 SHA-256 配對影像，並把修正記在本機。")}</p>
           </div>
-          <button type="button" data-testid="refresh-labeling-inbox" className="secondary-action" disabled={busy || !!readbackBusyId} onClick={() => void Promise.all([refreshHandoffs(), refreshReadbackAudit()])}>{t("Refresh inbox", "重新整理批次")}</button>
+          <button type="button" data-testid="refresh-labeling-inbox" className="secondary-action"
+            disabled={busy || inboxLoading || !!readbackBusyId} onClick={() => setInboxStatus("loading")}>
+            {inboxLoading ? t("Loading batches…", "正在載入批次…")
+              : inboxStatus === "error" ? t("Retry loading batches", "重試載入批次")
+                : t("Refresh inbox", "重新整理批次")}
+          </button>
         </div>
+        {inboxStatus === "error" && (
+          <div className="labeling-readback-warning" data-testid="labeling-inbox-error" role="alert">
+            {readbackAudit || handoffs.length > 0
+              ? t("Could not refresh Labeling feedback. Showing the last loaded data.", "無法重新整理標註回饋。下方顯示上次載入的資料。")
+              : t("Could not load Labeling feedback. Please retry.", "無法載入標註回饋，請重試。")}
+          </div>
+        )}
         {!currentRunId && <div className="labeling-readback-warning" role="status">{t("Load the matching dataset in Visualize before applying labels.", "請先在資料探索載入對應的資料集，再套用標註。")}</div>}
         {handoffs.length === 0 ? (
-          <div className="curation-empty labeling-readback-empty" data-testid="labeling-inbox-empty">{t("No local Labeling handoffs yet.", "目前沒有送標批次。")}</div>
+          readbackAudit && <div className="curation-empty labeling-readback-empty" data-testid="labeling-inbox-empty">{t("No local Labeling handoffs yet.", "目前沒有送標批次。")}</div>
         ) : (
           <div className="labeling-handoff-list">
             {handoffs.map((handoff) => (
@@ -779,7 +796,7 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
                   </div>
                   <div className="labeling-handoff-actions">
                     <button type="button" data-testid={`labeling-readback-${handoff.handoff_id}`}
-                      disabled={!currentRunId || !handoff.n_annotated || handoff.status === "read_back" || !!readbackBusyId}
+                      disabled={!currentRunId || !handoff.n_annotated || handoff.status === "read_back" || inboxLoading || !!readbackBusyId}
                       onClick={() => void applyReadback(handoff)}>
                       {readbackBusyId === handoff.handoff_id ? t("Applying…", "處理中…") : handoff.status === "read_back"
                         ? t("Read back applied", "已套用讀回")
@@ -793,7 +810,7 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
                       </button>
                     )}
                     {handoff.can_recover_round && <button type="button" data-testid={`labeling-recover-${handoff.handoff_id}`}
-                      disabled={!!readbackBusyId} onClick={() => void recoverReadbackRound(handoff.handoff_id)}>
+                      disabled={inboxLoading || !!readbackBusyId} onClick={() => void recoverReadbackRound(handoff.handoff_id)}>
                       {t("Recover as a new round", "補掛為新回合")}
                     </button>}
                   </div>
@@ -822,14 +839,19 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
                 <button type="button" data-testid="export-readback-version" disabled={busy || !readbackAudit.summary.n_events} onClick={() => void exportReadbackAudit(true)}>{t("Save correction version", "建立修正版本")}</button>
               </div>
             </div>
-            {auditEvents.length > 0 && <ReadbackChangesTable events={auditEvents.slice(0, visibleAuditCount)} />}
-            {auditEvents.length > visibleAuditCount && (
-              <div className="labeling-readback-audit-heading">
-                <span>{t(`Showing ${visibleAuditCount} of ${auditEvents.length}`, `顯示 ${visibleAuditCount}／${auditEvents.length} 筆`)}</span>
-                <button type="button" onClick={() => setVisibleAuditCount((count) => count + auditPageSize)}>
-                  {t("Show older changes", "顯示較早的變更")}
-                </button>
-              </div>
+            {auditEvents.length > 0 && (
+              <details className="curation-subset-preview" data-testid="labeling-correction-log">
+                <summary>{t("Correction log", "變更日誌")}</summary>
+                <ReadbackChangesTable events={auditEvents.slice(0, visibleAuditCount)} />
+                {auditEvents.length > visibleAuditCount && (
+                  <div className="labeling-readback-audit-heading">
+                    <span>{t(`Showing ${visibleAuditCount} of ${auditEvents.length}`, `顯示 ${visibleAuditCount}／${auditEvents.length} 筆`)}</span>
+                    <button type="button" onClick={() => setVisibleAuditCount((count) => count + auditPageSize)}>
+                      {t("Show older changes", "顯示較早的變更")}
+                    </button>
+                  </div>
+                )}
+              </details>
             )}
           </div>
         )}

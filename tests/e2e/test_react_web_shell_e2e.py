@@ -771,6 +771,103 @@ def test_lv_web_01_ic_01_nativeapp_folder_grant_visible_react_journey(
     }
 
 
+def test_visualize_setup_reload_and_native_worker_relaunch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    """Native reload restores current grants, while worker relaunch prompts reauthorization."""
+    if not (ROOT / "web" / "dist" / "index.html").is_file():
+        pytest.skip("build the web workspace with npm run build before running this E2E")
+
+    from fastapi import HTTPException
+    from playwright.sync_api import expect, sync_playwright
+    import react_web_shell
+
+    stable_state = tmp_path / "ui_state.json"
+    monkeypatch.setenv("LV_UI_STATE", str(stable_state))
+    monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "first-worker"))
+    monkeypatch.setenv("NATIVEAPP_APP_ID", "visuallatent")
+    first_grant = "hostgrant_before_restart"
+    second_grant = "hostgrant_after_restart"
+    selected_folder = tmp_path / "private" / "dataset"
+    selected_folder.mkdir(parents=True)
+    calls = []
+    active = {first_grant}
+
+    def resolve(grant_id, app_id):
+        calls.append((grant_id, app_id))
+        if grant_id not in active:
+            raise HTTPException(status_code=403, detail="expired")
+        return selected_folder
+
+    monkeypatch.setattr(react_web_shell, "_resolve_nativeapp_folder_grant", resolve)
+
+    def saved_setup(response):
+        if not response.ok or not response.url.endswith("/api/v1/visualize/setup") or response.request.method != "PUT":
+            return False
+        settings = response.request.post_data_json
+        return settings["methods"] == ["pca"] and any(folder["name"] == "dataset" for folder in settings["folders"])
+
+    first = second = None
+    try:
+        first = _start_api(create_app(model_catalog=lambda: ["dinov2_vits14"]))
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.add_init_script(script=f"""
+                window.cimHost = {{ chooseFile: async () => ({{
+                    grant_id: window.location.origin === {json.dumps(first[2])}
+                        ? {json.dumps(first_grant)} : {json.dumps(second_grant)},
+                    display_name: 'dataset',
+                }}) }};
+            """)
+            page.goto(first[2], wait_until="networkidle")
+            choose_folder = page.get_by_role("button", name="Choose folder from device")
+            selected = page.get_by_role("list", name="Selected folders")
+            reauthorize = page.get_by_test_id("visualize-reauthorize-folders")
+            run_button = page.get_by_role("button", name="Run analysis")
+            with page.expect_response(saved_setup):
+                choose_folder.click()
+                page.get_by_label("Supervised UMAP").uncheck()
+                page.get_by_label("PCA").check()
+            expect(selected).to_contain_text("dataset")
+            expect(run_button).to_be_enabled()
+            assert first_grant not in stable_state.with_suffix(".react.json").read_text()
+
+            page.reload(wait_until="networkidle")
+            expect(selected).to_contain_text("dataset")
+            expect(reauthorize).to_have_count(0)
+            expect(page.get_by_label("PCA")).to_be_checked()
+            expect(page.get_by_label("Supervised UMAP")).not_to_be_checked()
+            expect(run_button).to_be_enabled()
+            assert calls == [(first_grant, "visuallatent")]
+
+            first[0].should_exit = True
+            first[1].join(timeout=10)
+            calls.clear()
+            active.clear()
+            active.add(second_grant)
+            monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "second-worker"))
+            second = _start_api(create_app(model_catalog=lambda: ["dinov2_vits14"]))
+            page.goto(second[2], wait_until="networkidle")
+            expect(selected).to_have_count(0)
+            expect(reauthorize).to_contain_text("dataset")
+            expect(page.get_by_label("PCA")).to_be_checked()
+            expect(page.get_by_label("Supervised UMAP")).not_to_be_checked()
+            expect(run_button).to_be_disabled()
+            assert not calls
+            with page.expect_response(saved_setup):
+                choose_folder.click()
+            expect(selected).to_contain_text("dataset")
+            expect(reauthorize).to_have_count(0)
+            expect(run_button).to_be_enabled()
+            browser.close()
+    finally:
+        for process in (first, second):
+            if process is not None:
+                process[0].should_exit = True
+                process[1].join(timeout=10)
+
+
 def test_lv_web_01_cs_01_visible_class_similarity_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
@@ -8192,6 +8289,185 @@ def test_visible_anomaly_score_charts_use_worker_vectors_and_reviewed_costs(tmp_
     finally:
         server.should_exit = True
         thread.join(timeout=10)
+
+
+def test_anomaly_patch_predictions_keep_scoring_scope_through_visualize_and_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    """A rejected rescore and an in-flight unrelated analysis preserve the valid handoff and review scope."""
+    if not (ROOT / "web" / "dist" / "index.html").is_file():
+        pytest.skip("build the web workspace with npm run build before running this E2E")
+
+    from playwright.sync_api import expect, sync_playwright
+    import anomaly_score
+    import patch_features
+    import react_web_shell
+
+    original, scored = tmp_path / "previous-dataset", tmp_path / "scored-dataset"
+    for root in [original, scored]:
+        (root / "images").mkdir(parents=True)
+        (root / "labels").mkdir()
+        (root / "classes.txt").write_text("defect\n", encoding="utf-8")
+        for index, color in enumerate([(17, 89, 120), (90, 45, 56), (92, 75, 29)]):
+            Image.new("RGB", (64, 64), color).save(root / "images" / f"panel-{index}.png")
+            (root / "labels" / f"panel-{index}.txt").write_text("0 0.5 0.5 0.7 0.7\n", encoding="utf-8")
+    source_hashes = {path: hashlib.sha256(path.read_bytes()).hexdigest()
+                     for root in [original, scored] for path in root.rglob("*") if path.is_file()}
+    monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("NATIVEAPP_APP_ID", "visuallatent")
+
+    def resolve_grant(grant_id, app_id):
+        assert app_id == "visuallatent"
+        if grant_id == "hostgrant_expired":
+            raise react_web_shell._folder_permission_error(403, "FOLDER_GRANT_REJECTED", "Fixture grant expired.")
+        return {"hostgrant_original": original, "hostgrant_scored": scored}[grant_id].resolve()
+
+    monkeypatch.setattr(react_web_shell, "_resolve_nativeapp_folder_grant", resolve_grant)
+    monkeypatch.setattr(patch_features, "embed_objects_patch", lambda records, **_: [
+        {"feats": np.ones((2, 3)), "grid": (1, 2)} for _ in records
+    ])
+    monkeypatch.setattr(anomaly_score, "score_object", lambda *_: (0.9, np.asarray([[0.1, 0.9]])))
+
+    def score_fixture(request, bundle, **_):
+        assert request["target_folders"] == [str(scored.resolve())]
+        return {
+            "records": [{"image_path": str(path), "bbox": [0.5, 0.5, 0.7, 0.7], "label": "defect",
+                         "split": scored.name, "obj_index": 0} for path in sorted((scored / "images").glob("*.png"))],
+            "obj_emb": np.asarray([[1, 0], [0, 1], [1, 1]], dtype=np.float32),
+            "scores": np.asarray([0.2, 0.7, 0.9]), "labels": ["good", "bad", "bad"], "ranking": [2, 1, 0],
+            "threshold": 0.5, "n_bad": 2, "auroc": None, "score_mode": "patch", "object_source": "yolo",
+            "model_id": bundle["meta"]["model"], "model_meta": bundle["meta"], "model_bank_sha256": "a" * 64,
+            "bank": object(), "confirmed": {}, "contamination": request["contamination"], "created_at": 1_798_000_000.0,
+        }
+
+    application = create_app(model_catalog=lambda: ["fixture-model"], model_loader=_worker_fixture_model,
+                             anomaly_model_builder=_fixture_anomaly_model_builder, anomaly_scorer=score_fixture)
+    server, thread, base_url = _start_api(application)
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 1440, "height": 1000})
+            page.add_init_script("window.cimHost = { chooseFile: async () => window.testChosenFolder };")
+            page.goto(base_url, wait_until="networkidle")
+
+            def choose_grant(grant_id, display_name, button):
+                page.evaluate("choice => { window.testChosenFolder = choice; }", {
+                    "grant_id": grant_id, "display_name": display_name,
+                })
+                page.get_by_role("button", name=button, exact=True).click()
+
+            def open_anomaly():
+                page.get_by_role("button", name=re.compile(r"^More tools")).click()
+                page.get_by_test_id("open-anomaly-bank").click()
+
+            def run_visualize(grant_id):
+                def finished(response):
+                    return re.search(r"/api/v1/jobs/[a-f0-9]+$", response.url) and response.ok and response.json()["state"] in {
+                        "completed", "failed", "cancelled",
+                    }
+
+                with page.expect_response(finished, timeout=30_000) as status:
+                    with page.expect_response("**/api/v1/visualize/jobs") as submission:
+                        page.get_by_role("button", name="Run analysis", exact=True).click()
+                    assert submission.value.ok, submission.value.text()
+                    data = submission.value.request.post_data_json
+                    assert data["folder_grant_ids"] == [grant_id]
+                    assert data["folders"] == [f"@nativeapp-folder:{grant_id}"]
+                status_data = status.value.json()
+                assert status_data["state"] == "completed", status_data
+                expect(page.get_by_test_id("job-status")).to_contain_text("Completed")
+                expect(page.get_by_test_id("embedding-point")).to_have_count(3)
+                return status_data["run_id"]
+
+            page.get_by_test_id("analysis-mode").select_option("detector")
+            page.get_by_test_id("detector-unit").select_option("image")
+            choose_grant("hostgrant_original", "Original fixture", "Choose folder from device")
+            expect(page.get_by_role("list", name="Selected folders")).to_contain_text("Original fixture")
+            page.get_by_test_id("model-choice-fixture-model").check()
+            page.get_by_label("Supervised UMAP").uncheck()
+            page.get_by_label("PCA").check()
+            original_run_id = run_visualize("hostgrant_original")
+
+            open_anomaly()
+            choose_grant("hostgrant_scored", "Scored fixture", "選擇訓練／參考資料夾")
+            page.get_by_test_id("anomaly-build").click()
+            expect(page.get_by_test_id("anomaly-model-status")).to_contain_text("模型已建立", timeout=30_000)
+            page.get_by_test_id("anomaly-step-apply").click()
+            choose_grant("hostgrant_scored", "Scored fixture", "選擇目標資料夾")
+            page.get_by_test_id("anomaly-score").click()
+            expect(page.get_by_test_id("anomaly-run-summary")).to_be_visible(timeout=30_000)
+            previous_review = page.get_by_test_id("anomaly-object-0").get_by_label("panel-0.png 人工確認")
+            previous_review.select_option("bad")
+            choose_grant("hostgrant_expired", "Expired fixture", "選擇目標資料夾")
+            expect(page.get_by_test_id("anomaly-notice")).to_contain_text("Expired fixture")
+            with page.expect_response(lambda response: response.url.endswith("/anomaly/score-jobs") and response.status == 403):
+                page.get_by_test_id("anomaly-score").click()
+            expect(page.get_by_test_id("anomaly-error")).to_contain_text("Fixture grant expired.")
+            expect(page.get_by_test_id("anomaly-notice")).to_have_text("Showing the last completed scoring result.")
+            expect(page.get_by_test_id("anomaly-run-summary")).to_be_visible()
+            expect(previous_review).to_have_value("bad")
+
+            patch_predictions = page.get_by_test_id("anomaly-patch-predictions")
+            patch_predictions.locator("summary").click()
+            patch_predictions.get_by_role("button", name="Generate predictions", exact=True).click()
+            expect(patch_predictions.get_by_test_id("anomaly-patch-to-visualize")).to_be_visible(timeout=15_000)
+
+            page.get_by_role("button", name="Visualize", exact=True).click()
+            active_job_status = re.compile(r"/api/v1/jobs/[a-f0-9]+$")
+            held_status = []
+            page.route(active_job_status, lambda route: held_status.append(route))
+            with page.expect_request(active_job_status):
+                page.get_by_role("button", name="Run analysis", exact=True).click()
+            open_anomaly()
+            patch_predictions.get_by_test_id("anomaly-patch-to-visualize").click(timeout=15_000)
+            expect(page.get_by_test_id("analysis-mode")).to_have_value("detector")
+            prediction_folder = page.locator("#prediction-folder")
+            expect(prediction_folder).to_have_value(re.compile(r"^lv-anomaly-predictions:[a-f0-9]+$"))
+            token = prediction_folder.input_value()
+            folders = page.get_by_role("list", name="Selected folders").get_by_role("listitem")
+            expect(folders).to_have_count(1)
+            expect(folders).to_contain_text("Scored fixture")
+            expect(page.get_by_test_id("embedding-point")).to_have_count(0)
+            expect(page.get_by_role("button", name="預測挖錯", exact=True)).to_have_count(0)
+            stale = page.request.post(f"{base_url}/api/v1/runs/{original_run_id}/prediction-mining", data={
+                "prediction_folder": token, "iou": 0.5, "low_conf": 0.5,
+            })
+            assert stale.status == 422 and "請用產生此預標時的目標資料夾進行 Visualize 分析" in stale.text()
+
+            expect(page.get_by_role("button", name="Analysis running", exact=True)).to_be_disabled()
+            expect(page.get_by_role("button", name="Cancel analysis", exact=True)).to_be_enabled()
+            assert len(held_status) == 1
+            held_status[0].continue_()
+            page.unroute(active_job_status)
+            expect(page.get_by_role("button", name="Run analysis", exact=True)).to_be_enabled(timeout=30_000)
+            expect(page.get_by_test_id("embedding-point")).to_have_count(0)
+            scoped_run_id = run_visualize("hostgrant_scored")
+            assert scoped_run_id != original_run_id
+            page.get_by_role("button", name="預測挖錯", exact=True).click()
+            with page.expect_response(f"**/runs/{scoped_run_id}/prediction-mining") as mining:
+                page.get_by_role("button", name="比對標註與預測", exact=True).click()
+            assert mining.value.ok
+            review = mining.value.json()
+            assert review["scanned"] == review["compared"] == 3
+            assert review["totals"]["fn"] == review["totals"]["fp"] == 3
+            expect(page.get_by_role("button", name="漏抓（3）", exact=True)).to_be_visible()
+            page.locator(".visualize-review-thumbnails").get_by_role("button", name=re.compile(r"^panel-0.png")).click()
+            expect(page.get_by_alt_text("原圖與標註、預測框")).to_have_js_property("naturalWidth", 64)
+            page.get_by_role("button", name="開啟原圖詳情", exact=True).click()
+            expect(page.get_by_test_id("selected-image-name")).to_have_text("panel-0.png")
+
+            open_anomaly()
+            patch_predictions.get_by_test_id("anomaly-patch-to-visualize").click()
+            expect(prediction_folder).to_have_value(token)
+            expect(page.get_by_test_id("embedding-point")).to_have_count(3)
+            expect(page.get_by_test_id("selected-image-name")).to_have_text("panel-0.png")
+            browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+
+    assert source_hashes == {path: hashlib.sha256(path.read_bytes()).hexdigest()
+                             for root in [original, scored] for path in root.rglob("*") if path.is_file()}
 
 
 def test_lv_web_10_prelabel_01_visible_preview_safe_export_and_no_head_message(

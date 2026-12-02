@@ -51,7 +51,7 @@ export default function EvaluationWorkspace() {
       return;
     }
     try {
-      api.acceptFolderSelection(await window.cimHost.chooseFile()).forEach(addFolder);
+      (await api.chooseNativeFolders()).forEach(addFolder);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : t("Could not choose the dataset folder.", "無法選取資料集的資料夾。"));
     }

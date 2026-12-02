@@ -107,9 +107,8 @@ export default function AnomalyBankWorkspace({ models, connected, curationCount,
       return;
     }
     try {
-      const result = await window.cimHost.chooseFile();
-      if (result.canceled) return;
-      const chosen = api.acceptFolderSelection(result);
+      const chosen = await api.chooseNativeFolders();
+      if (!chosen.length) return;
       if (chosen.length !== 1) throw new Error("請一次選擇一個本機資料夾。");
       const path = chosen[0];
       if (target === "prelabel") {
@@ -307,11 +306,8 @@ export default function AnomalyBankWorkspace({ models, connected, curationCount,
     setScoreWorking(true);
     setError("");
     setNotice("");
-    setRun(null);
-    setObjects([]);
-    setPrelabelPreview(null);
-    setSelectedCuration(new Set());
     setProgress("排入套用工作…");
+    let receivedResult = false;
     try {
       const created = await api.createAnomalyScoreJob({
         target_folders: folders,
@@ -328,7 +324,10 @@ export default function AnomalyBankWorkspace({ models, connected, curationCount,
       if (job.state !== "completed" || !job.result) {
         throw new Error(job.error?.message || job.message || "套用瑕疵偵測模型失敗。");
       }
+      receivedResult = true;
       setRun(job.result);
+      setObjects([]);
+      setSelectedCuration(new Set());
       setScoredFolders(folders);
       setPrelabelClasses(activeModel.summary.eligible_classes);
       setPrelabelPreview(null);
@@ -338,6 +337,9 @@ export default function AnomalyBankWorkspace({ models, connected, curationCount,
       setNotice("已完成目標資料夾評分。可在下方確認標籤，或前往挑樣送標註。");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "套用瑕疵偵測模型失敗。");
+      if (run && !receivedResult) {
+        setNotice(t("Showing the last completed scoring result.", "目前仍顯示上一次完成的評分結果。"));
+      }
     } finally {
       setScoreWorking(false);
       setProgress("");
