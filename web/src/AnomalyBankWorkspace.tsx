@@ -1,12 +1,19 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { api, type AnomalyModel, type AnomalyObject, type AnomalyObjectFilters, type AnomalyPrelabelPreview, type AnomalyRun, type ModelOption } from "./api";
+import AnomalySelectionWorkspace from "./AnomalySelectionWorkspace";
+import AnomalyInteractiveSampling from "./AnomalyInteractiveSampling";
+import AnomalyPatchPredictions from "./AnomalyPatchPredictions";
+import AnomalyObjectExplanation from "./AnomalyObjectExplanation";
+import { useUiLanguage } from "./UiLanguage";
 
 const AnomalyScoreCharts = lazy(() => import("./AnomalyScoreCharts"));
+const AnomalyTrainingScatter = lazy(() => import("./AnomalyScoreCharts").then(({ AnomalyTrainingScatter }) => ({ default: AnomalyTrainingScatter })));
 
 type Props = {
   models: ModelOption[];
   connected: boolean;
   onCurationCountChange: (count: number) => void;
+  onOpenPatchPredictions?: (predictionFolder: string, scoredFolders: string[]) => void;
 };
 
 function modelLabel(model: AnomalyModel) {
@@ -22,10 +29,12 @@ function pause(ms: number) {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
-export default function AnomalyBankWorkspace({ models, connected, onCurationCountChange }: Props) {
+export default function AnomalyBankWorkspace({ models, connected, onCurationCountChange, onOpenPatchPredictions }: Props) {
+  const { t } = useUiLanguage();
   const [foldersText, setFoldersText] = useState("");
   const [modelId, setModelId] = useState("");
   const [scoreMode, setScoreMode] = useState<"patch" | "object">("patch");
+  const [buildMode, setBuildMode] = useState<"two_stage" | "one_stage">("two_stage");
   const [targetRes, setTargetRes] = useState(224);
   const [sampleN, setSampleN] = useState(64);
   const [semantic, setSemantic] = useState<"object" | "defect">("object");
@@ -34,7 +43,11 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
   const [classNames, setClassNames] = useState("");
   const [savedModels, setSavedModels] = useState<AnomalyModel[]>([]);
   const [selectedSavedId, setSelectedSavedId] = useState("");
+  const [legacyModelFolder, setLegacyModelFolder] = useState("");
+  const [modelExportFolder, setModelExportFolder] = useState("");
   const [activeModel, setActiveModel] = useState<AnomalyModel | null>(null);
+  const [trainingReviewOpen, setTrainingReviewOpen] = useState(false);
+  const [trainingMarks, setTrainingMarks] = useState<{ modelId: string; verdicts: Record<string, "good" | "bad"> } | null>(null);
   const [working, setWorking] = useState(false);
   const [progress, setProgress] = useState("");
   const [error, setError] = useState("");
@@ -43,6 +56,7 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
   const [contamination, setContamination] = useState(0.05);
   const [scoreWorking, setScoreWorking] = useState(false);
   const [run, setRun] = useState<AnomalyRun | null>(null);
+  const [scoredFolders, setScoredFolders] = useState<string[]>([]);
   const [objects, setObjects] = useState<AnomalyObject[]>([]);
   const [objectOffset, setObjectOffset] = useState(0);
   const [objectTotal, setObjectTotal] = useState(0);
@@ -64,8 +78,12 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
   const [prelabelWorking, setPrelabelWorking] = useState(false);
 
   const availableModels = useMemo(() => models.filter((item) => item.available), [models]);
+  const trainingVerdicts = trainingMarks?.modelId === activeModel?.model_id && trainingMarks
+    ? trainingMarks.verdicts : activeModel?.training_confirmed ?? {};
+  const trainingMarkedGood = Object.values(trainingVerdicts).filter((verdict) => verdict === "good").length;
+  const trainingMarkedBad = Object.keys(trainingVerdicts).length - trainingMarkedGood;
 
-  async function chooseAnomalyFolder(target: "training" | "score" | "prelabel") {
+  async function chooseAnomalyFolder(target: "training" | "score" | "prelabel" | "legacy" | "export-model") {
     setError("");
     setNotice("");
     if (!window.cimHost?.chooseFile) {
@@ -81,6 +99,10 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
       if (!path) throw new Error("NativeApp 沒有回傳資料夾路徑。");
       if (target === "prelabel") {
         setPrelabelOutputDir(path);
+      } else if (target === "legacy") {
+        setLegacyModelFolder(path);
+      } else if (target === "export-model") {
+        setModelExportFolder(path);
       } else {
         const current = target === "training" ? foldersText : targetFoldersText;
         const paths = splitLines(current);
@@ -102,7 +124,7 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
     setSavedModels(response.items);
     setSelectedSavedId((current) => current || response.items[0]?.model_id || "");
     const current = response.items.find((item) => item.active);
-    if (current) setActiveModel(current);
+    if (current) setActiveModel((previous) => previous?.model_id === current.model_id ? previous : current);
   }
 
   useEffect(() => {
@@ -132,12 +154,17 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
         folder_grant_ids: api.folderGrantIds(folders),
         model_id: modelId,
         score_mode: scoreMode,
+        mode: buildMode,
         target_res: targetRes,
         sample_n: sampleN,
         label_semantic: semantic,
         n_min: nMin,
         object_source: objectSource,
         class_names: splitLines(classNames.replaceAll(",", "\n")),
+        ...(activeModel?.training_available && (trainingMarkedGood || trainingMarkedBad) ? {
+          training_model_id: activeModel.model_id,
+          confirmed: trainingVerdicts,
+        } : {}),
       });
       let job = await api.anomalyJob(created.job_id);
       while (job.state === "queued" || job.state === "running" || job.state === "cancelling") {
@@ -182,21 +209,37 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
     }
   }
 
-  async function load() {
-    if (!selectedSavedId) return;
+  async function exportModel() {
+    const folder = modelExportFolder.trim();
+    if (!activeModel || !folder) return;
+    setWorking(true); setError(""); setNotice("");
+    try {
+      const result = await api.exportAnomalyModel(activeModel.model_id, folder, api.folderGrantIds([folder])[0]);
+      setNotice(t(`Created the model package in ${result.folder_name}.`, `已建立模型套件資料夾 ${result.folder_name}。`));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : t("Unable to export the model.", "無法匯出模型。"));
+    } finally { setWorking(false); }
+  }
+
+  async function load(source: "saved" | "legacy" = "saved") {
+    const folder = legacyModelFolder.trim();
+    if (source === "saved" ? !selectedSavedId : !folder) return;
     setWorking(true);
     setError("");
     setNotice("");
     try {
-      const result = await api.loadAnomalyModel(selectedSavedId);
+      const result = source === "saved" ? await api.loadAnomalyModel(selectedSavedId)
+        : await api.importAnomalyModel(folder, api.folderGrantIds([folder])[0] || undefined);
       setActiveModel(result.model);
+      setSelectedSavedId(result.model.model_id);
       setRun(null);
       setObjects([]);
       setPrelabelPreview(null);
       setPrelabelClasses(result.model.summary.eligible_classes);
       setDraftConfirmed({});
       setSelectedCuration(new Set());
-      setNotice("已從 LV_CACHE_DIR 載入模型；建模時的模型、解析度、分數依據與語義已鎖定。");
+      setNotice(source === "legacy" ? "已匯入舊版模型並將副本保存在 LV_CACHE_DIR。原始模型資料夾未變更。"
+        : "已從 LV_CACHE_DIR 載入模型；建模時的模型、解析度、分數依據與語義已鎖定。");
       await refreshModels();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "載入 Normal Bank 失敗。");
@@ -258,6 +301,7 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
         throw new Error(job.error?.message || job.message || "套用瑕疵偵測模型失敗。");
       }
       setRun(job.result);
+      setScoredFolders(folders);
       setPrelabelClasses(activeModel.summary.eligible_classes);
       setPrelabelPreview(null);
       setDraftConfirmed({});
@@ -294,6 +338,23 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
     } finally {
       setWorking(false);
     }
+  }
+
+  async function stageReviewSeeds(clear: boolean) {
+    if (!run) return;
+    setWorking(true); setError(""); setNotice("");
+    try {
+      const seeds = await api.anomalyReviewSeeds(run.run_id, run.revision);
+      if (clear) {
+        setDraftConfirmed(Object.fromEntries(seeds.confirmed.map((index) => [String(index), "" as const])));
+        setNotice(t("Cleared the draft marks. Apply the review to remove previously saved marks.", "已清除草稿標記。套用標註後即可移除先前保存的標記。"));
+      } else {
+        setDraftConfirmed((current) => ({ ...current, ...Object.fromEntries(seeds.lowest.map((index) => [String(index), "good" as const])) }));
+        setNotice(t(`Marked the ${seeds.lowest.length} lowest scores as normal. Review them before applying.`, `已把分數最低的 ${seeds.lowest.length} 個物件標為正常草稿。請覆核後套用。`));
+      }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : t("Unable to update review marks.", "無法更新標註草稿。"));
+    } finally { setWorking(false); }
   }
 
   async function addSelectedToCuration() {
@@ -390,9 +451,16 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
               <option value="object">Object embedding density</option>
             </select>
           </label>
+          <label>建模流程
+            <select aria-label="瑕疵偵測建模流程" value={buildMode} disabled={working}
+              onChange={(event) => setBuildMode(event.target.value as "two_stage" | "one_stage")}>
+              <option value="two_stage">2-stage（抽樣 → 確認 → 整批）</option>
+              <option value="one_stage">1-stage（直接整批）</option>
+            </select>
+          </label>
           <label>Patch 解析度
             <select aria-label="Normal Bank 解析度" data-testid="anomaly-resolution" value={targetRes} disabled={working || scoreMode === "object"} onChange={(event) => setTargetRes(Number(event.target.value))}>
-              {[224, 336, 448].map((value) => <option key={value} value={value}>{value} × {value}</option>)}
+              {[224, 336, 448, 560].map((value) => <option key={value} value={value}>{value} × {value}</option>)}
             </select>
           </label>
           <label>物件來源
@@ -410,9 +478,10 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
           <label>分類頭最小樣本數
             <input aria-label="分類頭最小樣本數" type="number" min={2} max={10000} value={nMin} disabled={working || semantic !== "defect"} onChange={(event) => setNMin(Number(event.target.value))} />
           </label>
-          <label>聚類抽樣上限
-            <input aria-label="聚類抽樣上限" type="number" min={1} max={10000} value={sampleN} disabled={working} onChange={(event) => setSampleN(Number(event.target.value))} />
-          </label>
+          {buildMode === "two_stage" && <label>2-stage 抽樣數
+            <input aria-label="2-stage 抽樣數" type="range" min={16} max={256} value={sampleN} disabled={working} onChange={(event) => setSampleN(Number(event.target.value))} />
+            <output>{sampleN}</output>
+          </label>}
           <label className="anomaly-wide">手動類別名稱（選填，逗號或換行分隔）
             <input aria-label="瑕疵偵測手動類別" value={classNames} disabled={working} onChange={(event) => setClassNames(event.target.value)} />
           </label>
@@ -436,6 +505,22 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
           <button type="button" className="secondary-action" data-testid="anomaly-load" disabled={working || scoreWorking || !selectedSavedId || !connected} onClick={() => void load()}>載入模型</button>
           <button type="button" className="run-button" data-testid="anomaly-save" disabled={working || scoreWorking || !activeModel || activeModel.saved || !connected} onClick={() => void save()}>{activeModel?.saved ? "模型已保存" : "保存模型"}</button>
         </div>
+        <details>
+          <summary>匯入舊版 Normal Bank</summary>
+          <div className="anomaly-persist-controls">
+            <label>舊版模型資料夾<input value={legacyModelFolder} disabled={working || scoreWorking} onChange={(event) => setLegacyModelFolder(event.target.value)} /></label>
+            <button type="button" className="secondary-action" disabled={working || scoreWorking} onClick={() => void chooseAnomalyFolder("legacy")}>選擇舊版模型資料夾</button>
+            <button type="button" className="run-button" disabled={working || scoreWorking || !connected || !legacyModelFolder.trim()} onClick={() => void load("legacy")}>匯入並載入模型</button>
+          </div>
+        </details>
+        <details data-testid="anomaly-export-model-folder">
+          <summary>{t("Export model to a folder", "匯出模型至指定資料夾")}</summary>
+          <div className="anomaly-persist-controls">
+            <label>{t("Destination folder", "輸出資料夾")}<input value={modelExportFolder} disabled={working || scoreWorking} onChange={(event) => setModelExportFolder(event.target.value)} /></label>
+            <button type="button" className="secondary-action" disabled={working || scoreWorking} onClick={() => void chooseAnomalyFolder("export-model")}>{t("Choose destination", "選擇輸出資料夾")}</button>
+            <button type="button" className="run-button" disabled={working || scoreWorking || !activeModel || !connected || !modelExportFolder.trim()} onClick={() => void exportModel()}>{t("Export model package", "匯出模型套件")}</button>
+          </div>
+        </details>
         {activeModel && <div className="anomaly-model-status" data-testid="anomaly-model-status">
           <strong>{activeModel.source === "loaded" ? "模型已載入" : activeModel.saved ? "模型已保存" : "模型已建立"}</strong>
           <span>{activeModel.meta.model} · {activeModel.meta.score_mode} · {activeModel.meta.target_res} · {activeModel.summary.n_objects} 個物件</span>
@@ -443,6 +528,25 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
           <span>Normal Bank {activeModel.summary.has_normal_bank ? "已建立" : "未建立（object score）"} · embedding D={activeModel.meta.obj_dim ?? "—"}</span>
           <small>模型 ID {activeModel.model_id}</small>
         </div>}
+        {activeModel?.training_available && <details data-testid="anomaly-training-review"
+          onToggle={(event) => setTrainingReviewOpen(event.currentTarget.open)}>
+          <summary>{t("Review Normal Bank training samples", "框選訓練資料中的正常／瑕疵範例")}</summary>
+          <div className="anomaly-review-actions">
+            <span>{t(
+              `${trainingMarkedGood} normal · ${trainingMarkedBad} defects. Build the Normal Bank again to use the reviewed samples.`,
+              `已標記正常 ${trainingMarkedGood} · 瑕疵 ${trainingMarkedBad}。重新建立 Normal Bank，即可使用這批人工確認的範例。`,
+            )}</span>
+            <button type="button" className="secondary-action" disabled={working || scoreWorking || !(trainingMarkedGood || trainingMarkedBad)}
+              onClick={() => setTrainingMarks({ modelId: activeModel.model_id, verdicts: {} })}>{t("Clear marks", "清除標記")}</button>
+          </div>
+          {trainingReviewOpen && <Suspense fallback={<p role="status">{t("Loading training plot…", "正在載入訓練散點圖…")}</p>}>
+            <AnomalyTrainingScatter key={activeModel.model_id} modelId={activeModel.model_id} disabled={working || scoreWorking}
+              onMarkSelection={(indices, verdict) => setTrainingMarks({
+                modelId: activeModel.model_id,
+                verdicts: { ...trainingVerdicts, ...Object.fromEntries(indices.map((index) => [String(index), verdict])) },
+              })} />
+          </Suspense>}
+        </details>}
       </section>
 
       <section className="anomaly-card" aria-labelledby="anomaly-score-title" data-testid="anomaly-score-workspace">
@@ -470,6 +574,13 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
           <small>結果 {run.run_id.slice(0, 12)} · bank SHA-256 {run.model_bank_sha256.slice(0, 16)}… · revision {run.revision} · 已對齊 few-shot {run.fewshot_aligned} 筆</small>
         </div>}
       </section>
+
+      <AnomalySelectionWorkspace model={activeModel} targets={splitLines(targetFoldersText)} run={run}
+        disabled={!connected || working || scoreWorking} onCurationCountChange={onCurationCountChange} onModelSaved={refreshModels} />
+      {run && <AnomalyInteractiveSampling key={run.run_id} run={run} trainingModelId={activeModel?.training_available ? activeModel.model_id : undefined}
+        disabled={!connected || working || scoreWorking} onCurationCountChange={onCurationCountChange} />}
+      {run && <AnomalyPatchPredictions key={`${run.run_id}-${run.revision}`} run={run} disabled={!connected || working || scoreWorking}
+        onOpen={onOpenPatchPredictions ? (predictionFolder) => onOpenPatchPredictions(predictionFolder, scoredFolders) : undefined} />}
 
       {run && <section className="anomaly-card" aria-labelledby="anomaly-prelabel-title" data-testid="anomaly-prelabel-workspace">
         <div className="eyebrow">M11 · PRELABEL</div>
@@ -559,12 +670,19 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
           <button type="submit" className="secondary-action">套用篩選</button>
         </form>
         <Suspense fallback={<p role="status">正在載入分數圖表…</p>}>
-          <AnomalyScoreCharts key={run.run_id} run={run} filters={appliedFilters} onQueueCandidates={(indices) =>
-            setSelectedCuration((current) => new Set([...current, ...indices]))} />
+          <AnomalyScoreCharts key={run.run_id} run={run} filters={appliedFilters} disabled={working || scoreWorking}
+            onQueueCandidates={(indices) => setSelectedCuration((current) => new Set([...current, ...indices]))}
+            onMarkSelection={(indices, verdict) => setDraftConfirmed((current) => ({
+              ...current, ...Object.fromEntries(indices.map((index) => [String(index), verdict])),
+            }))} />
         </Suspense>
         <div className="anomaly-review-actions">
           <span>依異常分數由高至低排列 · 篩選結果 {objectTotal} 筆。確認標籤用來重估門檻，單筆結果仍依分數與門檻分類。</span>
           <div className="anomaly-review-buttons">
+            <button type="button" className="secondary-action" data-testid="anomaly-seed-normal" disabled={working || scoreWorking || run.n_objects === 0}
+              onClick={() => void stageReviewSeeds(false)}>{t("Mark the 12 lowest scores as normal", "標記分數最低的 12 個為正常")}</button>
+            <button type="button" className="secondary-action" disabled={working || scoreWorking || !(run.confirmed_count || Object.keys(draftConfirmed).length)}
+              onClick={() => void stageReviewSeeds(true)}>{t("Clear review marks", "清除人工標記")}</button>
             <button type="button" className="secondary-action" data-testid="anomaly-add-selected-curation" disabled={working || scoreWorking || curationWorking || selectedCuration.size === 0} onClick={() => void addSelectedToCuration()}>
               {curationWorking ? "正在加入…" : `加入策展清單（${selectedCuration.size}）`}
             </button>
@@ -609,6 +727,8 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
                   <img className="anomaly-object-heatmap" src={api.anomalyObjectImageUrl(run.run_id, item.index, "heatmap")} alt={`${item.filename} Patch 異常熱圖`} />
                   <figcaption>紅＝相對 Normal Bank 不相似，不是 DINO attention。</figcaption>
                 </figure>}
+                <AnomalyObjectExplanation key={`${run.run_id}-${run.revision}-${item.index}`} run={run} index={item.index} filename={item.filename}
+                  classes={activeModel?.summary.eligible_classes ?? []} hasHead={activeModel?.summary.has_head ?? false} />
               </div>
             </article>;
           })}
@@ -620,7 +740,7 @@ export default function AnomalyBankWorkspace({ models, connected, onCurationCoun
           <button type="button" className="secondary-action" disabled={objectOffset + objects.length >= objectTotal} onClick={() => void loadObjects(objectOffset + 40).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : "讀取評分清單失敗。"))}>下一頁</button>
         </div>
       </section>}
-      <p className="anomaly-boundary" data-testid="anomaly-boundary">目前包含建模、Normal Bank 保存／載入、目標資料夾評分、異常候選加入策展清單與原圖匯出。評分結果跨 worker 保存、完整 Streamlit 數值 parity 與 NativeApp 資料夾權限仍未驗收；加入清單的候選仍需人工覆核。</p>
+      <p className="anomaly-boundary" data-testid="anomaly-boundary">{t("Review candidate images before labeling or exporting.", "送標或匯出前，請人工覆核候選影像。")}</p>
     </main>
   );
 }

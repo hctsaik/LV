@@ -42,13 +42,17 @@ def _object_embeddings(meta, model, embed_fn, pad: float = 0.12,
     return np.vstack(out) if out else np.zeros((0, 384), dtype=np.float32)
 
 
+def anomaly_record_identity(record: dict) -> tuple:
+    return (str(record["image_path"]), tuple(record["bbox"]), int(record["obj_index"]), record.get("label", ""))
+
+
 def run_pipeline(image_paths, class_names, *, mode: str = "two_stage",
                  score_mode: str = "patch", sample_n: int = 64,
                  confirmed: dict | None = None, contamination: float = 0.05,
                  cache_dir=None, model: str = "dinov2_vits14", target_res: int = 224,
                  extractor=None, embed_fn=None, progress=None,
                  external_bank=None, external_ref=None,
-                 object_source: str = "yolo") -> dict:
+                 object_source: str = "yolo", confirmed_objects: dict | None = None) -> dict:
     from anomaly_classify import classify
     from bootstrap_cluster import cluster_objects
     from interaction import (compute_outlier_scores, discover_yolo_objects,
@@ -72,6 +76,14 @@ def run_pipeline(image_paths, class_names, *, mode: str = "two_stage",
                 "auroc": None, "n_bad": 0, "candidates": [], "cluster": None,
                 "coords2d": None, "skipped": skipped}
 
+    confirmed = {int(k): v for k, v in (confirmed or {}).items()
+                 if str(v) in ("good", "bad")}
+    if confirmed_objects:
+        discovered = {anomaly_record_identity(record): index for index, record in enumerate(meta)}
+        if not confirmed_objects.keys() <= discovered.keys():
+            raise ValueError("找不到已確認的訓練物件，請確認資料夾、物件來源和類別設定，或清除標記。")
+        confirmed.update((discovered[identity], verdict) for identity, verdict in confirmed_objects.items())
+
     def _p(frac, text):
         if progress:
             try:
@@ -91,8 +103,6 @@ def run_pipeline(image_paths, class_names, *, mode: str = "two_stage",
     cl = cluster_objects(obj_emb)
     candidates = [int(i) for i in np.where(cl["candidate_mask"])[0]]
 
-    confirmed = {int(k): v for k, v in (confirmed or {}).items()
-                 if str(v) in ("good", "bad")}
     good_idx = sorted(i for i, v in confirmed.items() if v == "good" and 0 <= i < N)
     bad_idx = {i for i, v in confirmed.items() if v == "bad"}
     # 正常集(memory bank 來源)優先序:有確認 good → 僅用乾淨 few-shot;否則用正常密群。
@@ -175,7 +185,7 @@ def run_pipeline(image_paths, class_names, *, mode: str = "two_stage",
             "n_bad": res["n_bad"], "candidates": candidates, "cluster": cl,
             "coords2d": None, "obj_emb": obj_emb, "normal_set": normal_set,
             "bank": bank, "scores": scores, "score_mode": score_mode,
-            "skipped": skipped}
+            "skipped": skipped, "confirmed": confirmed}
 
 
 # ── routing (純函式、streamlit-free、確定性;設計 3_Architect_Design/M6_unified_al_screen.md)──

@@ -1,15 +1,35 @@
 """Stateless calculations for the image-level embedding coverage workflow."""
 from __future__ import annotations
 
+from collections import Counter
+from pathlib import Path
 from typing import Literal, Sequence
 
 import numpy as np
+from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from sklearn.manifold import TSNE
+from sklearn.neighbors import NearestNeighbors
 
-from interaction import sparsity_scores
+from interaction import (
+    CAUSE_H0, CAUSE_H1, CAUSE_H5, annotation_boxes_for_image, bbox_to_pixels, diagnose_sparse_points,
+    parse_yolo_boxes, sparsity_scores, yolo_label_path_for,
+)
+from safe_io import safe_open_image
+from signal_strength import SIGNAL_UNKNOWN, load_calibration, signal_level_for_image
+from visualize_embeddings import discover_images_classifier
 
 CoverageMethod = Literal["pca", "tsne", "umap", "lda", "sumap"]
+COVERAGE_SPARSE_PERCENTILE = 80
+
+
+def coverage_has_annotations(folders: Sequence[str]) -> bool:
+    records = discover_images_classifier([Path(folder) for folder in folders if Path(folder).is_dir()], allow_flat=True)
+    for record in records[:25]:
+        path = Path(record["path"])
+        if yolo_label_path_for(path).exists() or annotation_boxes_for_image(path) is not None:
+            return True
+    return False
 
 
 def _l2_normalize_rows(values: np.ndarray) -> np.ndarray:
@@ -134,9 +154,107 @@ def coverage_sparsity(embeddings: np.ndarray, k: int) -> np.ndarray:
     return sparsity_scores(values, k=bounded_k)
 
 
-def sparse_threshold(scores: np.ndarray, percentile: float = 90.0) -> tuple[float, int]:
+def sparse_threshold(
+    scores: np.ndarray, percentile: float = COVERAGE_SPARSE_PERCENTILE,
+) -> tuple[float, int]:
     values = np.asarray(scores, dtype=np.float64)
     if values.size == 0:
         return 0.0, 0
     threshold = float(np.percentile(values, percentile))
     return threshold, int(np.sum(values >= threshold))
+
+
+def coverage_radius(embeddings: np.ndarray) -> float:
+    if len(embeddings) < 2:
+        return 0.0
+    neighbors = NearestNeighbors(metric="cosine", n_neighbors=2).fit(embeddings)
+    distances, _ = neighbors.kneighbors(embeddings)
+    return float(np.percentile(distances[:, 1], 75))
+
+
+def coverage_object_blocks(embeddings: np.ndarray, block_count: int) -> np.ndarray:
+    # The legacy block fitter uses the first three coordinates. Candidate
+    # matching separately uses the centroid of the full embedding vectors.
+    fitted = KMeans(n_clusters=min(block_count, len(embeddings)), n_init=4, random_state=42)
+    points = _pad_coordinates(np.asarray(embeddings, dtype=float), 3)
+    return fitted.fit_predict(points)
+
+
+def coverage_block_projection(
+    main: np.ndarray, candidates: np.ndarray, method: CoverageMethod, dimension: int,
+) -> tuple[np.ndarray, str, list[str]]:
+    combined = np.vstack([main, candidates])
+    if method == "sumap" or method == "lda":
+        groups = ["主資料"] * len(main) + ["候選"] * len(candidates)
+        coordinates, used_method, warnings = coverage_projection(combined, groups, method, dimension)
+        if used_method == "lda":
+            components = min(dimension - 1, combined.shape[1])
+            complement = PCA(n_components=components, random_state=42).fit_transform(_l2_normalize_rows(combined))
+            coordinates = _pad_coordinates(np.column_stack([coordinates[:, 0], complement]), dimension)
+        return coordinates, used_method, warnings
+    if not len(candidates):
+        return coverage_projection(main, ["主資料"] * len(main), method, dimension)
+
+    values = _l2_normalize_rows(main)
+    targets = _l2_normalize_rows(candidates)
+    components = min(dimension, len(values) - 1, values.shape[1])
+    warnings = []
+    if method == "umap" and len(values) > components + 1:
+        try:
+            import umap
+
+            reducer = umap.UMAP(n_components=components, n_neighbors=min(15, len(values) - 1), random_state=42)
+            training = reducer.fit_transform(values)
+            projected = reducer.transform(targets)
+            return _pad_coordinates(np.vstack([training, projected]), dimension), "umap", warnings
+        except (ImportError, ValueError):
+            warnings.append("UMAP 無法投影候選資料。已改用 PCA。")
+    elif method == "umap":
+        warnings.append("主資料樣本不足以投影 UMAP。已改用 PCA。")
+    elif method == "tsne":
+        warnings.append("t-SNE 無法將候選投影至既有座標。已改用 PCA。")
+
+    reducer = PCA(n_components=components, random_state=42).fit(values)
+    coordinates = np.vstack([reducer.transform(values), reducer.transform(targets)])
+    return _pad_coordinates(coordinates, dimension), "pca", warnings
+
+
+def coverage_root_causes(
+    embeddings: np.ndarray, records: Sequence[dict], paths: Sequence[Path],
+    *, k: int, s1_consistency: float,
+) -> dict:
+    scores = coverage_sparsity(embeddings, k)
+    threshold, _ = sparse_threshold(scores)
+    indices = [int(index) for index in np.argsort(scores)[::-1][:50] if scores[index] >= threshold]
+    result: dict = {"sample_count": len(records), "sparse_count": len(indices), "causes": [],
+                    "add_data_count": 0, "physical_limit_count": 0}
+    if not indices or len(records) < 30:
+        return result
+
+    type_from = (load_calibration() or {}).get("type_from")
+
+    def signal_for(index: int) -> str:
+        path, record = Path(paths[index]), records[index]
+        bbox = record.get("bbox")
+        if bbox is None:
+            boxes = parse_yolo_boxes(yolo_label_path_for(path))
+            if len(boxes) != 1:
+                return SIGNAL_UNKNOWN
+            bbox = boxes[0][1:]
+        image = safe_open_image(path, mode=None)
+        if image is None:
+            return SIGNAL_UNKNOWN
+        image_type = None
+        if type_from in ("class", "label"):
+            image_type = str(record.get("label") or "") or None
+        elif type_from == "parent":
+            image_type = path.parent.name
+        return signal_level_for_image(path, bbox_to_pixels(*bbox, *image.size), image_type=image_type)
+
+    diagnostics = diagnose_sparse_points(
+        embeddings, [str(record.get("label", "")) for record in records], indices,
+        s1_consistency=s1_consistency, radius=coverage_radius(embeddings), signal_level_for=signal_for,
+    )
+    counts = Counter(item["cause"] for item in diagnostics)
+    return {**result, "causes": [{"cause": cause, "count": count} for cause, count in counts.most_common()],
+            "add_data_count": counts[CAUSE_H1] + counts[CAUSE_H5], "physical_limit_count": counts[CAUSE_H0]}

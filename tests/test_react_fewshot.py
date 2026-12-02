@@ -100,6 +100,28 @@ def test_fewshot_builds_yolo_bank_without_anomaly_model_and_reopens_it(
     assert {path: path.read_bytes() for path in source_hashes} == source_hashes
 
 
+def test_fewshot_imports_legacy_bank_and_reopens_with_head_readiness(monkeypatch, tmp_path: Path):
+    from sample_bank import save_sample_bank
+
+    source = tmp_path / "fewshot_sample_bank"
+    save_sample_bank(source, {
+        "model": "fixture-model", "target_res": 224, "labels": np.array(["scratch"] * 8 + ["stain"] * 8),
+        "vectors": np.ones((16, 4), dtype=np.float32), "provenance": [],
+    })
+    before = {file.name: file.read_bytes() for file in source.iterdir()}
+    with _client(monkeypatch, tmp_path) as worker:
+        response = worker.post("/api/v1/fewshot/sample-banks/import", json={"folder": str(source)})
+        assert response.status_code == 201, response.text
+        imported = response.json()["sample_bank"]
+        assert imported["training_head_ready"] is True
+        assert imported["class_counts"] == {"scratch": 8, "stain": 8}
+        assert str(source) not in response.text
+    with _client(monkeypatch, tmp_path) as next_worker:
+        reopened = next_worker.get(f"/api/v1/fewshot/sample-banks/{imported['sample_bank_id']}")
+        assert reopened.status_code == 200 and reopened.json()["sample_bank"] == imported
+    assert before == {file.name: file.read_bytes() for file in source.iterdir()}
+
+
 def test_fewshot_whole_image_mode_needs_no_yolo_labels(monkeypatch, tmp_path: Path):
     samples = _samples(tmp_path / "whole-image-samples", with_labels=False)
     with _client(monkeypatch, tmp_path) as worker:

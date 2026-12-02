@@ -1,5 +1,8 @@
 [tool.pytest.ini_options]
-markers = ["e2e: browser end-to-end tests (slow, needs chromium)"]
+markers = [
+  "e2e: browser end-to-end tests (slow, needs chromium)",
+  "react_default_locale: let the React page use its initial interface language",
+]
 addopts = "-ra"
 
 [tool.black]

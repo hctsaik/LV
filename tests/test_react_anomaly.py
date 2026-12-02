@@ -78,6 +78,18 @@ def wait_for_score_job(client: TestClient, job_id: str) -> dict:
     raise AssertionError("anomaly scoring job did not finish")
 
 
+def wait_for_selection_job(client: TestClient, response) -> dict:
+    assert response.status_code == 202, response.text
+    job_id = response.json()["job_id"]
+    for _ in range(250):
+        job = client.get(f"/api/v1/anomaly/selection/jobs/{job_id}").json()
+        if job["state"] not in {"queued", "running"}:
+            assert job["state"] == "completed", job
+            return job["result"]
+        time.sleep(0.02)
+    raise AssertionError("selection job did not finish")
+
+
 def test_anomaly_bank_build_save_and_fresh_worker_load(monkeypatch, tmp_path: Path):
     train = tmp_path / "training"
     train.mkdir()
@@ -98,6 +110,16 @@ def test_anomaly_bank_build_save_and_fresh_worker_load(monkeypatch, tmp_path: Pa
         built = job["result"]
         assert built["summary"]["has_normal_bank"] is True
         assert str(tmp_path) not in str(job)
+        model_output = tmp_path / "exported_bank"
+        model_output.mkdir()
+        export_route = f"/api/v1/anomaly/models/{built['model_id']}/export"
+        assert first_worker.post(export_route, json={"folder": str(train)}).status_code == 422
+        exported = first_worker.post(export_route, json={"folder": str(model_output)})
+        assert exported.status_code == 201, exported.text
+        bank_folder = model_output / exported.json()["folder_name"]
+        assert {path.name for path in bank_folder.iterdir()} == {"bank.npz", "projection.npz", "meta.json", "fewshot.json", "manifest.json"}
+        assert first_worker.post(export_route, json={"folder": str(model_output)}).status_code == 409
+        assert first_worker.get("/api/v1/anomaly/models").json()["items"][0]["saved"] is False
         model_id = built["model_id"]
 
         saved = first_worker.post(f"/api/v1/anomaly/models/{model_id}/save")
@@ -136,15 +158,157 @@ def test_anomaly_model_rejects_unknown_model_without_creating_job(monkeypatch, t
         assert client.get("/api/v1/anomaly/models").json()["items"] == []
 
 
+def test_anomaly_imports_existing_streamlit_bank_and_keeps_original(monkeypatch, tmp_path: Path):
+    from anomaly_bank_store import save_bank
+
+    legacy = tmp_path / "streamlit-bank"
+    bundle = fixture_builder({"model_id": "fixture-model"})
+    meta = {key: value for key, value in bundle["meta"].items() if key not in {"object_source", "label_semantic"}}
+    save_bank(legacy, vectors=bundle["bank_vectors"], projection=bundle["projection"], meta=meta, fewshot=bundle["fewshot"])
+    before = {file.name: file.read_bytes() for file in legacy.iterdir()}
+    with make_app(monkeypatch, tmp_path) as client:
+        response = client.post("/api/v1/anomaly/models/import", json={"folder": str(legacy)})
+        assert response.status_code == 201, response.text
+        loaded = response.json()["model"]
+        assert loaded["saved"] and loaded["summary"]["has_normal_bank"]
+        assert loaded["meta"]["object_source"] == "yolo"
+        assert loaded["meta"]["label_semantic"] == "object"
+        assert str(legacy) not in response.text
+    with make_app(monkeypatch, tmp_path) as next_worker:
+        response = next_worker.post("/api/v1/anomaly/models/load", json={"model_id": loaded["model_id"]})
+        assert response.status_code == 200, response.text
+    assert before == {file.name: file.read_bytes() for file in legacy.iterdir()}
+
+
+def test_anomaly_build_accepts_legacy_one_stage_and_560_resolution(monkeypatch, tmp_path: Path):
+    requests = []
+
+    def builder(request, *, progress):
+        requests.append(request)
+        return fixture_builder(request, progress=progress)
+
+    with make_app(monkeypatch, tmp_path, anomaly_model_builder=builder) as client:
+        response = client.post("/api/v1/anomaly/models/jobs", json={
+            "train_folders": [str(tmp_path)], "model_id": "fixture-model", "mode": "one_stage", "target_res": 560,
+        })
+        assert response.status_code == 202, response.text
+        assert wait_for_job(client, response.json()["job_id"])["state"] == "completed"
+    assert requests[0]["mode"] == "one_stage"
+    assert requests[0]["target_res"] == 560
+
+
+def test_training_selection_rebuilds_against_matching_objects(monkeypatch, tmp_path: Path):
+    from PIL import Image
+    import anomaly_tool
+    import bootstrap_cluster
+    import object_eval
+
+    train = tmp_path / "training"
+    train.mkdir()
+    paths = [train / f"example_{index}.png" for index in range(3)]
+    rows = np.asarray([[1, 0], [0, 1], [-1, 0]], dtype=np.float32)
+    for path in paths:
+        Image.new("RGB", (32, 24), "white").save(path)
+    monkeypatch.setattr(object_eval, "list_images", lambda _root: list(paths))
+    monkeypatch.setattr(anomaly_tool, "_object_embeddings", lambda meta, *_args, **_kwargs:
+                        rows[[int(row["image_path"].stem.rsplit("_", 1)[1]) for row in meta]])
+    monkeypatch.setattr(bootstrap_cluster, "cluster_objects", lambda matrix: {
+        "candidate_mask": np.zeros(len(matrix), dtype=bool), "normal_mask": np.ones(len(matrix), dtype=bool),
+    })
+    args = {"train_folders": [str(train)], "model_id": "fixture-model", "score_mode": "object", "object_source": "whole_image"}
+    with make_app(monkeypatch, tmp_path, anomaly_model_builder=None) as client:
+        raised = client.post("/api/v1/anomaly/models/jobs", json=args)
+        original = wait_for_job(client, raised.json()["job_id"])
+        assert original["state"] == "completed", original
+        model = original["result"]
+        assert model["training_available"] and model["training_confirmed"] == {}
+        model_id = model["model_id"]
+        plot = client.get(f"/api/v1/anomaly/models/{model_id}/training/projection")
+        assert plot.status_code == 200, plot.text
+        assert plot.json()["total"] == 3 and str(train) not in plot.text
+        preview = client.get(f"/api/v1/anomaly/models/{model_id}/training/objects/1/preview.jpg")
+        assert preview.status_code == 200 and preview.headers["content-type"] == "image/jpeg"
+        invalid = client.post("/api/v1/anomaly/models/jobs", json=args | {"training_model_id": model_id, "confirmed": {"99": "good"}})
+        assert invalid.status_code == 422
+        paths.reverse()
+        rebuilt = client.post("/api/v1/anomaly/models/jobs", json=args | {"training_model_id": model_id, "confirmed": {"0": "good", "1": "bad"}})
+        assert rebuilt.status_code == 202, rebuilt.text
+        latest = wait_for_job(client, rebuilt.json()["job_id"])
+        assert latest["state"] == "completed", latest
+        assert latest["result"]["training_confirmed"] == {"2": "good", "1": "bad"}
+        assert client.get(f"/api/v1/anomaly/models/{model_id}/training/projection").status_code == 404
+        bundle = client.app.state.anomaly_models[latest["model_id"]]
+        np.testing.assert_array_equal(bundle["projection"]["good_obj_emb"], rows[[0]])
+
+
+def test_anomaly_batch_resumes_checkpoints_and_monitor_preserves_reviews(monkeypatch, tmp_path: Path):
+    from PIL import Image
+    import al_batch
+
+    targets = tmp_path / "targets"
+    targets.mkdir()
+    for index in range(21):
+        Image.new("RGB", (32, 32), (index, 45, 110)).save(targets / f"{index:02d}.png")
+    before = {path.name: path.read_bytes() for path in targets.iterdir()}
+    score_calls = []
+
+    def scorer(records, *_):
+        score_calls.append(len(records))
+        return np.array([int(Path(row["image_path"]).stem) / 25 for row in records]), None, {}
+
+    def builder(request, *, progress):
+        model = fixture_builder(request, progress=progress)
+        model["meta"]["object_source"] = "whole_image"
+        return model
+
+    monkeypatch.setattr(al_batch, "_score_batch", scorer)
+    with make_app(monkeypatch, tmp_path, anomaly_model_builder=builder) as client:
+        created = client.post("/api/v1/anomaly/models/jobs", json={"train_folders": [str(targets)], "model_id": "fixture-model"})
+        assert wait_for_job(client, created.json()["job_id"])["state"] == "completed"
+        request = {"target_folders": [str(targets)], "k": 10, "objective": "novelty"}
+        batch = wait_for_selection_job(client, client.post("/api/v1/anomaly/batch/jobs", json={**request, "resume": False}))
+        assert batch["done"] and batch["objects_scored"] == 21
+        assert score_calls == [20, 1]
+        resumed = wait_for_selection_job(client, client.post("/api/v1/anomaly/batch/jobs", json={**request, "resume": True}))
+        assert score_calls == [20, 1]
+        assert resumed["candidates"] == batch["candidates"]
+        assert str(targets) not in str(resumed)
+        batch_root = f"/api/v1/anomaly/batch/{resumed['batch_id']}"
+        assert client.get(f"{batch_root}/items/0/preview.jpg").status_code == 200
+        cart = client.post(f"{batch_root}/curation", json={"indices": [0]})
+        assert cart.status_code == 201 and cart.json()["total"] == 1
+
+        monitor = client.post("/api/v1/anomaly/monitors", json={**request, "workspace_dir": str(tmp_path / "monitor")})
+        assert monitor.status_code == 201, monitor.text
+        monitor_root = f"/api/v1/anomaly/monitors/{monitor.json()['workspace_id']}"
+        queue = wait_for_selection_job(client, client.post(f"{monitor_root}/scan"))
+        assert len(queue["items"]) == 10
+        item = queue["items"][0]["item_id"]
+        assert client.get(f"{monitor_root}/items/0/preview.jpg").status_code == 200
+        labeled = client.post(f"{monitor_root}/labels", json={"item_id": item, "decision": "good"})
+        assert labeled.status_code == 200, labeled.text
+        assert labeled.json()["items"][0]["human_decision"] == "good"
+        queue = wait_for_selection_job(client, client.post(f"{monitor_root}/scan"))
+        assert item not in {row["item_id"] for row in queue["items"]}
+        assert client.get(f"{monitor_root}/profile.yaml").status_code == 200
+    assert before == {path.name: path.read_bytes() for path in targets.iterdir()}
+
+
 def test_anomaly_score_rank_confirm_reapply_and_heatmap(monkeypatch, tmp_path: Path):
+    import base64
     import hashlib
     from io import BytesIO
+    from types import SimpleNamespace
     from zipfile import ZipFile
 
     from PIL import Image
 
-    image_path = tmp_path / "target.png"
+    target_dir = tmp_path / "target_images"
+    target_dir.mkdir()
+    image_path = target_dir / "target.png"
     Image.new("RGB", (96, 64), (120, 140, 160)).save(image_path)
+    monkeypatch.setenv("LV_OUTPUT_DIR", str(tmp_path / "output"))
+    monkeypatch.setenv("CIM_LOG_DIR", str(tmp_path / "cim_log"))
 
     def scorer(request, bundle, *, progress=None):
         if progress:
@@ -164,7 +328,7 @@ def test_anomaly_score_rank_confirm_reapply_and_heatmap(monkeypatch, tmp_path: P
             "auroc": None,
             "score_mode": "patch",
             "model_id": bundle["meta"]["model"],
-            "model_meta": bundle["meta"],
+            "model_meta": {**bundle["meta"], "model": "dinov2_vits14"},
             "model_bank_sha256": "a" * 64,
             "object_source": "yolo",
             "bank": object(),
@@ -177,6 +341,7 @@ def test_anomaly_score_rank_confirm_reapply_and_heatmap(monkeypatch, tmp_path: P
         }
 
     import anomaly_score
+    import dino_explain
     import patch_features
 
     monkeypatch.setattr(
@@ -190,6 +355,18 @@ def test_anomaly_score_rank_confirm_reapply_and_heatmap(monkeypatch, tmp_path: P
         lambda _feats, _grid, _bank: (0.9, np.asarray([[0.1, 0.9]], dtype=np.float32)),
     )
 
+    def attention_fixture(request):
+        values = np.asarray([[0.2, 0.7]], dtype=np.float32)
+        assert request.scope == "object_crop" and request.method == "single_head" and request.head_index == 1
+        assert request.crop_bbox_px != (0, 0, 96, 64)
+        return SimpleNamespace(input_image=request.image, grid=values.shape, display_patch_scores=values,
+                               as_dict=lambda: {"method": request.method, "head_index": request.head_index})
+
+    monkeypatch.setattr(dino_explain, "attention_map", attention_fixture)
+    monkeypatch.setattr(patch_features, "embed_objects_patch", lambda records, **kwargs: [
+        {"feats": np.ones((2, 3), dtype=np.float32), "grid": (1, 2)} for _ in records
+    ])
+
     with make_app(monkeypatch, tmp_path, anomaly_scorer=scorer) as client:
         created = client.post("/api/v1/anomaly/models/jobs", json={
             "train_folders": [str(tmp_path)],
@@ -202,7 +379,7 @@ def test_anomaly_score_rank_confirm_reapply_and_heatmap(monkeypatch, tmp_path: P
         assert model_job["state"] == "completed", model_job
 
         scored = client.post("/api/v1/anomaly/score-jobs", json={
-            "target_folders": [str(tmp_path)],
+            "target_folders": [str(target_dir)],
             "contamination": 0.05,
         })
         assert scored.status_code == 202, scored.text
@@ -233,6 +410,10 @@ def test_anomaly_score_rank_confirm_reapply_and_heatmap(monkeypatch, tmp_path: P
         estimate = client.get(f"/api/v1/anomaly/runs/{run_id}/cost-curve?expected_revision=1").json()
         assert (estimate["n_good"], estimate["n_bad"], estimate["curve"]) == (0, 0, None)
         assert client.get(f"/api/v1/anomaly/runs/{run_id}/cost-curve?expected_revision=1&cost_ratio=0").status_code == 422
+        ab_endpoint = "/api/v1/anomaly/method-comparison"
+        method_a = client.put(f"{ab_endpoint}/A", json={"expected_revision": 1, "run_id": run_id})
+        assert method_a.json()["slots"]["A"]["n_objects"] == 2
+        assert client.post(ab_endpoint, json={"expected_revision": 1, "run_id": run_id}).status_code == 409
         unavailable = client.post(f"/api/v1/anomaly/runs/{run_id}/prelabel/preview", json={
             "expected_revision": 1,
             "min_conf": 0.5,
@@ -247,6 +428,29 @@ def test_anomaly_score_rank_confirm_reapply_and_heatmap(monkeypatch, tmp_path: P
         heatmap = client.get(f"/api/v1/anomaly/runs/{run_id}/objects/0/heatmap.png")
         assert heatmap.status_code == 200
         assert heatmap.headers["content-type"] == "image/png"
+        explanation = client.post(f"/api/v1/anomaly/runs/{run_id}/objects/0/explanation", json={
+            "expected_revision": 1, "method": "attention", "attention_method": "single_head", "head_index": 1, "grid": True,
+        })
+        assert explanation.status_code == 200, explanation.text
+        evidence = explanation.json()
+        assert evidence["metadata"] == {"method": "single_head", "head_index": 1}
+        assert base64.b64decode(evidence["overlay"]).startswith(b"\x89PNG\r\n\x1a\n")
+        locked = client.post(f"/api/v1/anomaly/runs/{run_id}/objects/0/explanation", json={"expected_revision": 1, "method": "gradcam"})
+        assert locked.status_code == 422 and "分類頭" in locked.json()["message"]
+
+        predicted = wait_for_selection_job(client, client.post(f"/api/v1/anomaly/runs/{run_id}/patch-predictions/jobs", json={"expected_revision": 1}))
+        assert predicted["n_images"] == 1 and predicted["n_boxes"] == 2 and str(tmp_path) not in str(predicted)
+        from react_anomaly import anomaly_prediction_directory
+        output = anomaly_prediction_directory(predicted["prediction_folder"].split(":", 1)[1])
+        assert (output / "classes.txt").read_text() == "defect\n"
+        assert all(len(line.split()) == 6 for line in (output / "labels" / "target.txt").read_text().splitlines())
+        visual_run = {"mode": "detector", "records": [{}], "image_paths": [str(image_path)]}
+        client.app.state.runs["fixture-detector"] = visual_run
+        mining = client.post("/api/v1/runs/fixture-detector/prediction-mining", json={"prediction_folder": predicted["prediction_folder"]})
+        assert mining.status_code == 200, mining.text
+        assert mining.json()["compared"] == 1 and mining.json()["totals"]["fp"] == 1
+        client.app.state.runs["fixture-detector"] = visual_run | {"image_paths": [str(tmp_path / "outside.png")]}
+        assert client.post("/api/v1/runs/fixture-detector/prediction-mining", json={"prediction_folder": predicted["prediction_folder"]}).status_code == 422
 
         original_sha256 = hashlib.sha256(image_path.read_bytes()).hexdigest()
         curated = client.post(f"/api/v1/anomaly/runs/{run_id}/curation/items", json={
@@ -286,6 +490,47 @@ def test_anomaly_score_rank_confirm_reapply_and_heatmap(monkeypatch, tmp_path: P
         assert reapply.json()["n_bad"] == 2
         assert reapply.json()["auroc"] == 0.0
         assert reapply.json()["model_bank_sha256"] == run["model_bank_sha256"]
+        updated_method = {"expected_revision": 2, "run_id": run_id, "group_by_folder": True}
+        method_b = client.put(f"{ab_endpoint}/B", json=updated_method)
+        assert method_b.status_code == 200, method_b.text
+        paired = client.post(ab_endpoint, json=updated_method)
+        assert paired.status_code == 200, paired.text
+        assert paired.json()["stats"]["n"] == 2 and paired.json()["stats"]["n_units"] == 1
+        assert str(tmp_path) not in paired.text
+        review_url = f"/api/v1/anomaly/runs/{run_id}/review-seeds"
+        assert client.get(review_url + "?expected_revision=1").status_code == 409
+        assert client.get(review_url + "?expected_revision=2").json() == {"lowest": [0, 1], "confirmed": [0, 1]}
+        metadata_endpoint = f"/api/v1/anomaly/runs/{run_id}/method-comparison/metadata"
+        metadata = client.post(metadata_endpoint, json={"expected_revision": 2, "csv_text":
+            f"sha256,batch\n{original_sha256},wafer-7\nmissing,wafer-9\n"})
+        assert metadata.status_code == 200, metadata.text
+        assert metadata.json()["metadata"] == {"fields": ["batch"], "n_rows": 2, "n_matched_images": 1,
+                                                 "n_unmatched_images": 0, "n_unmatched_rows": 1, "warnings": []}
+        assert client.get(metadata_endpoint + "?expected_revision=2").json() == metadata.json()
+        blocked_pair = client.post(ab_endpoint, json=updated_method | {"group_by_folder": False, "metadata_field": "batch"})
+        assert blocked_pair.status_code == 200 and blocked_pair.json()["stats"]["n_units"] == 1
+        assert "wafer-7" not in blocked_pair.text
+        sampling_api = f"/api/v1/anomaly/runs/{run_id}/sampling"
+        strategy = client.get(f"{sampling_api}?expected_revision=2&k=2&per_cluster=1")
+        assert strategy.status_code == 200, strategy.text
+        options = strategy.json()["options"]
+        assert all(options[key] is None for key in ("novelty", "confusion", "balanced"))
+        assert [row["index"] for row in options["pure"]] == [0, 1]
+        references = client.get(f"/api/v1/anomaly/references/{run_id}?query=target.png").json()
+        assert references["total"] == 2 and references["items"][0]["filename"] == "target.png"
+        near = client.post(f"/api/v1/anomaly/runs/{run_id}/similar", json={
+            "expected_revision": 2, "k": 2, "reference_run_id": run_id, "reference_index": 0,
+        })
+        assert near.status_code == 200, near.text
+        assert [row["index"] for row in near.json()["items"]] == [1]
+        selection = {"expected_revision": 2, "indices": [0, 1], "strategy": "pure"}
+        sample_cart = client.post(f"{sampling_api}/curation", json=selection)
+        assert sample_cart.json() == {"added": 1, "skipped": 1, "total": 2}
+        sent = client.post(f"{sampling_api}/labeling", json=selection)
+        assert sent.status_code == 201, sent.text
+        assert sent.json()["sent"] == 1 and str(tmp_path) not in sent.text
+        assert client.post(f"{sampling_api}/labeling", json=selection).status_code == 422
+        assert hashlib.sha256(image_path.read_bytes()).hexdigest() == original_sha256
         stale = client.post(f"/api/v1/anomaly/runs/{run_id}/reapply", json={
             "expected_revision": 1,
             "contamination": 0.05,

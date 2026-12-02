@@ -863,6 +863,8 @@ def _run_coverage(
     method: str = "pca",
     dimension: int = 2,
     k: int = 10,
+    class_names: list[str] | None = None,
+    folder_grant_ids: list[str] | None = None,
 ) -> dict:
     response = client.post("/api/v1/coverage/jobs", json={
         "folders": [str(folder) for folder in folders],
@@ -871,12 +873,18 @@ def _run_coverage(
         "method": method,
         "dimension": dimension,
         "k": k,
+        "class_names": class_names or [],
+        "folder_grant_ids": folder_grant_ids or [],
     })
     assert response.status_code == 202, response.text
-    job_id = response.json()["job_id"]
+    return _wait_coverage_job(client, response.json()["job_id"])
+
+
+def _wait_coverage_job(client: TestClient, job_id: str, *, candidate: bool = False) -> dict:
     deadline = time.monotonic() + 15
+    job_endpoint = "candidate-jobs" if candidate else "jobs"
     while time.monotonic() < deadline:
-        status = client.get(f"/api/v1/coverage/jobs/{job_id}").json()
+        status = client.get(f"/api/v1/coverage/{job_endpoint}/{job_id}").json()
         if status["state"] in {"completed", "failed", "cancelled"}:
             return status
         time.sleep(0.02)
@@ -905,8 +913,9 @@ def test_case_lv_web_03_img_01_coverage_sparsity_projection_selection_inputs(
             vectors, vectors, k=2, candidates_in_reference=True,
         )
         assert np.allclose(run["sparsity"], expected)
-        assert run["sparse_threshold"] == pytest.approx(np.percentile(expected, 90))
-        assert run["sparse_count"] == int(np.sum(expected >= np.percentile(expected, 90)))
+        assert run["sparse_percentile"] == 80
+        assert run["sparse_threshold"] == pytest.approx(np.percentile(expected, 80))
+        assert run["sparse_count"] == int(np.sum(expected >= np.percentile(expected, 80)))
         assert len(run["points"]) == len(run["records"]) == 4
         assert "image_paths" not in run
         assert run["requested_method"] == "pca"
@@ -949,6 +958,11 @@ def test_case_lv_web_03_img_01_coverage_sparsity_projection_selection_inputs(
         )
         assert sparsity["k"] == 1
         assert np.allclose(sparsity["scores"], expected_k1)
+        assert sparsity["sparse_percentile"] == 80
+
+        diagnosis = client.post(f"/api/v1/coverage/runs/{run_id}/root-causes", json={}).json()
+        assert diagnosis["sample_count"] == 4
+        assert diagnosis["causes"] == []
 
         thumbnail = client.get(f"/api/v1/coverage/runs/{run_id}/images/0/thumbnail")
         assert thumbnail.status_code == 200
@@ -960,6 +974,27 @@ def test_case_lv_web_03_img_01_coverage_sparsity_projection_selection_inputs(
         path: hashlib.sha256(path.read_bytes()).hexdigest()
         for path in source_hashes
     }
+
+
+def test_case_lv_web_03_demo_and_root_causes_use_real_coverage_jobs(monkeypatch, tmp_path):
+    with _client(monkeypatch, tmp_path) as client:
+        demo = client.post("/api/v1/coverage/demo/jobs", json={"model_id": "dinov2_vits14", "method": "pca"})
+        assert demo.status_code == 202, demo.text
+        demo_job = _wait_coverage_job(client, demo.json()["job_id"])
+        assert demo_job["state"] == "completed", demo_job
+        demo_run = client.get(f"/api/v1/coverage/runs/{demo_job['run_id']}").json()
+        assert len(demo_run["records"]) >= 3
+        assert demo_run["unit"] == "image"
+
+        folder = tmp_path / "diagnostics"
+        folder.mkdir()
+        for index, color in enumerate(np.random.default_rng(24).integers(0, 255, size=(30, 3))):
+            Image.new("RGB", (16, 16), tuple(map(int, color))).save(folder / f"{index:02d}.png")
+        job = _run_coverage(client, [folder], k=10)
+        assert job["state"] == "completed", job
+        result = client.post(f"/api/v1/coverage/runs/{job['run_id']}/root-causes", json={"s1_consistency": 0}).json()
+        assert result == {"sample_count": 30, "sparse_count": 6, "causes": [{"cause": "H2 定義歧義", "count": 6}],
+                          "add_data_count": 0, "physical_limit_count": 0}
 
 
 @pytest.mark.parametrize("method", ["umap", "sumap", "lda"])
@@ -1241,6 +1276,13 @@ def test_case_lv_web_03_obj_01_object_coverage_filters_keep_global_alignment(
         assert len(alpha["blocks"]) == 4
         assert all(point.get("block_id") is not None for point in alpha["points"])
 
+        preview = client.get(f"/api/v1/coverage/runs/{job['run_id']}/images/0/thumbnail?full_context=true")
+        assert preview.status_code == 200, preview.text
+        image = Image.open(BytesIO(preview.content))
+        assert image.size == (64, 64)
+        red = np.asarray(image).astype(int)
+        assert (red[:, :, 0] - red[:, :, 1]).max() > 85
+
         beta_response = client.post(
             f"/api/v1/coverage/runs/{job['run_id']}/object-view",
             json={
@@ -1275,6 +1317,30 @@ def test_case_lv_web_03_obj_01_object_coverage_filters_keep_global_alignment(
     }
 
 
+def test_case_lv_web_03_auto_coverage_uses_yolo_annotations_and_taxonomy_fallback(monkeypatch, tmp_path):
+    folders, _ = _object_coverage_fixture(tmp_path / "auto-coverage")
+    parent = folders[0].parent
+    (parent / "classes.txt").unlink()
+    yaml = parent / "data.yaml"
+    yaml.write_text("names: [First class, Second class]\n", encoding="utf-8")
+
+    def object_loader(_model_id, **_kwargs):
+        return lambda crop: np.asarray(crop.convert("RGB"), dtype=np.float32).mean(axis=(0, 1))
+
+    with _client(monkeypatch, tmp_path, object_model_loader=object_loader) as client:
+        analyzed = _run_coverage(client, folders, unit="auto")
+        assert analyzed["state"] == "completed", analyzed
+        run = client.get(f"/api/v1/coverage/runs/{analyzed['run_id']}").json()
+        assert run["unit"] == "object"
+        assert {record["label"] for record in run["records"]} == {"First class", "Second class"}
+
+        yaml.unlink()
+        unnamed = _run_coverage(client, folders, unit="auto")
+        assert unnamed["state"] == "completed", unnamed
+        run = client.get(f"/api/v1/coverage/runs/{unnamed['run_id']}").json()
+        assert {record["label"] for record in run["records"]} == {"class_0", "class_1"}
+
+
 def test_case_lv_web_03_ref_01_candidate_pool_reference_and_class_name_alignment(
     monkeypatch, tmp_path,
 ):
@@ -1295,6 +1361,8 @@ def test_case_lv_web_03_ref_01_candidate_pool_reference_and_class_name_alignment
         return embed
 
     monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "candidate-cache"))
+    monkeypatch.setenv("CIM_LOG_DIR", str(tmp_path / "coverage-labeling"))
+    monkeypatch.setenv("LV_OUTPUT_DIR", str(tmp_path / "coverage-output"))
     app = create_app(
         model_catalog=lambda: ["dinov2_vits14"],
         model_loader=lambda _model: _fake_embedder(),
@@ -1352,6 +1420,42 @@ def test_case_lv_web_03_ref_01_candidate_pool_reference_and_class_name_alignment
         assert all(np.isfinite([point["x"], point["y"], point["score"]]).all()
                    for point in pool["candidate_points"])
 
+        from labeling_handoff import handoff_root, load_spec
+        from react_visualize import legacy_object_crop_jpeg
+
+        sent_pool = client.post(f"/api/v1/coverage/runs/{run_id}/candidates/labeling", json={
+            "view_id": pool["labeling_view_id"], "count": 1,
+        })
+        assert sent_pool.status_code == 201, sent_pool.text
+        handoff = sent_pool.json()
+        assert handoff["task"] == "fresh" and handoff["source"] == "gap_filler" and handoff["sent"] == 1
+        handoff_folder = handoff_root() / handoff["handoff_id"]
+        spec = load_spec(handoff_folder)
+        item = spec["items"][0]
+        first_ranked = pool["work_indices"][0]
+        assert item["lv_index"] == first_ranked
+        point = next(point for point in pool["candidate_points"] if point["index"] == first_ranked)
+        assert item["original_label"] == point["provisional_label"]
+        assert spec["payload"] == {"kind": "gap_filler", "scores": {str(first_ranked): pool["work_scores"][str(first_ranked)]}}
+        assert item["filename"] == f"{Path(point['filename']).stem}__obj0.jpg"
+        original_path = app.state.coverage_candidates[run_id]["image_paths"][first_ranked]
+        pool_csv = client.post(f"/api/v1/coverage/runs/{run_id}/candidates/worklist.csv", json={
+            "view_id": pool["labeling_view_id"], "count": 1,
+        })
+        assert pool_csv.headers["content-disposition"] == 'attachment; filename="gap_fillers.csv"'
+        assert list(csv.DictReader(StringIO(pool_csv.content.decode("utf-8-sig")))) == [{
+            "rank": "1", "path": str(original_path), "score": f"{pool['work_scores'][str(first_ranked)]:.6f}",
+            "provisional_label": point["provisional_label"],
+        }]
+        with Image.open(original_path) as original:
+            expected_crop = legacy_object_crop_jpeg(original, point["bbox"], 0.12)
+        assert (handoff_folder / item["image"]).read_bytes() == expected_crop
+        assert not list((handoff_folder / "images").glob("*.txt"))
+        rejected = client.post(f"/api/v1/coverage/runs/{run_id}/candidates/labeling", json={
+            "view_id": pool["labeling_view_id"], "count": 1,
+        })
+        assert rejected.status_code == 422
+
         reference_response = client.post(
             f"/api/v1/coverage/runs/{run_id}/candidate-view",
             json={**base_request, "role": "reference"},
@@ -1361,6 +1465,19 @@ def test_case_lv_web_03_ref_01_candidate_pool_reference_and_class_name_alignment
         assert reference["recall"] is not None
         assert 0.0 <= reference["recall"] <= 1.0
         assert reference["uncovered_count"] == len(reference["work_indices"])
+        sent_reference = client.post(f"/api/v1/coverage/runs/{run_id}/candidates/labeling", json={
+            "view_id": reference["labeling_view_id"], "count": 1, "include_handled": True,
+            "new_round": False, "round_id": handoff["round_id"],
+        })
+        assert sent_reference.status_code == 201, sent_reference.text
+        assert sent_reference.json()["source"] == "reference"
+        assert sent_reference.json()["round_id"] == handoff["round_id"]
+        reference_csv = client.post(f"/api/v1/coverage/runs/{run_id}/candidates/worklist.csv", json={
+            "view_id": reference["labeling_view_id"], "count": 1,
+        })
+        assert reference_csv.headers["content-disposition"] == 'attachment; filename="reference_gaps.csv"'
+        rounds = client.get("/api/v1/rounds").json()["rounds"]
+        assert len(rounds) == 1 and len(rounds[0]["batches"]) == 2
         gamma = next(row for row in reference["class_gaps"] if row["label"] == "gamma")
         assert gamma == {
             "label": "gamma",
@@ -1420,8 +1537,107 @@ def test_case_lv_web_03_ref_01_candidate_pool_reference_and_class_name_alignment
         assert item["level"] == "object"
         assert item["obj_index"] == 0
 
+        # Plant a near-exact candidate for a particular legacy block and
+        # request it under a method whose fixed reference needs PCA fallback.
+        app.state.coverage_candidates[run_id]["embeddings"][0] = app.state.coverage_embeddings[run_id][0]
+        block_input = {**base_request, "class_label": "alpha", "method": "tsne", "block_k": 8}
+        object_view = client.post(f"/api/v1/coverage/runs/{run_id}/object-view", json=block_input).json()
+        block_id = next(point["block_id"] for point in object_view["points"] if point["index"] == 0)
+        blocked = client.post(f"/api/v1/coverage/runs/{run_id}/candidate-view", json={**block_input, "block_id": block_id})
+        assert blocked.status_code == 200, blocked.text
+        block = blocked.json()
+        assert block["block_id"] == block_id
+        assert block["labeling_view_id"] is None
+        assert block["block_view_id"]
+        assert block["main_sparse_percentile"] == 80
+        assert block["method"] == "pca"
+        assert block["work_indices"] == [0]
+        assert block["work_scores"]["0"] == pytest.approx(0.0, abs=1e-6)
+        assert next(point["block_id"] for point in block["main_points"] if point["index"] == 0) == block_id
+        block_preview = client.get(f"/api/v1/coverage/runs/{run_id}/candidates/0/thumbnail?full_context=true")
+        assert Image.open(BytesIO(block_preview.content)).size == (64, 64)
+        block_curation = client.post(f"/api/v1/coverage/runs/{run_id}/candidates/curation", json={
+            "indices": [0], "source": "objcov_backfill", "block_view_id": block["block_view_id"],
+            "scores": {"0": 100}, "reason": "An untrusted caller cannot alter block provenance",
+        })
+        assert block_curation.status_code == 201, block_curation.text
+        backfill = next(item for item in block_curation.json()["items"] if item["source"] == "objcov_backfill")
+        assert backfill["reason"] == f"backfill alpha #block{block_id}"
+        assert backfill["score"] == pytest.approx(block["work_scores"]["0"])
+        assert block_curation.json()["journal_recorded"] is True
+        from curation_journal import list_entries
+
+        journal = list_entries()
+        assert len(journal) == 1
+        assert journal[0]["reason"] == f"backfill alpha #block{block_id}"
+        candidate_path = app.state.coverage_candidates[run_id]["image_paths"][0]
+        assert journal[0]["items"][0]["filename"] == "11__obj0.jpg"
+        with Image.open(candidate_path) as original:
+            crop = legacy_object_crop_jpeg(original, block["work_records"][0]["bbox"], 0.12)
+        assert journal[0]["items"][0]["sha256"] == hashlib.sha256(crop).hexdigest()
+
     for path, digest in {**main_hashes, **candidate_hashes}.items():
         assert hashlib.sha256(Path(path).read_bytes()).hexdigest() == digest
+
+    with _client(monkeypatch, tmp_path / "coverage-taxonomy", object_model_loader=object_loader) as client:
+        manual = _run_coverage(client, main_folders, unit="object", class_names=["Renamed alpha", "Renamed beta"])
+        assert manual["state"] == "completed", manual
+        records = client.get(f"/api/v1/coverage/runs/{manual['run_id']}").json()["records"]
+        assert {record["label"] for record in records} == {"Renamed alpha", "Renamed beta"}
+
+
+def test_case_lv_web_03_labeling_revalidates_candidate_grant_and_original_bytes(monkeypatch, tmp_path):
+    from fastapi import HTTPException
+    from labeling_handoff import handoff_root, list_pending, load_spec
+
+    main, candidate = tmp_path / "main", tmp_path / "candidate"
+    for folder, color in [(main, (220, 70, 45)), (candidate, (35, 210, 95))]:
+        (folder / "sample").mkdir(parents=True)
+        Image.new("RGB", (26, 24), color).save(folder / "sample" / "sample.png")
+    source = candidate / "sample" / "sample.png"
+    original = source.read_bytes()
+    grants = {"main": main, "candidate": candidate}
+    checks = []
+
+    def resolve_grant(grant_id, _app_id):
+        checks.append(grant_id)
+        if grant_id not in grants:
+            raise HTTPException(status_code=403, detail="revoked test grant")
+        return grants[grant_id]
+
+    monkeypatch.setenv("NATIVEAPP_APP_ID", "visuallatent")
+    monkeypatch.setenv("CIM_LOG_DIR", str(tmp_path / "native-labeling"))
+    monkeypatch.setenv("LV_OUTPUT_DIR", str(tmp_path / "native-output"))
+    monkeypatch.setattr("react_web_shell._resolve_nativeapp_folder_grant", resolve_grant)
+    with _client(monkeypatch, tmp_path) as client:
+        completed = _run_coverage(client, [main], folder_grant_ids=["main"])
+        assert completed["state"] == "completed", completed
+        base = f"/api/v1/coverage/runs/{completed['run_id']}"
+        candidate_job = client.post(base + "/candidates/jobs", json={"folders": [str(candidate)], "folder_grant_ids": ["candidate"]})
+        assert candidate_job.status_code == 202, candidate_job.text
+        ready = _wait_coverage_job(client, candidate_job.json()["job_id"], candidate=True)
+        assert ready["state"] == "completed", ready
+        view = client.post(base + "/candidate-view", json={}).json()
+        request = {"view_id": view["labeling_view_id"], "count": 1}
+
+        del grants["candidate"]
+        assert client.post(base + "/candidates/labeling", json=request).status_code == 403
+        forbidden_csv = client.post(base + "/candidates/worklist.csv", json=request)
+        assert forbidden_csv.status_code == 403 and str(source) not in forbidden_csv.text
+        assert not list_pending()
+        grants["candidate"] = candidate
+        source.write_bytes(b"changed after coverage analysis")
+        try:
+            assert client.post(base + "/candidates/labeling", json=request).status_code == 409
+            assert not list_pending()
+        finally:
+            source.write_bytes(original)
+        sent = client.post(base + "/candidates/labeling", json=request)
+        assert sent.status_code == 201, sent.text
+        folder = handoff_root() / sent.json()["handoff_id"]
+        item = load_spec(folder)["items"][0]
+        assert (folder / item["image"]).read_bytes() == original == source.read_bytes()
+        assert checks.count("candidate") == 5
 
 
 def test_case_lv_web_01_ic_01_discovery(classifier_fixture, monkeypatch, tmp_path):
@@ -2201,7 +2417,10 @@ def test_case_lv_web_01_ic_01_cancel_stops_after_current_image(
 def _run_custom(client: TestClient, payload: dict) -> dict:
     response = client.post("/api/v1/visualize/jobs", json=payload)
     assert response.status_code == 202, response.text
-    job_id = response.json()["job_id"]
+    return _wait_visualize_job(client, response.json()["job_id"])
+
+
+def _wait_visualize_job(client: TestClient, job_id: str) -> dict:
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
         status = client.get("/api/v1/jobs/" + job_id).json()
@@ -2701,6 +2920,209 @@ def test_case_lv_web_01_od_01_whole_image_detector_taxonomy_and_models(
         path.relative_to(source_root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
         for path in source_root.rglob("*") if path.is_file()
     }
+
+
+def test_legacy_object_labeling_feedback_applies_to_exact_crop_and_survives_restart(monkeypatch, tmp_path):
+    import labeling_handoff
+    from interaction import crop_bbox
+
+    dataset = tmp_path / "train"
+    source = dataset / "images" / "example.png"
+    source.parent.mkdir(parents=True)
+    (dataset / "labels").mkdir()
+    (dataset / "classes.txt").write_text("apple\nbanana\n", encoding="utf-8")
+    (dataset / "labels" / "example.txt").write_text(
+        "0 0.25 0.50 0.25 0.50\n0 0.75 0.50 0.25 0.50\n", encoding="utf-8",
+    )
+    image = Image.new("RGB", (80, 48), (180, 30, 10))
+    image.paste((20, 75, 220), (40, 0, 80, 48))
+    image.save(source)
+    source_bytes = source.read_bytes()
+    crop = tmp_path / "example__obj0.jpg"
+    crop_bbox(image, 0.25, 0.50, 0.25, 0.50, pad_px=8).save(crop, quality=88)
+    crop_digest = hashlib.sha256(crop.read_bytes()).hexdigest()
+    monkeypatch.setenv("CIM_LOG_DIR", str(tmp_path / "labeling-root"))
+    output = tmp_path / "output"
+    output.mkdir()
+    monkeypatch.setenv("LV_OUTPUT_DIR", str(output))
+    (output / "curation_log.jsonl").write_text(json.dumps({
+        "ts": "2026-11-28 12:00:00", "reason": "裁圖待覆核", "n": 1,
+        "items": [{"filename": crop.name, "sha256": crop_digest, "label": "apple", "split": "train"}],
+    }) + "\n", encoding="utf-8")
+
+    def object_loader(_model, **_policy):
+        return lambda pixels: np.asarray(pixels).mean(axis=(0, 1)).astype(np.float32) / 255.0
+
+    def make_handoff(path, digest):
+        folder = labeling_handoff.send_to_labeling(
+            [{"path": path, "label": "apple"}], [0], source="legacy", task=labeling_handoff.TASK_FRESH,
+            class_options=["apple", "banana"],
+        )
+        (folder / "answers.csv").write_text(f"sha256,label\n{digest},banana\n", encoding="utf-8")
+        return labeling_handoff.load_spec(folder)["handoff_id"]
+
+    image_handoff = make_handoff(source, hashlib.sha256(source_bytes).hexdigest())
+    crop_handoff = make_handoff(crop, crop_digest)
+    request = {"folders": [str(dataset)], "mode": "detector", "unit": "object",
+               "model_ids": ["dinov2_vits14"], "methods": ["pca"]}
+    with _client(monkeypatch, tmp_path, object_model_loader=object_loader) as client:
+        job = _run_custom(client, request)
+        assert job["state"] == "completed", job
+        run_id = job["run_id"]
+        rejected = client.post(f"/api/v1/labeling/handoffs/{image_handoff}/readback", json={"run_id": run_id})
+        assert rejected.status_code == 409
+        assert rejected.json()["code"] == "LABELING_CROPS_NOT_IN_RUN"
+        readback = client.post(f"/api/v1/labeling/handoffs/{crop_handoff}/readback", json={"run_id": run_id})
+        assert readback.status_code == 200, readback.text
+        assert readback.json()["changes"] == [{"filename": crop.name, "old_label": "apple", "new_label": "banana"}]
+        assert client.get("/api/v1/readback/audit").json()["events"][0]["sha256"] == crop_digest
+        run = client.get(f"/api/v1/runs/{run_id}").json()
+        assert {record["obj_index"]: record["label"] for record in run["records"]} == {0: "banana", 1: "apple"}
+        entry = client.get("/api/v1/curation/journal").json()["entries"][0]
+        replay = client.get(f"/api/v1/runs/{run_id}/curation/journal/{entry['id']}/selection")
+        assert replay.json() == {"recorded": 1, "indices": [0]}
+        saved = client.post(f"/api/v1/runs/{run_id}/curation/journal", json={"indices": [0], "reason": "另存同一裁圖"})
+        assert saved.json()["items"][0]["sha256"] == crop_digest
+
+        cart = client.post(f"/api/v1/runs/{run_id}/curation/items", json={"indices": [0, 1], "source": "manual"})
+        assert cart.status_code == 201, cart.text
+        item_ids = [item["id"] for item in cart.json()["items"]]
+        preview = client.post("/api/v1/curation/labeling-handoff/preview", json={"item_ids": item_ids})
+        assert preview.json()["unique_images"] == 2
+        assert preview.json()["handled_images"] == 1
+        sent = client.post("/api/v1/curation/labeling-handoff/send", json={"item_ids": item_ids, "include_handled": True})
+        assert sent.status_code == 201, sent.text
+        spec = labeling_handoff.load_spec(labeling_handoff.handoff_root() / sent.json()["handoff_id"])
+        assert {item["filename"] for item in spec["items"]} == {"example__obj0.jpg", "example__obj1.jpg"}
+
+    with _client(monkeypatch, tmp_path, object_model_loader=object_loader) as client:
+        job = _run_custom(client, request)
+        assert job["state"] == "completed", job
+        run = client.get(f"/api/v1/runs/{job['run_id']}").json()
+        assert {record["obj_index"]: record["label"] for record in run["records"]} == {0: "banana", 1: "apple"}
+        assert source.read_bytes() == source_bytes
+
+
+def test_visualize_detector_review_workflows_reuse_source_and_engines(monkeypatch, tmp_path):
+    import pool_registry
+    from interaction import farthest_point_sampling
+    from sample_data import ensure_detection_sample
+
+    def object_loader(_model, **_policy):
+        def embed(image):
+            pixels = np.asarray(image.convert("RGB"), dtype=np.float32) / 255.0
+            return np.concatenate((pixels.mean(axis=(0, 1)), pixels.std(axis=(0, 1))))
+        return embed
+
+    dataset = ensure_detection_sample(tmp_path / "train", n=12)
+    predictions = tmp_path / "predictions"
+    predictions.mkdir()
+    annotation = (dataset / "labels" / "img_00.txt").read_text().strip()
+    (predictions / "img_00.txt").write_text(f"{annotation} 0.30\n", encoding="utf-8")
+    annotation = (dataset / "labels" / "img_01.txt").read_text().strip().split()
+    (predictions / "img_01.txt").write_text(f"0 {' '.join(annotation[1:])} 0.90\n", encoding="utf-8")
+    before = {path: hashlib.sha256(path.read_bytes()).hexdigest()
+              for path in dataset.rglob("*") if path.is_file()}
+    monkeypatch.setenv("LV_SIGNAL_GATE_CONFIG", str(tmp_path / "signal.json"))
+    monkeypatch.setenv("LV_OUTPUT_DIR", str(tmp_path / "outputs"))
+    monkeypatch.setenv("CIM_LOG_DIR", str(tmp_path / "labeling-root"))
+    with _client(monkeypatch, tmp_path, object_model_loader=object_loader) as client:
+        demo = client.post("/api/v1/visualize/demo")
+        assert demo.status_code == 202, demo.text
+        demo_job = _wait_visualize_job(client, demo.json()["job_id"])
+        assert demo_job["state"] == "completed", demo_job
+        demo_run = client.get(f"/api/v1/runs/{demo_job['run_id']}").json()
+        assert demo_run["mode"] == "detector" and len(demo_run["records"]) >= 3
+
+        job = _run_custom(client, {"folders": [str(dataset)], "mode": "detector",
+                                  "model_ids": ["dinov2_vits14"], "methods": ["pca"]})
+        assert job["state"] == "completed", job
+        run_id = job["run_id"]
+        run_url = f"/api/v1/runs/{run_id}"
+        state = client.app.state
+        raw = state.raw_embeddings[run_id]["dinov2_vits14"]
+        options = {"model_id": "dinov2_vits14", "count": 4}
+        fps = client.post(run_url + "/sampling", json=options)
+        assert fps.status_code == 200, fps.text
+        assert fps.json()["indices"] == farthest_point_sampling(raw, 4)
+        source_sha = state.runs[run_id]["_source_sha256"][0]
+        pool_registry.mark_sent([source_sha], "already-sent", tool="sampling")
+        hybrid = client.post(run_url + "/sampling", json={
+            **options, "strategy": "hybrid", "uncertainty": "low_conf", "weak_quota": True,
+            "prediction_folder": str(predictions),
+        })
+        assert hybrid.status_code == 200, hybrid.text
+        result = hybrid.json()
+        assert result["excluded"] == 1 and 0 not in result["indices"] and result["quota"]
+        csv = client.post(run_url + "/sampling.csv", json={"indices": fps.json()["indices"]})
+        assert csv.status_code == 200 and len(csv.text.splitlines()) == 5
+        assert client.post(run_url + "/sampling.csv", json={"indices": [-1]}).status_code == 422
+
+        consistency = {"model_id": "dinov2_vits14", "consistency": 0.5}
+        card = client.get(run_url + "/health-card/0", params=consistency)
+        assert card.status_code == 200, card.text
+        assert card.json()["cause"].startswith("H2")
+        assert len(card.json()["neighbors"]) == 6
+        assert card.json()["signal_level"] == "明顯"
+        health_html = client.get(run_url + "/health-card/0.html", params=consistency)
+        assert health_html.status_code == 200 and "H2" in health_html.text
+
+        buckets = client.get(run_url + "/bucket-one")
+        assert buckets.status_code == 200, buckets.text
+        assert sum(row["measured"] for row in buckets.json()["rows"]) == 12
+        calibration = client.post(run_url + "/bucket-one/calibration")
+        assert calibration.status_code == 200, calibration.text
+        assert calibration.json()["n"] == 12
+        buckets = client.get(run_url + "/bucket-one").json()
+        assert buckets["calibrated"] and {row["image_type"] for row in buckets["rows"]} == {"spot", "scratch"}
+
+        mining = client.post(run_url + "/prediction-mining", json={"prediction_folder": str(predictions)})
+        assert mining.status_code == 200, mining.text
+        assert mining.json()["totals"] == {"fn": 10, "fp": 0, "confused": 1, "low_conf": 1}
+        assert mining.json()["scanned"] == 12 and str(dataset) not in mining.text
+        overlay = client.post(run_url + "/prediction-mining/0/overlay", json={"prediction_folder": str(predictions)})
+        assert overlay.status_code == 200 and Image.open(BytesIO(overlay.content)).size == (96, 96)
+        handoff = client.post(run_url + "/review-handoff", json={
+            "kind": "prediction", "indices": [1], "queue": "confused", "prediction_folder": str(predictions),
+        })
+        assert handoff.status_code == 201 and handoff.json()["sent"] == 1, handoff.text
+        batch_id = handoff.json()["handoff_id"]
+        from labeling_handoff import handoff_root, load_spec
+        spec = load_spec(handoff_root() / batch_id)
+        assert spec["task"] == "verify" and spec["items"][0]["seed_sha"]
+        annotation_path = (handoff_root() / batch_id / spec["items"][0]["image"]).with_suffix(".json")
+        assert json.loads(annotation_path.read_text())["shapes"][0]["score"] == 0.9
+        assert client.post(run_url + "/review-handoff", json={
+            "kind": "prediction", "indices": [1], "queue": "confused", "prediction_folder": str(predictions),
+        }).status_code == 422
+        fresh = client.post(run_url + "/review-handoff", json={
+            "kind": "sampling", "indices": [0, 2, 3], "sampling_strategy": "hybrid",
+        })
+        assert fresh.status_code == 201 and fresh.json()["sent"] == 2, fresh.text
+        assert load_spec(handoff_root() / fresh.json()["handoff_id"])["task"] == "fresh"
+        denied = predictions / "img_03.txt"
+        denied.symlink_to(dataset / "labels" / "img_03.txt")
+        assert client.post(run_url + "/prediction-mining", json={"prediction_folder": str(predictions)}).status_code == 403
+        similar = client.post(run_url + "/similar", json={"model_id": "dinov2_vits14", "query_index": 0, "k": 3})
+        assert similar.status_code == 200 and len(similar.json()["results"]) == 3
+        for request in ({"method": "phash", "max_hamming": 16},
+                        {"method": "embedding", "model_id": "dinov2_vits14", "max_distance": 0.5}):
+            assert client.post(run_url + "/duplicates", json=request).status_code == 200
+        html = client.get(run_url + "/views.html")
+        assert html.status_code == 200 and "Plotly.newPlot" in html.text
+        assert "Component 1" in html.text and "dinov2_vits14 · PCA" in html.text and str(dataset) not in html.text
+        explicit = _run_custom(client, {
+            "folders": [str(dataset)], "mode": "detector", "unit": "object",
+            "model_ids": ["dinov2_vits14"], "methods": ["pca"],
+            "class_names": ["spot override", "scratch override"], "prefer_class_names": True,
+        })
+        assert explicit["state"] == "completed", explicit
+        scoped = f"/api/v1/runs/{explicit['run_id']}"
+        assert client.get(scoped).json()["class_names"] == ["spot override", "scratch override"]
+        assert client.post(scoped + "/similar", json={"model_id": "dinov2_vits14", "query_index": 0, "k": 3}).status_code == 200
+        assert client.post(scoped + "/duplicates", json={"model_id": "dinov2_vits14", "method": "embedding"}).status_code == 200
+
+    assert before == {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in before}
 
 
 def test_case_lv_web_01_od_01_missing_classes_are_explicit(monkeypatch, tmp_path):

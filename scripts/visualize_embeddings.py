@@ -153,10 +153,9 @@ def build_plotly_figure(
 
     # 每個 (model, method) 組合一個按鈕
     _method_labels = {"pca": "PCA", "tsne": "t-SNE", "umap": "UMAP"}
-    available_methods = list(embeddings_per_model[first_model].keys())
     model_method_buttons = []
     for model_name in model_names:
-        for method in available_methods:
+        for method in embeddings_per_model[model_name]:
             method_label = _method_labels.get(method, method.upper())
             key = f"{model_name}_{method}"
             model_method_buttons.append(dict(

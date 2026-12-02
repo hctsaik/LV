@@ -5,9 +5,11 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Sequence
+from io import BytesIO
 from pathlib import Path
 
 import numpy as np
+from PIL import Image
 from sklearn.decomposition import PCA
 
 from _utils import extract_embeddings, load_model
@@ -19,7 +21,7 @@ from manifest import (
     update_manifest,
     write_manifest,
 )
-from safe_io import partition_readable, safe_read_text
+from safe_io import partition_readable, safe_open_image, safe_read_text
 from visualize_embeddings import discover_images, discover_images_classifier
 
 
@@ -184,7 +186,9 @@ def _project_embeddings(
     return projections, warnings, umap_reference_status
 
 
-def _detector_class_names(folders: Sequence[Path], manual: Sequence[str]) -> list[str]:
+def _detector_class_names(
+    folders: Sequence[Path], manual: Sequence[str], *, coverage_discovery: bool = False,
+) -> list[str]:
     """Resolve detector labels with legacy classes-file precedence.
 
     The legacy UI checks the dataset-adjacent classes.txt before its manual
@@ -201,6 +205,13 @@ def _detector_class_names(folders: Sequence[Path], manual: Sequence[str]) -> lis
             if lines:
                 names = lines
                 break
+        if names is None and coverage_discovery:
+            from _utils import yaml_class_names
+
+            for root in (folder.parent, folder, folder.parent.parent):
+                names = yaml_class_names(root / "data.yaml")
+                if names:
+                    break
         if names is not None:
             detected.append(names)
     if detected:
@@ -215,10 +226,32 @@ def _detector_class_names(folders: Sequence[Path], manual: Sequence[str]) -> lis
     fallback = list(dict.fromkeys(name.strip() for name in manual if name.strip()))
     if fallback:
         return fallback
+    if coverage_discovery:
+        return []
     raise VisualizationInputError(
         "CLASS_NAMES_UNAVAILABLE",
         "No classes.txt was found. Enter class names separated by commas to continue.",
     )
+
+
+def legacy_object_crop_name(path: Path, index: int) -> str:
+    return f"{path.stem}__obj{index}.jpg"
+
+
+def legacy_object_crop_jpeg(image: Image.Image | None, bbox: Sequence[float], pad: float) -> bytes | None:
+    """Recreate the Q88 JPEG used as the object record in Streamlit handoffs."""
+    from interaction import crop_bbox
+
+    if image is None:
+        return None
+    long_side = max(float(bbox[2]) * image.width, float(bbox[3]) * image.height)
+    pad_px = int(min(64, max(8, round(pad * long_side))))
+    try:
+        with BytesIO() as output:
+            crop_bbox(image, *bbox, pad_px=pad_px).save(output, format="JPEG", quality=88)
+            return output.getvalue()
+    except (OSError, ValueError):
+        return None
 
 
 def run_image_visualization(
@@ -230,8 +263,11 @@ def run_image_visualization(
     mode: str = "classifier",
     unit: str = "image",
     class_names: Sequence[str] = (),
+    prefer_class_names: bool = False,
+    coverage_discovery: bool = False,
     object_policy: dict | None = None,
     label_overrides: dict[str, str] | None = None,
+    object_label_overrides: dict[str, str] | None = None,
     umap_reference: bool = False,
     umap_rebuild: bool = False,
     model_loader: Callable[[str], Callable[[Path], np.ndarray]] = load_model,
@@ -312,10 +348,16 @@ def run_image_visualization(
         resolved_class_names: list[str] = []
         records = discover_images_classifier(resolved_folders, allow_flat=True)
     elif mode == "detector":
-        resolved_class_names = _detector_class_names(resolved_folders, class_names)
+        explicit_names = [name.strip() for name in class_names if name.strip()] if prefer_class_names else []
+        from label_formats import folder_has_annotations
+
+        resolved_class_names = explicit_names or _detector_class_names(
+            resolved_folders, class_names, coverage_discovery=coverage_discovery,
+        )
         invalid = [folder for folder in resolved_folders
                    if not (folder / "images").is_dir()
-                   and not (folder / "JPEGImages").is_dir()]
+                   and not (folder / "JPEGImages").is_dir()
+                   and not (coverage_discovery and folder_has_annotations(folder))]
         if invalid:
             raise VisualizationInputError(
                 "INVALID_DETECTOR_DATASET",
@@ -367,7 +409,7 @@ def run_image_visualization(
         manifest_by_folder[folder] = update_manifest(folder, folder_records)
         paths_by_folder[folder] = [Path(record["path"]) for record in folder_records]
 
-    if label_overrides and mode == "classifier" and unit == "image":
+    if label_overrides and unit == "image":
         for record in source_records:
             path = Path(record["path"]).resolve()
             folder = next(folder for folder in resolved_folders if _is_under(path, folder))
@@ -375,6 +417,18 @@ def run_image_visualization(
             corrected_label = label_overrides.get(source_sha)
             if corrected_label:
                 record["label"] = str(corrected_label)
+    if object_label_overrides and unit == "object":
+        previous_path = None
+        image = None
+        for record in records:
+            check_cancelled()
+            source = Path(record["path"])
+            if source != previous_path:
+                image, previous_path = safe_open_image(source), source
+            crop = legacy_object_crop_jpeg(image, record["bbox"], float(resolved_object_policy["pad"]))
+            digest = hashlib.sha256(crop).hexdigest() if crop else None
+            if digest in object_label_overrides:
+                record["label"] = object_label_overrides[digest]
 
     completed = 0
     total = len(records) * len(selected_models)
@@ -548,7 +602,7 @@ def run_image_visualization(
     primary = views[0]
     base_warnings = ([f"Skipped {len(unreadable)} unreadable image(s)."] if unreadable else [])
     record_phashes: list[str | None] = []
-    if mode == "classifier" and unit == "image":
+    if unit == "image":
         for record in records:
             path = Path(record["path"]).resolve()
             folder = next(folder for folder in resolved_folders if _is_under(path, folder))

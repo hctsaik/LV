@@ -26,6 +26,7 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
   const [objectSource, setObjectSource] = useState<"yolo" | "whole_image">("yolo");
   const [classNames, setClassNames] = useState("");
   const [bankIdInput, setBankIdInput] = useState("");
+  const [legacyBankFolder, setLegacyBankFolder] = useState("");
   const [bank, setBank] = useState<FewshotSampleBank | null>(null);
   const [working, setWorking] = useState(false);
   const [progress, setProgress] = useState("");
@@ -68,9 +69,9 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
     }
   }, [availableModels, modelId]);
 
-  async function chooseFewshotFolder(target: "sample" | "scan" | "export") {
-    const reportError = target === "sample" ? setError : target === "scan" ? setScanError : setExportError;
-    const reportNotice = target === "sample" ? setNotice : target === "scan" ? setScanNotice : setExportNotice;
+  async function chooseFewshotFolder(target: "sample" | "scan" | "export" | "legacy") {
+    const reportError = target === "scan" ? setScanError : target === "export" ? setExportError : setError;
+    const reportNotice = target === "scan" ? setScanNotice : target === "export" ? setExportNotice : setNotice;
     reportError("");
     reportNotice("");
     if (!window.cimHost?.chooseFile) {
@@ -86,6 +87,8 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
       if (!path) throw new Error("NativeApp 沒有回傳資料夾路徑。");
       if (target === "export") {
         setExportDirectory(path);
+      } else if (target === "legacy") {
+        setLegacyBankFolder(path);
       } else {
         const current = target === "sample" ? sampleFolders : targetFolders;
         const paths = splitLines(current);
@@ -143,22 +146,24 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
     }
   }
 
-  async function reloadBank() {
-    const id = bankIdInput.trim();
+  async function reloadBank(source: "saved" | "legacy" = "saved") {
+    const id = source === "legacy" ? legacyBankFolder.trim() : bankIdInput.trim();
     if (!id) {
-      setError("請輸入樣本集 ID。");
+      setError(source === "legacy" ? "請選擇舊版樣本集資料夾。" : "請輸入樣本集 ID。");
       return;
     }
     setWorking(true);
     setError("");
     setNotice("");
     try {
-      const response = await api.getFewshotSampleBank(id);
+      const response = source === "legacy" ? await api.importFewshotSampleBank(id, api.folderGrantIds([id])[0] || undefined)
+        : await api.getFewshotSampleBank(id);
       setBank(response.sample_bank);
+      setBankIdInput(response.sample_bank.sample_bank_id);
       setModelId(response.sample_bank.model_id);
       setObjectSource(response.sample_bank.object_source);
       setScan(null);
-      setNotice("已從 LV_CACHE_DIR 重新讀回樣本集摘要。");
+      setNotice(source === "legacy" ? "已匯入舊版樣本集並保存副本，原始樣本集未變更。" : "已從 LV_CACHE_DIR 重新讀回樣本集摘要。");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "無法讀回樣本集。");
       setBank(null);
@@ -416,11 +421,22 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
             從本機讀回
           </button>
         </div>
+        <details>
+          <summary>匯入舊版樣本集</summary>
+          <div className="anomaly-persist-controls">
+            <label>舊版樣本集資料夾<input value={legacyBankFolder} disabled={working} onChange={(event) => setLegacyBankFolder(event.target.value)} /></label>
+            <button type="button" className="secondary-action" disabled={working} onClick={() => void chooseFewshotFolder("legacy")}>選擇舊版樣本集資料夾</button>
+            <button type="button" className="run-button" disabled={working || !connected || !legacyBankFolder.trim()} onClick={() => void reloadBank("legacy")}>匯入樣本集</button>
+          </div>
+        </details>
         {bank && <div className="anomaly-model-status" data-testid="fewshot-bank-summary">
           <strong>樣本集已{notice.startsWith("已從") ? "讀回" : "建立並保存"}</strong>
           <span>{bank.sample_count} 個樣本 · {bank.object_source === "whole_image" ? "整張影像語義" : "YOLO 物件語義"} · {bank.model_id} · {bank.target_res}px</span>
           <span>特徵維度 D={bank.feature_dimension} · {Object.entries(bank.class_counts).map(([label, count]) => `${label} ${count}`).join("、")}</span>
           <small>樣本集 ID {bank.sample_bank_id}</small>
+          <span>{bank.training_head_ready
+            ? "已達至少兩類、每類八個樣本，可到「瑕疵偵測」訓練分類頭。"
+            : `分類頭樣本進度：${Object.entries(bank.class_counts).map(([label, count]) => `${label} ${count}/8`).join("、")}。至少兩類各八個樣本才能訓練。`}</span>
         </div>}
       </section>
 

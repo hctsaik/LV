@@ -53,9 +53,9 @@ DETECTOR_FIXTURE_SHA256 = {
     "train/labels/01.txt": "27870ce778e19c56104999640fb7fcdc18751cab266b594e4c462c4960284748",
     "train/labels/02.txt": "4ea54c88845a9d9e59da0f008b0d72db82edd68ec37f615a00b016e9727aed22",
 }
-COVERAGE_REF_FIXTURE_TREE_SHA256 = {
-    "main": "d372c90e9203550f627f044a29a0f35241a97df216e024f96e45d7d9267ba337",
-    "candidate": "2f6e47474450aae0443d6b0e755657f36f81bcd753f6420e0cd03d0c0376782e",
+COVERAGE_REF_FIXTURE_CONTENT_SHA256 = {
+    "main": "c796f95f96eac9caa5dea05221c419dbde667d74985c539be9383d46878acadd",
+    "candidate": "cebf77354914a85dcb0e57cabc86aae8280c8d81456b9a0031ec39032af54b7a",
 }
 REAL_KMEANS_FIXTURE_TREE_SHA256 = "819744ee86027ee129e254fb041c2f19520d1f094e7592ea25edb7a18a925b11"
 
@@ -405,6 +405,19 @@ def _fixture_tree_digest(root: Path, source_hashes: dict[str, str]) -> str:
         for path, digest in source_hashes.items()
     )
     return hashlib.sha256("\n".join(rows).encode("utf-8")).hexdigest()
+
+
+def _coverage_fixture_content_digest(root: Path, source_hashes: dict[str, str]) -> str:
+    # PNG compression can vary between Pillow/libpng versions. Pin the decoded
+    # image content and label bytes, then separately verify the encoded source
+    # files are byte-identical before and after the browser workflow.
+    content_hashes = dict(source_hashes)
+    for path in source_hashes:
+        if Path(path).suffix == ".png":
+            with Image.open(path) as image:
+                header = f"{image.mode}:{image.width}:{image.height}\n".encode("ascii")
+                content_hashes[path] = hashlib.sha256(header + image.tobytes()).hexdigest()
+    return _fixture_tree_digest(root, content_hashes)
 
 
 def _start_api(application):
@@ -2187,6 +2200,7 @@ def test_lv_web_01_view_01_selected_gallery_navigation_and_yolo_overlay(
             page.set_default_timeout(10_000)
             page.goto(base_url, wait_until="networkidle")
             page.get_by_label("Analysis mode").select_option("detector")
+            page.get_by_label("Detection unit").select_option("image")
             page.get_by_label("Supervised UMAP").uncheck()
             page.get_by_label("PCA").check()
             for folder in folders:
@@ -2402,6 +2416,10 @@ def test_lv_web_03_img_01_visible_coverage_projection_box_selection_and_clear(
             expect(page.get_by_test_id("coverage-selected-count")).to_have_text("0 selected")
             expect(page.get_by_test_id("coverage-selected-image")).to_have_count(0)
             assert page.get_by_test_id("coverage-clear-selection").is_disabled()
+            expect(page.get_by_text("Top 20% sparsity candidates")).to_be_visible()
+            page.get_by_test_id("coverage-root-causes").locator("summary").click()
+            page.get_by_test_id("coverage-root-run").click()
+            expect(page.get_by_test_id("coverage-root-result")).to_contain_text("Only 4 samples")
 
             page.get_by_role("button", name="Visualize", exact=True).click()
             page.get_by_role("button", name="Coverage", exact=True).click()
@@ -2890,6 +2908,40 @@ def test_lv_web_03_attr_01_visible_attribute_grid_calibration_and_candidate_mini
     }
 
 
+@pytest.mark.react_default_locale
+def test_lv_web_03_demo_runs_the_coverage_worker_in_default_traditional_chinese(tmp_path, monkeypatch):
+    if not (ROOT / "web" / "dist" / "index.html").is_file():
+        pytest.skip("build the web workspace with npm run build before running this E2E")
+    monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cache"))
+
+    def embed(path: Path) -> np.ndarray:
+        with Image.open(path) as image:
+            return np.asarray(image.convert("RGB"), dtype=np.float32).mean(axis=(0, 1))
+
+    application = create_app(model_catalog=lambda: ["fixture-model"], model_loader=lambda _: embed)
+    server, server_thread, base_url = _start_api(application)
+    try:
+        from playwright.sync_api import expect, sync_playwright
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 768, "height": 1000})
+            page.goto(base_url, wait_until="networkidle")
+            page.get_by_role("button", name="完整度熱力圖", exact=True).click()
+            expect(page.get_by_role("heading", name="資料覆蓋度")).to_be_visible()
+            sample = page.get_by_test_id("coverage-run-demo")
+            expect(sample).to_have_text("用範例資料試跑（Imagenette）")
+            with page.expect_response(lambda response: response.url.endswith("/coverage/demo/jobs") and response.ok):
+                sample.click()
+            expect(page.get_by_role("heading", name="嵌入覆蓋圖", exact=True)).to_be_visible(timeout=60_000)
+            assert int(page.get_by_test_id("coverage-image-count").inner_text()) >= 3
+            expect(page.get_by_text("稀疏點（前 20%）")).to_be_visible()
+            browser.close()
+    finally:
+        server.should_exit = True
+        server_thread.join(timeout=10)
+
+
 def test_lv_web_03_obj_01_visible_object_coverage_filters_blocks_and_crop_readback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
@@ -2926,7 +2978,7 @@ def test_lv_web_03_obj_01_visible_object_coverage_filters_blocks_and_crop_readba
             page.set_default_timeout(15_000)
             page.goto(base_url, wait_until="networkidle")
             page.get_by_role("button", name="Coverage", exact=True).click()
-            page.get_by_label("Analysis unit").select_option("object")
+            expect(page.get_by_label("Analysis unit")).to_have_value("auto")
             page.get_by_label("Projection method").select_option("lda")
             for folder in folders:
                 page.get_by_label("Coverage image folder").fill(str(folder))
@@ -2979,6 +3031,15 @@ def test_lv_web_03_obj_01_visible_object_coverage_filters_blocks_and_crop_readba
             expect(selected.locator("small").nth(1)).to_contain_text("Object ")
             thumbnail_src = image.get_attribute("src")
             assert thumbnail_src and page.request.get(base_url + thumbnail_src).status == 200
+            page.get_by_test_id("coverage-full-context").check()
+            expect(image).to_have_attribute("src", re.compile(r"\?full_context=true$"))
+            expect(image).to_have_js_property("naturalWidth", 64)
+            page.get_by_test_id("coverage-full-context").uncheck()
+            expect(image).to_have_attribute("src", thumbnail_src)
+            page.get_by_test_id("coverage-object-mode").select_option("blocks")
+            expect(page.get_by_test_id("coverage-method")).to_have_value("pca")
+            expect(page.get_by_test_id("coverage-k")).to_have_value("8")
+            expect(page.locator('[data-testid="coverage-object-block"][aria-pressed="true"]')).to_have_count(1)
             browser.close()
     finally:
         if server is not None:
@@ -3324,10 +3385,12 @@ def test_lv_web_03_ref_01_visible_candidate_pool_reference_and_curation_journey(
     candidate_root = tmp_path / "reference-candidates"
     main_folders, main_hashes = _object_coverage_fixture(main_root)
     candidate_folders, candidate_hashes = _candidate_object_coverage_fixture(candidate_root)
-    assert _fixture_tree_digest(main_root, main_hashes) == COVERAGE_REF_FIXTURE_TREE_SHA256["main"]
-    assert _fixture_tree_digest(candidate_root, candidate_hashes) == COVERAGE_REF_FIXTURE_TREE_SHA256["candidate"]
+    assert _coverage_fixture_content_digest(main_root, main_hashes) == COVERAGE_REF_FIXTURE_CONTENT_SHA256["main"]
+    assert _coverage_fixture_content_digest(candidate_root, candidate_hashes) == COVERAGE_REF_FIXTURE_CONTENT_SHA256["candidate"]
     source_hashes = {**main_hashes, **candidate_hashes}
     monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("CIM_LOG_DIR", str(tmp_path / "labeling"))
+    monkeypatch.setenv("LV_OUTPUT_DIR", str(tmp_path / "output"))
 
     def object_loader(_model_id: str, **_kwargs):
         def embed(crop: Image.Image) -> np.ndarray:
@@ -3381,6 +3444,25 @@ def test_lv_web_03_ref_01_visible_candidate_pool_reference_and_curation_journey(
             assert [point["label"] for point in pool_view["candidate_points"]] == ["alpha", "gamma", "beta"]
             for records in (pool_view["main_points"], pool_view["candidate_points"], pool_view["work_records"]):
                 assert all("path" not in record and "image_path" not in record for record in records)
+
+            page.get_by_test_id("coverage-top-n").fill("2")
+            expect(page.get_by_test_id("coverage-candidate-work-item")).to_have_count(2)
+            with page.expect_download() as worklist_download:
+                page.get_by_test_id("coverage-export-candidate-csv").click()
+            download = worklist_download.value
+            assert download.suggested_filename == "gap_fillers.csv"
+            with download.path().open(newline="", encoding="utf-8-sig") as document:
+                rows = list(csv.DictReader(document))
+            assert [row["rank"] for row in rows] == ["1", "2"]
+            assert all(Path(row["path"]).is_relative_to(candidate_root) for row in rows)
+            with page.expect_response(lambda response: response.url.endswith("/candidates/labeling") and response.ok) as handoff_response:
+                page.get_by_test_id("coverage-send-labeling").click()
+            direct = handoff_response.value.json()
+            assert direct["sent"] == 2 and direct["task"] == "fresh" and direct["source"] == "gap_filler"
+            expect(page.get_by_test_id("coverage-labeling-status")).to_contain_text("Saved 2 samples")
+            listed = page.request.get(base_url + "/api/v1/labeling/handoffs").json()["items"]
+            assert any(item["handoff_id"] == direct["handoff_id"] for item in listed)
+            page.get_by_test_id("coverage-top-n").fill("3")
 
             pool_point = page.get_by_test_id("coverage-candidate-point")
             pool_point.nth(0).focus()
@@ -4280,6 +4362,7 @@ def test_lv_web_01_od_01_detector_runs_through_visible_react_ui(
             )
             page.goto(base_url, wait_until="networkidle")
             page.get_by_label("Analysis mode").select_option("detector")
+            page.get_by_label("Detection unit").select_option("image")
             page.get_by_label("Detector class names fallback").fill("manual-wrong-name")
             page.get_by_test_id("model-choice-resnet50").check()
             page.get_by_label("Supervised UMAP").uncheck()
@@ -4330,6 +4413,7 @@ def test_lv_web_01_od_01_missing_class_names_is_visible(
             page = browser.new_page()
             page.goto(base_url, wait_until="networkidle")
             page.get_by_label("Analysis mode").select_option("detector")
+            page.get_by_label("Detection unit").select_option("image")
             page.get_by_label("Supervised UMAP").uncheck()
             page.get_by_label("PCA").check()
             for folder in folders:
@@ -4920,6 +5004,7 @@ def test_lv_web_01_od_01_real_model_visible_detector_ui(
             )
             page.goto(base_url, wait_until="networkidle")
             page.get_by_label("Analysis mode").select_option("detector")
+            page.get_by_label("Detection unit").select_option("image")
             page.get_by_label("Detector class names fallback").fill("manual-wrong-name")
             page.get_by_test_id("model-choice-dinov2_vits14").check()
             page.get_by_label("Supervised UMAP").uncheck()
@@ -7399,6 +7484,9 @@ def test_visible_anomaly_score_charts_use_worker_vectors_and_reviewed_costs(tmp_
     source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
     monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setattr(patch_features, "extract_patch_grid", lambda _crop, **_: {"feats": np.ones((2, 3)), "grid": (1, 2)})
+    monkeypatch.setattr(patch_features, "embed_objects_patch", lambda records, **_: [
+        {"feats": np.ones((2, 3)), "grid": (1, 2)} for _ in records
+    ])
     monkeypatch.setattr(anomaly_score, "score_object", lambda *_: (0.9, np.asarray([[0.1, 0.9]])))
 
     def score_fixture(request, bundle, **_):
@@ -7492,6 +7580,13 @@ def test_visible_anomaly_score_charts_use_worker_vectors_and_reviewed_costs(tmp_
             expect(page.get_by_test_id("anomaly-review-workspace")).to_be_visible()
             expect(page.get_by_test_id("anomaly-projected-preview")).to_contain_text("物件 12")
             expect(page.get_by_test_id("anomaly-cost-recommendation")).to_be_visible()
+            patch_predictions = page.get_by_test_id("anomaly-patch-predictions")
+            patch_predictions.locator("summary").click()
+            patch_predictions.get_by_role("button", name="Generate predictions", exact=True).click()
+            patch_predictions.get_by_test_id("anomaly-patch-to-visualize").click(timeout=15_000)
+            expect(page.get_by_test_id("analysis-mode")).to_have_value("detector")
+            expect(page.locator("#prediction-folder")).to_have_value(re.compile(r"^lv-anomaly-predictions:[a-f0-9]+$"))
+            expect(page.get_by_role("list", name="Selected folders").get_by_role("listitem")).to_have_attribute("title", str(tmp_path))
             browser.close()
     finally:
         server.should_exit = True

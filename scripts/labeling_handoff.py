@@ -458,7 +458,9 @@ def load_spec(handoff_dir: str | os.PathLike) -> dict:
     return json.loads((Path(handoff_dir) / HANDOFF_SPEC_NAME).read_text(encoding="utf-8"))
 
 
-def apply_readback(handoff_dir: str | os.PathLike, records: list[dict]) -> list[dict]:
+def apply_readback(
+    handoff_dir: str | os.PathLike, records: list[dict], *, results: dict | None = None,
+) -> list[dict]:
     """Read Labeling's sidecars for ``handoff_dir`` and apply any changed labels
     onto the CURRENT ``records`` — used by the LV "read-back" UI after the user
     navigates back from Labeling.
@@ -473,7 +475,8 @@ def apply_readback(handoff_dir: str | os.PathLike, records: list[dict]) -> list[
     change list actually applied, sorted by index, one entry per record whose
     label truly changed: ``{lv_index, filename, old_label, new_label}``.
     """
-    results = read_labeling_results(handoff_dir)
+    if results is None:
+        results = read_labeling_results(handoff_dir)
     sha_to_index: dict[str, int] = {}
     for i, rec in enumerate(records):
         sha = rec.get("sha256") or _manifest.file_sha256(Path(rec["path"]))

@@ -220,6 +220,7 @@ def run_comparison(
     unit: str = "object",
     class_names: Sequence[str] | None = None,
     object_policy: dict | None = None,
+    tune_only: bool = False,
     model_loader: Callable[[str], Callable] = load_model,
     object_model_loader: Callable | None = None,
     progress: Callable[[str, int, int, str], None] | None = None,
@@ -228,6 +229,8 @@ def run_comparison(
     """Run current LV Compare semantics without importing the Streamlit UI."""
     if unit not in {"whole", "object"}:
         raise ComparisonInputError("INVALID_UNIT", "Choose whole-image or object-by-class comparison.")
+    if tune_only and (unit != "object" or object_policy is not None):
+        raise ComparisonInputError("INVALID_OBJECT_POLICY", "Standalone tuning requires automatic object settings.")
     manual_policy = _normalize_object_policy(object_policy)
     if unit == "whole" and manual_policy is not None:
         raise ComparisonInputError("INVALID_OBJECT_POLICY", "Object settings only apply to object comparison.")
@@ -277,20 +280,19 @@ def run_comparison(
         names_b = names_override or classes_for(roots_b[0])
         meta_a = discover_yolo_objects(paths_a, names_a)
         meta_b = discover_yolo_objects(paths_b, names_b)
-        if not meta_a:
+        if not tune_only and not meta_a:
             raise ComparisonInputError(
                 "NO_OBJECTS_A", "Group A has no supported detection boxes. Use a detection dataset or switch to whole-image comparison."
             )
-        if not meta_b:
+        if not tune_only and not meta_b:
             raise ComparisonInputError(
                 "NO_OBJECTS_B", "Group B has no supported detection boxes. Use a detection dataset or switch to whole-image comparison."
             )
 
-        small_paths = paths_a if len(paths_a) <= len(paths_b) else paths_b
-        small_names = names_a if len(paths_a) <= len(paths_b) else names_b
-        small_meta = meta_a if len(paths_a) <= len(paths_b) else meta_b
+        tune_a = len(paths_a) <= len(paths_b)
+        small_paths, small_names, small_meta = (paths_a, names_a, meta_a) if tune_a else (paths_b, names_b, meta_b)
         tuned_count = min(800, len(small_meta))
-        full_total = len(meta_a) + len(meta_b)
+        full_total = 0 if tune_only else len(meta_a) + len(meta_b)
         autotune_total = len(DEFAULT_CANDIDATES) * tuned_count
         total = max(1, autotune_total + full_total)
         content_a = _cache_key(paths_a, model, "object")
@@ -319,6 +321,15 @@ def run_comparison(
             best = autotune_rows[0].get("macro_purity")
             if best is None:
                 warnings.append("Object settings used the best available fallback policy; no class purity score was available.")
+        autotune_rows = [{
+            "policy": row["policy"], "macro_purity": row.get("macro_purity"), "buckets": row.get("buckets", {}),
+        } for row in autotune_rows]
+        if tune_only:
+            _check_cancelled(cancelled)
+            if not autotune_rows:
+                warnings.append("No object settings could be measured; the default crop settings are ready.")
+            return {"policy": policy, "autotune_rows": autotune_rows, "warnings": warnings,
+                    "group": "A" if tune_a else "B"}
         embeddings = []
         records = []
         offset = autotune_total
@@ -391,14 +402,7 @@ def run_comparison(
         "b_only": b_only,
         "policy": policy,
         "policy_source": policy_source,
-        "autotune_rows": [
-            {
-                "policy": row["policy"],
-                "macro_purity": row.get("macro_purity"),
-                "buckets": row.get("buckets", {}),
-            }
-            for row in autotune_rows
-        ],
+        "autotune_rows": autotune_rows,
         "warnings": warnings,
         "_paths_a": paths_a,
         "_paths_b": paths_b,

@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import csv
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 _SHA_COLS = ("sha256", "sha")
 _FILE_COLS = ("filename", "file", "image", "image_name", "path", "filepath", "檔名")
@@ -15,15 +15,19 @@ _FILE_COLS = ("filename", "file", "image", "image_name", "path", "filepath", "�
 def load_metadata_csv(csv_path) -> list[dict]:
     p = Path(csv_path)
     with open(p, encoding="utf-8-sig", newline="") as fh:
-        reader = csv.DictReader(fh)
-        if not reader.fieldnames:
-            raise ValueError(f"CSV 無表頭或為空:{p}")
-        rows = []
-        for row in reader:
-            clean = {(k or "").strip(): (v or "").strip() for k, v in row.items()
-                     if k is not None}
-            if any(clean.values()):
-                rows.append(clean)
+        return parse_metadata_csv(fh, source=str(p))
+
+
+def parse_metadata_csv(stream, *, source: str = "") -> list[dict]:
+    reader = csv.DictReader(stream)
+    if not reader.fieldnames:
+        raise ValueError(f"CSV 無表頭或為空:{source}" if source else "CSV 無表頭或為空")
+    rows = []
+    for row in reader:
+        clean = {(k or "").strip(): (v or "").strip() for k, v in row.items()
+                 if k is not None}
+        if any(clean.values()):
+            rows.append(clean)
     return rows
 
 
@@ -54,7 +58,7 @@ def join_metadata(rows, paths, sha_of=None, *,
             by_sha.setdefault(str(s), []).append(int(idx))
     by_name: dict[str, list[int]] = {}
     for i, p in enumerate(paths):
-        by_name.setdefault(Path(str(p)).name.lower(), []).append(i)
+        by_name.setdefault(PureWindowsPath(str(p)).name.lower(), []).append(i)
 
     per_image: dict[int, dict] = {}
     matched_rows: set[int] = set()
@@ -68,14 +72,14 @@ def join_metadata(rows, paths, sha_of=None, *,
         if not targets and fc:
             v = row.get(fc, "")
             if v:
-                targets = by_name.get(Path(v).name.lower(), [])
+                targets = by_name.get(PureWindowsPath(v).name.lower(), [])
         if not targets:
             continue
         matched_rows.add(ri)
         vals = {f: row.get(f, "") for f in fields}
         for idx in targets:
             if idx in per_image:
-                warnings.append(f"影像 {Path(str(paths[idx])).name} 對上多列,"
+                warnings.append(f"影像 {PureWindowsPath(str(paths[idx])).name} 對上多列,"
                                 f"取第 {ri + 1} 列(後列覆蓋)")
             per_image[idx] = dict(vals)
 

@@ -13,6 +13,73 @@ import pytest
 from react_web_shell import create_app
 
 
+def test_curation_journal_replays_legacy_and_new_selections_after_restart(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("LV_OUTPUT_DIR", str(tmp_path / "output"))
+    monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cache"))
+    image = tmp_path / "before.png"
+    Image.new("RGB", (8, 8), (12, 30, 144)).save(image)
+    sha = hashlib.sha256(image.read_bytes()).hexdigest()
+    output = tmp_path / "output"
+    output.mkdir()
+    (output / "curation_log.jsonl").write_text(json.dumps({
+        "ts": "2026-11-20 10:00:00", "reason": "舊版待覆核", "n": 1,
+        "items": [{"sha256": sha, "filename": str(image), "label": "a", "split": "train"}],
+    }, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    def worker(run_id, path):
+        application = create_app(model_catalog=lambda: [], model_loader=lambda _model: None)
+        application.state.runs[run_id] = {
+            "records": [{"filename": path.name, "label": "a", "split": "train", "obj_index": 1},
+                        {"filename": path.name, "label": "b", "split": "train", "obj_index": 2}],
+            "_source_sha256": [sha, sha], "image_paths": [path, path],
+        }
+        application.state.current_run_id = run_id
+        return application
+
+    with TestClient(worker("old-run", image)) as client:
+        legacy = client.get("/api/v1/curation/journal").json()["entries"][0]
+        assert legacy["items"][0]["filename"] == "before.png"
+        saved = client.post("/api/v1/runs/old-run/curation/journal", json={"indices": [0, 1, 0], "reason": "比對兩個物件"})
+        assert saved.status_code == 201, saved.text
+        assert saved.json()["n"] == 2
+        assert str(tmp_path) not in saved.text
+
+    moved = image.rename(tmp_path / "after.png")
+    with TestClient(worker("new-run", moved)) as client:
+        for entry, expected in ((legacy, [1]), (saved.json(), [0, 1])):
+            selection = client.get(f"/api/v1/runs/new-run/curation/journal/{entry['id']}/selection")
+            assert selection.json()["indices"] == expected
+        csv_report = client.get("/api/v1/curation/journal/export.csv")
+        assert csv_report.text.startswith("ts,reason,n,filenames,sha256s\n")
+        assert "舊版待覆核" in csv_report.text and "比對兩個物件" in csv_report.text
+        assert str(tmp_path) not in csv_report.text
+        assert hashlib.sha256(moved.read_bytes()).hexdigest() == sha
+
+
+def test_readback_orphan_recovers_a_round_once_from_an_older_handoff(monkeypatch, tmp_path: Path):
+    import labeling_handoff
+
+    monkeypatch.setenv("CIM_LOG_DIR", str(tmp_path / "inbox"))
+    monkeypatch.setenv("LV_OUTPUT_DIR", str(tmp_path / "output"))
+    monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cache"))
+    labeling_handoff.update_pending("legacy", n_total=3, status=labeling_handoff.STATUS_READ,
+                                   dir=str(tmp_path / "unavailable"))
+    application = create_app(model_catalog=lambda: [], model_loader=lambda _model: None)
+    with TestClient(application) as client:
+        assert client.get("/api/v1/labeling/handoffs").json()["items"][0]["can_recover_round"]
+        recovery = client.post("/api/v1/labeling/handoffs/legacy/recover-round")
+        assert recovery.status_code == 200, recovery.text
+        result = recovery.json()
+        assert result["created"]
+    with TestClient(create_app(model_catalog=lambda: [], model_loader=lambda _model: None)) as client:
+        repeat = client.post("/api/v1/labeling/handoffs/legacy/recover-round").json()
+        assert repeat == {"round_id": result["round_id"], "created": False}
+        rounds = client.get("/api/v1/rounds").json()["rounds"]
+        assert len(rounds) == 1
+        assert rounds[0]["n_sent"] == rounds[0]["n_labeled"] == 3
+        assert not client.get("/api/v1/labeling/handoffs").json()["items"][0]["can_recover_round"]
+
+
 def test_react_curation_handoff_deduplicates_guards_override_and_records_rounds(
     monkeypatch, tmp_path: Path,
 ):
@@ -208,6 +275,104 @@ def test_duplicate_pairs_handoff_preserves_pair_metadata_and_guards_handled_imag
         assert changed.json()["code"] == "DUPLICATE_SOURCE_CHANGED"
 
 
+def test_visualize_object_handoffs_keep_both_crop_identities(monkeypatch, tmp_path: Path):
+    import numpy as np
+    from PIL import ImageDraw
+    from react_visualize import legacy_object_crop_jpeg
+
+    monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("LV_OUTPUT_DIR", str(tmp_path / "output"))
+    monkeypatch.setenv("CIM_LOG_DIR", str(tmp_path / "inbox"))
+    source = tmp_path / "dataset" / "train" / "images" / "part.png"
+    source.parent.mkdir(parents=True)
+    image = Image.new("RGB", (96, 72), "gray")
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((12, 20, 33, 48), fill="red")
+    draw.rectangle((62, 20, 83, 48), fill="blue")
+    image.save(source)
+    original_sha = hashlib.sha256(source.read_bytes()).hexdigest()
+    boxes = [(0.25, 0.5, 0.2, 0.3), (0.75, 0.5, 0.2, 0.3)]
+    crop_shas = [hashlib.sha256(legacy_object_crop_jpeg(image, box, 0.12)).hexdigest() for box in boxes]
+    assert len(set(crop_shas)) == 2
+    labels = source.parent.parent / "labels"
+    labels.mkdir()
+    (labels / "part.txt").write_text("0 0.25 0.5 0.2 0.3\n1 0.75 0.5 0.2 0.3\n", encoding="utf-8")
+    predictions = tmp_path / "predictions"
+    predictions.mkdir()
+    (predictions / "part.txt").write_text("0 0.25 0.5 0.2 0.3 0.4\n", encoding="utf-8")
+
+    app = create_app(model_catalog=lambda: [], model_loader=lambda _: None)
+    run_id, model = "object-direct-handoff", "test-model"
+    app.state.current_run_id = run_id
+    app.state.runs[run_id] = {
+        "mode": "detector", "unit": "object", "class_names": ["red", "blue"],
+        "object_policy": {"pad": 0.12}, "image_paths": [source, source],
+        "_source_sha256": [original_sha, original_sha],
+        "records": [
+            {"index": index, "filename": source.name, "label": label, "split": "train",
+             "bbox": list(box), "obj_index": index}
+            for index, (box, label) in enumerate(zip(boxes, ("red", "blue")))
+        ],
+    }
+    app.state.raw_embeddings[run_id] = {model: np.asarray([[1.0, 0.0], [1.0, 0.01]])}
+    app.state.ranking_scores[run_id] = {model: {"outlier": [0.1, 0.2], "disagreement": [0.25, 0.5]}}
+    root = f"/api/v1/runs/{run_id}"
+    inbox = tmp_path / "inbox" / "lv_labeling_handoff"
+
+    def read_batch(response):
+        assert response.status_code == 201, response.text
+        directory = inbox / response.json()["handoff_id"]
+        spec = json.loads((directory / "_handoff.json").read_text(encoding="utf-8"))
+        for item in spec["items"]:
+            assert hashlib.sha256((directory / item["image"]).read_bytes()).hexdigest() == item["sha256"]
+        return spec
+
+    with TestClient(app) as client:
+        sampled = read_batch(client.post(root + "/review-handoff", json={"kind": "sampling", "indices": [1, 0]}))
+        assert sampled["task"] == "fresh"
+        assert {item["lv_index"]: item["sha256"] for item in sampled["items"]} == dict(enumerate(crop_shas))
+        assert {item["filename"] for item in sampled["items"]} == {"part__obj0.jpg", "part__obj1.jpg"}
+        picked = client.post(root + "/sampling", json={
+            "model_id": model, "count": 2, "strategy": "hybrid", "uncertainty": "outlier",
+        })
+        assert picked.status_code == 200 and picked.json()["excluded"] == 2
+        assert picked.json()["indices"] == []
+
+        selected = read_batch(client.post(root + "/review-handoff", json={
+            "kind": "selection", "indices": [0, 1], "selection_task": "adjudicate",
+            "model_id": model, "include_handled": True,
+        }))
+        assert selected["source"] == "selection" and selected["task"] == "adjudicate"
+        assert selected["payload"]["scores"]["1"] == {"outlier": 0.2, "disagreement": 0.5}
+        preview = read_batch(client.post(root + "/review-handoff", json={
+            "kind": "selection", "selection_source": "viewer", "indices": [1], "include_handled": True,
+        }))
+        assert preview["source"] == "viewer" and preview["task"] == "relabel"
+        assert [item["sha256"] for item in preview["items"]] == [crop_shas[1]]
+
+        pairs = read_batch(client.post(root + "/duplicates/labeling-handoff", json={
+            "method": "embedding", "model_id": model, "include_handled": True,
+        }))
+        pair = pairs["payload"]["pairs"][0]
+        assert [pair["left_sha256"], pair["right_sha256"]] == crop_shas
+        assert [pair["left_object_index"], pair["right_object_index"]] == [0, 1]
+
+        predicted = read_batch(client.post(root + "/review-handoff", json={
+            "kind": "prediction", "indices": [0], "queue": "low_conf",
+            "prediction_folder": str(predictions), "seed_source": "pred",
+        }))
+        assert [item["sha256"] for item in predicted["items"]] == [original_sha]
+        seed = inbox / predicted["handoff_id"] / Path(predicted["items"][0]["image"]).with_suffix(".json")
+        assert json.loads(seed.read_text())["shapes"][0]["score"] == 0.4
+        assert hashlib.sha256(source.read_bytes()).hexdigest() == original_sha
+
+        source.write_bytes(b"changed after analysis")
+        stale = client.post(root + "/review-handoff", json={
+            "kind": "selection", "indices": [0], "include_handled": True,
+        })
+        assert stale.status_code == 409
+
+
 def test_duplicate_pair_answers_csv_counts_and_reads_keep_drop_by_sha256(
     monkeypatch, tmp_path: Path,
 ):
@@ -270,8 +435,9 @@ def test_duplicate_pair_answers_csv_counts_and_reads_keep_drop_by_sha256(
         assert str(tmp_path) not in readback.text
 
 
+@pytest.mark.parametrize("mode", ["classifier", "detector"])
 def test_react_labeling_readback_updates_run_overlay_pool_round_and_audit(
-    monkeypatch, tmp_path: Path,
+    monkeypatch, tmp_path: Path, mode: str,
 ):
     cache_dir = tmp_path / "cache"
     output_dir = tmp_path / "output"
@@ -301,7 +467,7 @@ def test_react_labeling_readback_updates_run_overlay_pool_round_and_audit(
 
         run_id = "current-image-run"
         application.state.runs[run_id] = {
-            "mode": "classifier",
+            "mode": mode,
             "unit": "image",
             "records": [{"index": 0, "filename": image.name, "label": "old-label"}],
             "points": [{"index": 0, "label": "old-label"}],
@@ -349,6 +515,12 @@ def test_react_labeling_readback_updates_run_overlay_pool_round_and_audit(
         csv_response = client.get("/api/v1/readback/audit.csv")
         assert csv_response.status_code == 200
         assert b"new-label" in csv_response.content
+        version = client.post("/api/v1/readback/versions", json={})
+        assert version.status_code == 200, version.text
+        saved_versions = list((cache_dir / "readback_versions").glob("*.csv"))
+        assert len(saved_versions) == 1
+        assert saved_versions[0].read_bytes() == version.content
+        assert b"new-label" in version.content
 
         replay = client.post(f"/api/v1/labeling/handoffs/{handoff_id}/readback", json={"run_id": run_id})
         assert replay.status_code == 409
