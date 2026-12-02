@@ -402,6 +402,12 @@ export default function App() {
     const option = projectionOptions.find(({ value }) => value === method);
     return option ? t(option.label, option.zhLabel ?? option.label) : method.toUpperCase();
   };
+  const cropDatasetSummary = (fingerprint: ObjectPolicyAutotuneResult["fingerprint"]) => {
+    const objects = fingerprint.n_objects.toLocaleString();
+    const shortSide = Math.round(fingerprint.size_q[1] || 0);
+    return t(`${objects} labeled objects · ${fingerprint.n_classes} classes · median short side ${shortSide} px`,
+      `${objects} 個已標註物件 · ${fingerprint.n_classes} 個類別 · 原圖短邊中位數 ${shortSide} px`);
+  };
   const [savedSetup] = useState(loadVisualizeSetup);
   const [analysisMode, setAnalysisMode] = useState<"classifier" | "detector">(savedSetup.mode);
   const [analysisUnit, setAnalysisUnit] = useState<VisualizeUnit>(savedSetup.unit);
@@ -2093,7 +2099,7 @@ export default function App() {
                     {visibleObjectPolicyProfileMatch && (
                       <>
                         <div className="field-note" data-testid="object-policy-fingerprint">
-                          {visibleObjectPolicyProfileMatch.fingerprint.n_objects.toLocaleString()} labeled objects · {visibleObjectPolicyProfileMatch.fingerprint.n_classes} classes · median short side {Math.round(visibleObjectPolicyProfileMatch.fingerprint.size_q[1] || 0)} px
+                          {cropDatasetSummary(visibleObjectPolicyProfileMatch.fingerprint)}
                         </div>
                         {visibleObjectPolicyProfileMatch.similar_profile && (
                           <div className="alert alert-info" data-testid="object-policy-profile-suggestion" role="status">
@@ -2104,7 +2110,7 @@ export default function App() {
                               data-testid="object-policy-apply-profile"
                               onClick={() => {
                                 setObjectPolicy(visibleObjectPolicyProfileMatch.similar_profile!.policy);
-                                setNotice("Applied the similar saved profile. Run analysis to use it.");
+                                setNotice(t("Applied the similar saved profile. Run analysis to use it.", "已套用相近的裁切設定，下次分析時會使用。"));
                               }}
                             >
                               {t("Apply saved profile", "套用已儲存的設定")}
@@ -2120,12 +2126,12 @@ export default function App() {
                       disabled={busy || objectPolicyTuning || !connected || !effectiveFolders().length || !selectedModelIds.length}
                       onClick={runObjectPolicyAutotune}
                     >
-                      {objectPolicyTuning ? "Tuning object policy…" : "Find best object policy"}
+                      {objectPolicyTuning ? t("Tuning object policy…", "正在量測裁切設定…") : t("Find best object policy", "自動量測裁切設定")}
                     </button>
                     {objectPolicyTuning && (
                       <div className="progress-card" data-testid="object-policy-autotune-progress" role="status">
                         <div className="progress-row">
-                          <span>{objectPolicyJob?.message || "Preparing object policy search"}</span>
+                          <span>{t(objectPolicyJob?.message || "Preparing object policy search", "正在比較裁切設定…")}</span>
                           <strong>{Math.round(objectPolicyJob?.percent || 0)}%</strong>
                         </div>
                         <div className="progress-track">
@@ -2144,7 +2150,7 @@ export default function App() {
                     {visibleObjectPolicyResult && objectPolicyTuneResult && (
                       <div className="object-policy-results" data-testid="object-policy-autotune-results">
                         <div className="field-note">
-                          {visibleObjectPolicyResult.fingerprint.n_objects.toLocaleString()} labeled objects · {visibleObjectPolicyResult.fingerprint.n_classes} classes · median short side {Math.round(visibleObjectPolicyResult.fingerprint.size_q[1] || 0)} px
+                          {cropDatasetSummary(visibleObjectPolicyResult.fingerprint)}
                         </div>
                         {visibleObjectPolicyResult.similar_profile && !visibleObjectPolicyProfileMatch?.similar_profile && (
                           <div className="alert alert-info" data-testid="object-policy-profile-suggestion" role="status">
@@ -2155,7 +2161,7 @@ export default function App() {
                               data-testid="object-policy-apply-profile"
                               onClick={() => {
                                 setObjectPolicy(visibleObjectPolicyResult.similar_profile!.policy);
-                                setNotice("Applied the similar saved profile. Run analysis to use it.");
+                                setNotice(t("Applied the similar saved profile. Run analysis to use it.", "已套用相近的裁切設定，下次分析時會使用。"));
                               }}
                             >
                               {t("Apply saved profile", "套用已儲存的設定")}
@@ -2164,7 +2170,7 @@ export default function App() {
                         )}
                         <div className="object-policy-table-wrap">
                           <table className="object-policy-table">
-                            <thead><tr><th>{t("Policy", "裁切設定")}</th><th>Macro</th><th>&lt;32</th><th>32–96</th><th>96–224</th><th>&gt;224</th></tr></thead>
+                            <thead><tr><th>{t("Policy", "裁切設定")}</th><th>{t("Macro", "各類平均")}</th><th>&lt;32</th><th>32–96</th><th>96–224</th><th>&gt;224</th></tr></thead>
                             <tbody>
                               {visibleObjectPolicyResult.rows.map((row) => {
                                 const pct = (value: number | null) => value === null ? "—" : (value * 100).toFixed(1) + "%";
@@ -2187,7 +2193,8 @@ export default function App() {
                           data-testid="object-policy-apply-best"
                           onClick={() => {
                             setObjectPolicy(visibleObjectPolicyResult.best_policy);
-                            setNotice("Applied recommended policy " + objectPolicyLabel(visibleObjectPolicyResult.best_policy) + ". Run analysis to use it.");
+                            const selected = objectPolicyLabel(visibleObjectPolicyResult.best_policy);
+                            setNotice(t(`Applied recommended policy ${selected}. Run analysis to use it.`, `已套用建議裁切設定 ${selected}，下次分析時會使用。`));
                           }}
                         >
                           {t("Apply recommended", "套用建議設定")} {objectPolicyLabel(visibleObjectPolicyResult.best_policy)}
