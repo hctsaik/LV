@@ -132,8 +132,19 @@ class FalsePositiveCaseStore:
         threshold: str = "",
         raw_output: str = "",
     ) -> dict:
+        return self.save(self.new_case(source, title, description, model_id, threshold, raw_output))
+
+    def new_case(
+        self,
+        source: dict,
+        title: str = "",
+        description: str = "",
+        model_id: str = "",
+        threshold: str = "",
+        raw_output: str = "",
+    ) -> dict:
         now = utc_now()
-        case = {
+        return {
             "schema_version": 1,
             "id": "case_" + uuid.uuid4().hex[:16],
             "revision": 0,
@@ -166,29 +177,34 @@ class FalsePositiveCaseStore:
                 "source_id": source["id"],
             }],
         }
-        return self.save(case)
-
     def save(self, case: dict) -> dict:
-        value = copy.deepcopy(case)
-        for key, default in CASE_DEFAULTS.items():
-            value.setdefault(key, copy.deepcopy(default))
-        old_revision = int(value["revision"])
-        value["revision"] = old_revision + 1
-        value["updated_at"] = utc_now()
-        body = _json(value)
+        return self.save_many([case])[0]
+
+    def save_many(self, cases: list[dict]) -> list[dict]:
+        """Commit all case snapshots and history entries in one transaction."""
+        saved = []
         with self._connect() as con:
             con.execute("BEGIN IMMEDIATE")
-            if old_revision == 0:
-                con.execute("INSERT INTO cases VALUES (?, ?, ?)", (value["id"], 1, body))
-            else:
-                cursor = con.execute(
-                    "UPDATE cases SET revision = ?, body = ? WHERE id = ? AND revision = ?",
-                    (old_revision + 1, body, value["id"], old_revision),
-                )
-                if cursor.rowcount != 1:
-                    raise ValueError("案件已在另一個視窗更新，請重新載入後再儲存")
-            con.execute("INSERT INTO history VALUES (?, ?, ?)", (value["id"], old_revision + 1, body))
-        return value
+            for case in cases:
+                value = copy.deepcopy(case)
+                for key, default in CASE_DEFAULTS.items():
+                    value.setdefault(key, copy.deepcopy(default))
+                old_revision = int(value["revision"])
+                value["revision"] = old_revision + 1
+                value["updated_at"] = utc_now()
+                body = _json(value)
+                if old_revision == 0:
+                    con.execute("INSERT INTO cases VALUES (?, ?, ?)", (value["id"], 1, body))
+                else:
+                    cursor = con.execute(
+                        "UPDATE cases SET revision = ?, body = ? WHERE id = ? AND revision = ?",
+                        (old_revision + 1, body, value["id"], old_revision),
+                    )
+                    if cursor.rowcount != 1:
+                        raise ValueError("案件已在另一個視窗更新，請重新載入後再儲存")
+                con.execute("INSERT INTO history VALUES (?, ?, ?)", (value["id"], old_revision + 1, body))
+                saved.append(value)
+        return saved
 
     def load(self, case_id: str) -> dict:
         with self._connect() as con:

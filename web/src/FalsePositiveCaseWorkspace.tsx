@@ -12,6 +12,11 @@ import FalsePositiveCaseReport from "./FalsePositiveCaseReport";
 import FalsePositiveReviewBatches from "./FalsePositiveReviewBatches";
 import FalsePositiveExternalModels from "./FalsePositiveExternalModels";
 import FalsePositiveEvaluationTraining from "./FalsePositiveEvaluationTraining";
+import { LocalFolderInput } from "./AnomalyFolderFields";
+import { comparisonRunning, useFalsePositiveComparisonJob } from "./useFalsePositiveComparisonJob";
+import ReferenceDatasetLibrary from "./ReferenceDatasetLibrary";
+import { ReferenceDatasetIntake } from "./ReferenceDatasetIntake";
+import { referenceDatasetApi, type ReferenceDatasetSummary } from "./referenceDatasetApi";
 import type { DetectorCaseSection } from "./DetectorDiagnosticsWorkspace";
 
 const verdicts: Array<{ value: FalsePositiveRegion["review"]["verdict"]; label: string }> = [
@@ -73,6 +78,7 @@ function searchCategoryLabel(category: "normal" | "defect" | "history") {
 function searchStatusLabel(row: FalsePositiveSearchRow) {
   if (row.label_status === "reviewed_normal") return "歷史案件：已確認此區域正常";
   if (row.label_status === "reviewed_defect") return "歷史案件：已確認此區域有瑕疵";
+  if (row.label_status === "supplied_dataset_label") return "資料集提供類別範圍（尚未人工覆核）";
   return "資料夾提供類別範圍（尚未人工覆核）";
 }
 
@@ -127,6 +133,11 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
   const [roiDrag, setRoiDrag] = useState<RoiDrag | null>(null);
   const [normalFolder, setNormalFolder] = useState("");
   const [defectFolder, setDefectFolder] = useState("");
+  const [choosingFolder, setChoosingFolder] = useState(false);
+  const [referenceDatasets, setReferenceDatasets] = useState<ReferenceDatasetSummary[]>([]);
+  const [normalDatasetId, setNormalDatasetId] = useState("");
+  const [defectDatasetId, setDefectDatasetId] = useState("");
+  const [searchSettingsOpen, setSearchSettingsOpen] = useState(true);
   const [candidateScope, setCandidateScope] = useState<"whole_image" | "same_roi">("whole_image");
   const [searchLimit, setSearchLimit] = useState(300);
   const [searchTopK, setSearchTopK] = useState(6);
@@ -137,6 +148,27 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
   const predictionFileRef = useRef<HTMLInputElement>(null);
   const comparisonRef = useRef<HTMLElement>(null);
   const modelsRef = useRef<HTMLDivElement>(null);
+  const canChooseFolder = Boolean(window.cimHost?.chooseFile);
+  const selectedCaseId = selectedCase?.id;
+  const activeCaseRef = useRef(selectedCaseId);
+  activeCaseRef.current = selectedCaseId;
+
+  const readComparison = useCallback((result: { case: FalsePositiveCase; search_id: string }) => {
+    if (activeCaseRef.current !== result.case.id) return;
+    setSelectedCase((current) => current?.id === result.case.id && current.revision <= result.case.revision ? result.case : current);
+    setActiveSearchId(result.search_id);
+    setNotice("對照搜尋已保存；相似度只代表 LV 特徵空間的外觀接近程度。");
+    void api.falsePositiveCases().then(({ items }) => setCases(items)).catch(() => {});
+  }, []);
+  const comparison = useFalsePositiveComparisonJob(selectedCaseId, readComparison);
+  const comparisonJob = comparison.job;
+  const searchRunning = comparisonJob ? comparisonRunning(comparisonJob) : false;
+  const retryNeedsFolders = canChooseFolder && comparisonJob?.required_folders.some((category) => (
+    category === "normal" ? !normalFolder : !defectFolder
+  ));
+  const datasetsLoaded = useCallback((dataset: ReferenceDatasetSummary) => {
+    setReferenceDatasets((current) => current.some((old) => old.id === dataset.id) ? current : [dataset, ...current]);
+  }, []);
 
   const selectedSource = useMemo(
     () => selectedCase?.sources.find((source) => source.id === selectedSourceId) || selectedCase?.sources[0] || null,
@@ -255,9 +287,23 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
     setRoiDrag(null);
     setRoiDrawing(false);
     setActiveSearchId(opened.searches[opened.searches.length - 1]?.id || "");
+    setSearchSettingsOpen(!opened.searches.length || link?.caseSection === "comparison" || linkedRegion?.origin === "cam_region");
     setReviewDrafts(Object.fromEntries(opened.items.map((item) => [item.id, updateReviewDraft({}, item)])));
     setNotice(`已讀回案件版本 ${opened.revision}。`);
   }, []);
+
+  function viewImportedCases(imported: FalsePositiveCase[], existingCaseId?: string) {
+    if (!imported.length) return;
+    const first = imported[0];
+    if (existingCaseId) {
+      setSelectedCase((current) => current?.id === first.id && current.revision <= first.revision ? first : current);
+      if (activeCaseRef.current === existingCaseId) setNotice("資料集已補入目前案件。");
+    } else if (!activeCaseRef.current) {
+      selectOpenedCase(first);
+      setNotice(`已匯入 ${imported.length} 個案件，已開啟第一件。`);
+    }
+    void refreshCases().catch((reason: unknown) => setError(errorMessage(reason)));
+  }
 
   useEffect(() => {
     let current = true;
@@ -275,7 +321,12 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
     return () => { current = false; };
   }, [initialLink, selectOpenedCase]);
 
-  const selectedCaseId = selectedCase?.id;
+  useEffect(() => {
+    let open = true;
+    void referenceDatasetApi.list().then(({ items }) => { if (open) setReferenceDatasets(items); })
+      .catch((reason: unknown) => { if (open) setError(errorMessage(reason)); });
+    return () => { open = false; };
+  }, []);
   useEffect(() => {
     if (selectedCaseId) {
       onSelectionChange({ caseId: selectedCaseId, sourceId: selectedSourceId, regionId: selectedRegionId });
@@ -517,6 +568,32 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
     }
   }
 
+  function comparisonFolderInput() {
+    const [normalGrant, defectGrant] = api.folderGrantIds([normalFolder, defectFolder]);
+    return {
+      normal_folder: normalFolder,
+      normal_folder_grant_id: normalGrant,
+      defect_folder: defectFolder,
+      defect_folder_grant_id: defectGrant,
+    };
+  }
+
+  async function chooseComparisonFolder(category: "normal" | "defect") {
+    setChoosingFolder(true);
+    setError("");
+    try {
+      const paths = await api.chooseNativeFolders();
+      if (!paths.length) return;
+      if (paths.length !== 1) throw new Error("請一次選擇一個對照資料夾。");
+      const setFolder = category === "normal" ? setNormalFolder : setDefectFolder;
+      setFolder(paths[0]);
+    } catch (reason) {
+      setError(errorMessage(reason));
+    } finally {
+      setChoosingFolder(false);
+    }
+  }
+
   async function findComparison(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!selectedCase || !searchRegion) {
@@ -531,17 +608,18 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
         expected_revision: selectedCase.revision,
         item_id: searchRegion.id,
         attribution_evidence_id: searchAttribution,
-        normal_folder: normalFolder,
-        defect_folder: defectFolder,
+        ...comparisonFolderInput(),
+        normal_dataset_id: normalDatasetId || undefined,
+        defect_dataset_id: defectDatasetId || undefined,
         candidate_scope: candidateScope,
         limit: searchLimit,
         top_k: searchTopK,
         include_history: includeHistory,
+        background: true,
       });
-      setSelectedCase(response.case);
-      setActiveSearchId(response.search_id);
-      await refreshCases();
-      setNotice("對照搜尋已保存；相似度只代表 LV 特徵空間的外觀接近程度。");
+      if (activeCaseRef.current !== selectedCase.id) return;
+      if ("job" in response) comparison.track(response.job);
+      else readComparison(response);
     } catch (reason) {
       setError(errorMessage(reason));
     } finally {
@@ -617,6 +695,10 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
       <section className="fp-case-main">
         {error && <div className="alert alert-error" data-testid="fp-case-error" role="alert">{error}</div>}
         {notice && <div className="alert alert-info" data-testid="fp-case-notice" role="status">{notice}</div>}
+        <details className="fp-card fp-reference-library">
+          <summary>調查資料庫</summary>
+          <ReferenceDatasetLibrary onDatasetSaved={datasetsLoaded} />
+        </details>
 
         {!selectedCase ? (
           <section className="fp-card fp-create-card">
@@ -651,6 +733,10 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
               <button className="run-button fp-form-wide" type="submit" disabled={busy}>{busy ? "正在保存…" : "建立案件"}</button>
             </form>
             <p className="fp-boundary-note">截圖含有文字、框線或縮放時，會保留為獨立來源，不會當成外部模型的原始輸入。</p>
+            <details className="fp-search-settings">
+              <summary>批次收案／由資料集建立案件</summary>
+              <ReferenceDatasetIntake datasets={referenceDatasets} onImported={viewImportedCases} />
+            </details>
           </section>
         ) : (
           <>
@@ -662,6 +748,11 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
               </div>
               <button type="button" className="fp-secondary-button" onClick={() => void reloadCase()} disabled={busy}>重新載入案件</button>
             </header>
+            <details className="fp-card fp-reference-library">
+              <summary>補入多張圖片／匯入紀錄</summary>
+              <ReferenceDatasetIntake key={selectedCase.id} caseId={selectedCase.id} caseRevision={selectedCase.revision}
+                datasets={referenceDatasets} onImported={(imported) => viewImportedCases(imported, selectedCase.id)} />
+            </details>
 
             <div className="fp-content-grid">
               <section className="fp-card fp-source-card">
@@ -885,6 +976,8 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
               </div>
               <p className="fp-boundary-note">按下「找對照案例」才載入本機 DINOv2-small 並計算；不會自動執行推論或訓練分類 head。LV cosine 相似度是外觀線索，不是外部模型信心或原因。</p>
               {searchAttribution && <p role="status" data-testid="fp-search-heatmap-context">搜尋起點連結熱圖證據 <code>{searchAttribution}</code></p>}
+              <details className="fp-search-settings" open={searchSettingsOpen} onToggle={(event) => setSearchSettingsOpen(event.currentTarget.open)}>
+                <summary>搜尋設定</summary>
               <form className="fp-search-form" onSubmit={(event) => void findComparison(event)}>
                 <label>搜尋起點區域
                   <select aria-label="搜尋起點區域" disabled={busy || searchRegions.length === 0} value={searchRegion?.id ?? ""}
@@ -898,12 +991,34 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
                     {searchRegions.map((item) => <option key={item.id} value={item.id}>{item.label || "未命名"} · {item.id}</option>)}
                   </select>
                 </label>
-                <label>正常對照資料夾（可留空）
-                  <input aria-label="正常對照資料夾（可留空）" value={normalFolder} onChange={(event) => setNormalFolder(event.target.value)} placeholder="本機資料夾路徑" maxLength={4096} />
-                </label>
-                <label>真瑕疵對照資料夾（可留空）
-                  <input aria-label="真瑕疵對照資料夾（可留空）" value={defectFolder} onChange={(event) => setDefectFolder(event.target.value)} placeholder="本機資料夾路徑" maxLength={4096} />
-                </label>
+                {(["normal", "defect"] as const).map((category) => {
+                  const name = searchCategoryLabel(category);
+                  const datasetId = category === "normal" ? normalDatasetId : defectDatasetId;
+                  const setDatasetId = category === "normal" ? setNormalDatasetId : setDefectDatasetId;
+                  return <label key={category}>{name}資料集
+                    <select value={datasetId} onChange={(event) => setDatasetId(event.currentTarget.value)}>
+                      <option value="">未選擇</option>
+                      {referenceDatasets.map((dataset) => <option key={dataset.id} value={dataset.id}>{dataset.name}</option>)}
+                    </select>
+                  </label>;
+                })}
+                {(["normal", "defect"] as const).map((category) => {
+                  const name = searchCategoryLabel(category);
+                  const folder = category === "normal" ? normalFolder : defectFolder;
+                  const setFolder = category === "normal" ? setNormalFolder : setDefectFolder;
+                  return <div className="fp-compare-folder" key={category}>
+                    <label>{name}資料夾（可留空）
+                      <LocalFolderInput value={folder} onChangeValue={setFolder}
+                        placeholder={canChooseFolder ? "尚未選擇" : "本機資料夾路徑"} maxLength={4096} readOnly={canChooseFolder} />
+                    </label>
+                    {canChooseFolder && <div className="fp-comparison-actions">
+                      <button type="button" className="fp-secondary-button" disabled={busy || choosingFolder || searchRunning}
+                        onClick={() => void chooseComparisonFolder(category)}>選擇{name}資料夾</button>
+                      {folder && <button type="button" className="fp-secondary-button" disabled={busy || choosingFolder || searchRunning}
+                        aria-label={`移除${name}資料夾`} onClick={() => setFolder("")}>移除</button>}
+                    </div>}
+                  </div>;
+                })}
                 <label>對照圖片比對範圍
                   <select aria-label="對照圖片比對範圍" value={candidateScope} onChange={(event) => setCandidateScope(event.target.value as "whole_image" | "same_roi")}>
                     <option value="whole_image">整張對照圖（適合已裁切物件）</option>
@@ -920,11 +1035,39 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
                   <input type="checkbox" aria-label="包含已覆核歷史案件" checked={includeHistory} onChange={(event) => setIncludeHistory(event.target.checked)} />
                   <span>包含已覆核歷史案件</span>
                 </label>
-                <button type="submit" className="run-button fp-search-run" data-testid="fp-run-search" disabled={busy || !searchRegion}>
-                  {busy ? "正在搜尋…" : "找對照案例"}
+                <button type="submit" className="run-button fp-search-run" data-testid="fp-run-search" disabled={busy || choosingFolder || searchRunning || !searchRegion}>
+                  {busy || searchRunning ? "正在搜尋…" : "找對照案例"}
                 </button>
               </form>
-              <p className="fp-search-note">正常／瑕疵資料夾是使用者提供的類別範圍，未經人工覆核。缺少其中一側只會顯示沒有找到，不會推斷資料缺漏或外部模型原因。</p>
+              </details>
+              {comparison.jobs.length > 1 && <label className="fp-search-history-select">對照搜尋工作
+                <select value={comparisonJob?.id ?? ""} onChange={(event) => comparison.select(event.currentTarget.value)}>
+                  {comparison.jobs.map((job) => <option key={job.id} value={job.id}>{job.item_id} · {job.id}</option>)}
+                </select>
+              </label>}
+              {comparisonJob && <div className="fp-comparison-job" data-testid="fp-comparison-job">
+                <div role="status">
+                  {({ queued: "等待搜尋", running: "正在搜尋", succeeded: comparisonJob.search_id ? "對照搜尋已保存" : "正在保存對照結果",
+                       cancelled: "已取消搜尋", failed: "搜尋失敗", interrupted: "搜尋中斷" })[comparisonJob.state]}
+                  {searchRunning && comparisonJob.stage.startsWith("搜尋對照") && ` · ${comparisonJob.stage}`}
+                </div>
+                {searchRunning && <progress aria-label="對照搜尋進度" value={comparisonJob.progress} max={1} />}
+                {comparisonJob.error && <div>{comparisonJob.error}</div>}
+                {searchRunning && <button type="button" className="fp-secondary-button"
+                  onClick={() => void comparison.change("cancel")}>取消搜尋</button>}
+                {["cancelled", "failed", "interrupted"].includes(comparisonJob.state) && <>
+                  {retryNeedsFolders && <button type="button" className="fp-secondary-button"
+                    onClick={() => setSearchSettingsOpen(true)}>重新選取原對照資料夾</button>}
+                  <button type="button" className="fp-secondary-button" disabled={choosingFolder || retryNeedsFolders}
+                    onClick={() => void comparison.change("retry", comparisonFolderInput())}>重試搜尋</button>
+                </>}
+                {comparisonJob.search_id && <button type="button" className="fp-secondary-button"
+                  onClick={() => setActiveSearchId(comparisonJob.search_id ?? "")}>查看搜尋結果</button>}
+              </div>}
+              {comparison.error && <div className="alert alert-error" role="alert">{comparison.error}
+                <button type="button" className="fp-secondary-button" onClick={comparison.reload}>重新讀取搜尋進度</button>
+              </div>}
+              <p className="fp-search-note">正常／瑕疵資料集和資料夾是使用者提供的類別範圍，未經人工覆核。</p>
 
               {selectedCase.searches.length > 0 && <label className="fp-search-history-select">搜尋紀錄
                 <select aria-label="搜尋紀錄" value={activeSearch?.id || ""} onChange={(event) => setActiveSearchId(event.target.value)}>
@@ -957,12 +1100,13 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
                     return <div key={category}>
                       <strong>{searchCategoryLabel(category)}</strong>
                       <span>{category === "history" ? `${count} 個已覆核區域` : `${source.folder_name || "未指定來源"} · ${count}${source.truncated ? "+" : ""} 個檔案`}</span>
+                      {source.dataset && <span>資料集 {source.dataset.name} · {source.dataset.n_files}{source.dataset.truncated ? "+" : ""} 張</span>}
                       {source.folder_sha256 && <small>來源指紋 {source.folder_sha256.slice(0, 16)}…</small>}
                       {source.truncated && <small>已達搜尋上限，結果不是整個來源的完整覆蓋。</small>}
                     </div>;
                   })}
                 </div>
-                {Object.values(activeSearch.sources).some((source) => source.truncated)
+                {Object.values(activeSearch.sources).some((source) => source.truncated || source.dataset?.truncated)
                   && <div className="alert alert-info" role="status">有來源達到搜尋上限；提高上限或縮小來源後再搜尋，才能檢查剩餘部分。</div>}
                 {activeSearch.skipped_total > 0 && <details className="fp-search-skipped">
                   <summary>{activeSearch.skipped_total} 個檔案無法比對</summary>
@@ -986,6 +1130,7 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
                               <strong title={row.name}>{row.name}</strong>
                               <span>cosine 相似度 {row.similarity.toFixed(3)} · {searchStatusLabel(row)}</span>
                               {row.category === "history" && <small>歷史案件 {row.historical_case} · 外部模型 {row.external_model || "unknown"}；歷史原因不會套用到本案。</small>}
+                              {row.dataset_name && <small>來源資料集 {row.dataset_name}</small>}
                               {row.label_conflict && <span className="fp-search-conflict" role="alert">同一內容也出現在另一個標籤來源，請先確認資料夾標籤。</span>}
                               <small>證據 {row.evidence_id}</small>
                               <button type="button" className="fp-secondary-button" disabled={busy || alreadyAdded} onClick={() => void addSearchCandidate(row)}>

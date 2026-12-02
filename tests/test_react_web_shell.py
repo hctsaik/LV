@@ -1959,9 +1959,10 @@ def test_case_lv_web_04_expl_01_explicit_attention_and_signed_gradcam_evidence(
             warnings=("Attention is not a defect mask.",),
         )
 
-    def fake_gradcam(request, head, *, target_class, explainer=None):
+    def fake_gradcam(request, head, *, target_class, explainer=None, attribution_method="global_channel"):
         gradcam_calls.append((request, target_class, head, explainer))
         return types.SimpleNamespace(
+            attribution_method=attribution_method,
             raw_patch_scores=np.array([[-1.0, 2.0], [0.5, -0.25]], dtype=np.float32),
             display_patch_scores=np.array([[-0.5, 1.0], [0.25, -0.125]], dtype=np.float32),
             grid=(2, 2),
@@ -2060,6 +2061,13 @@ def test_case_lv_web_04_expl_01_explicit_attention_and_signed_gradcam_evidence(
                 "display_mode": "positive",
             },
         )
+        unsupported_attribution = client.post(
+            f"/api/v1/diagnostic-references/{context_id}/explanations",
+            json={
+                "current_run_id": run_id, "resolution": 224,
+                "method": "gradcam", "attribution_method": "unsupported",
+            },
+        )
         incompatible = client.post(
             f"/api/v1/diagnostic-references/{context_id}/explanations",
             json={
@@ -2113,6 +2121,7 @@ def test_case_lv_web_04_expl_01_explicit_attention_and_signed_gradcam_evidence(
     assert head.status_code == 200, head.text
     assert attention.status_code == 200, attention.text
     assert gradcam.status_code == 200, gradcam.text
+    assert unsupported_attribution.status_code == 422
     assert incompatible.status_code == 409
     assert incompatible.json()["code"] == "INCOMPATIBLE_DIAGNOSTIC_RUN"
     assert attention.json()["method"] == "attention"
@@ -2122,6 +2131,8 @@ def test_case_lv_web_04_expl_01_explicit_attention_and_signed_gradcam_evidence(
     assert attention_calls[1].method == "single_head"
     assert "mask" in attention.json()["warning"]
     gradcam_payload = gradcam.json()
+    assert gradcam_payload["attribution_method"] == "global_channel"
+    assert gradcam_payload["alternate_view"]["score_mode"] == "signed"
     assert gradcam_payload["target_class"] == "apple"
     assert gradcam_payload["reference_class"] == "apple"
     assert gradcam_payload["score_mode"] == "positive"

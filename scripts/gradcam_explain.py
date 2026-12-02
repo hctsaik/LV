@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from PIL import Image
@@ -35,6 +35,9 @@ WARNINGS = (
 
 class GradCAMError(ExplainError):
     pass
+
+
+GradCAMMethod = Literal["global_channel", "token_gradient_product"]
 
 
 @dataclass
@@ -76,6 +79,7 @@ class GradCAMResult:
     timing_s: float
     warnings: tuple[str, ...] = WARNINGS
     schema_version: int = 2
+    attribution_method: GradCAMMethod = "global_channel"
 
     def as_dict(self) -> dict:
         return dict(self.__dict__)
@@ -217,9 +221,13 @@ def token_gradcam_map(
     explainer=None,
     adapter: FrozenLogisticHead | None = None,
     run_faithfulness: bool = True,
+    attribution_method: GradCAMMethod = "global_channel",
 ) -> GradCAMResult:
     import torch
     import torch.nn.functional as F
+
+    if attribution_method not in {"global_channel", "token_gradient_product"}:
+        raise GradCAMError(f"未知歸因方法：{attribution_method}")
 
     # Reject a legacy / internally inconsistent artifact before loading a
     # foundation model.  The complete input recipe is checked after the model
@@ -288,8 +296,13 @@ def token_gradcam_map(
             if full is None:
                 raise GradCAMError("沒有抓到 final-norm token activation")
             patch_tok = full[:, start:, :]
-            patch_n = F.normalize(patch_tok, dim=-1)
-            emb = patch_n.mean(dim=1)
+            normalized_patches = F.normalize(patch_tok, dim=-1)
+            if attribution_method == "token_gradient_product":
+                # L2 normalization is scale invariant. Take the gradient at
+                # the normalized tokens the head pools, where the dot product
+                # can represent token-wise evidence.
+                normalized_patches.retain_grad()
+            emb = normalized_patches.mean(dim=1)
         else:
             emb = feats["x_norm_clstoken"]
             if acts.get("pre") is None:
@@ -311,7 +324,12 @@ def token_gradcam_map(
         if score.grad_fn is None:
             raise GradCAMError("target 對計算圖無梯度（不可做 Grad-CAM）")
         score.backward()
-        if pooling == "meanpool":
+        if pooling == "meanpool" and attribution_method == "token_gradient_product":
+            gradient = normalized_patches.grad
+            if gradient is None:
+                raise GradCAMError("meanpool 標準化後的 patch token 梯度為 None")
+            activation = normalized_patches.detach()
+        elif pooling == "meanpool":
             gfull = acts["final"].grad
             if gfull is None:
                 raise GradCAMError("meanpool patch token 梯度為 None")
@@ -323,10 +341,9 @@ def token_gradcam_map(
                 raise GradCAMError("pre-attention token 梯度為 None")
             activation = acts["pre"].detach()[:, start:, :]
             gradient = g[:, start:, :]
-        # Classical Grad-CAM: average the target gradient over spatial tokens
-        # per channel, then use those channel weights to score each token.
-        channel_weights = gradient.mean(dim=1, keepdim=True)
-        cam = (activation * channel_weights).sum(dim=-1)[0]
+        if attribution_method == "global_channel":
+            gradient = gradient.mean(dim=1, keepdim=True)
+        cam = (activation * gradient).sum(dim=-1)[0]
         if not torch.isfinite(cam).all():
             raise GradCAMError("Grad-CAM 含 NaN/Inf")
         if float(cam.abs().sum()) == 0.0:
@@ -359,6 +376,9 @@ def token_gradcam_map(
     diagnostics = dict(head.get("explain_diagnostics") or {})
     sample_oof = dict((diagnostics.get("samples") or {}).get(request.source_id) or {}) or None
     diagnostics.pop("samples", None)
+    warnings = WARNINGS
+    if attribution_method == "token_gradient_product":
+        warnings += ("逐 token 梯度 × 活化使用該區塊的梯度，是研究用歸因方法。",)
 
     return GradCAMResult(
         raw_patch_scores=raw,
@@ -396,5 +416,6 @@ def token_gradcam_map(
         original_size=request.original_size or _pil_rgb(request.image).size,
         input_image=proc,
         timing_s=time.perf_counter() - t0,
-        warnings=WARNINGS,
+        warnings=warnings,
+        attribution_method=attribution_method,
     )

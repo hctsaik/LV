@@ -577,7 +577,16 @@ export type DiagnosticHeadStatus = {
 
 export type DiagnosticScope = "object_crop" | "whole_image";
 
-export type DiagnosticExplanationResult = {
+export type DiagnosticAttributionMethod = "global_channel" | "token_gradient_product";
+
+type DiagnosticExplanationView = {
+  score_mode: "signed" | "positive";
+  display_scores: number[][];
+  overlay_png_base64: string;
+  overlay_full_strength_png_base64: string;
+};
+
+export type DiagnosticExplanationResult = DiagnosticExplanationView & {
   status: "ready";
   run_id: string;
   context_id: string;
@@ -597,10 +606,10 @@ export type DiagnosticExplanationResult = {
   };
   method: "attention" | "gradcam";
   attention_method: "last_layer_head_mean" | "single_head" | "rollout" | null;
+  attribution_method: DiagnosticAttributionMethod | null;
+  alternate_view?: DiagnosticExplanationView;
   grid: [number, number];
   patch_size: number;
-  score_mode: "signed" | "positive";
-  display_scores: number[][];
   raw_scores: number[][];
   classes: string[];
   predicted_class: string | null;
@@ -611,8 +620,6 @@ export type DiagnosticExplanationResult = {
   timing_s: number | null;
   cls_mass: number | null;
   model_input_png_base64: string;
-  overlay_png_base64: string;
-  overlay_full_strength_png_base64: string;
   target_class?: string;
   target_score?: number;
   reference_class?: string;
@@ -639,6 +646,7 @@ export type DiagnosticExplanationInput = {
   attention_method: "last_layer_head_mean" | "single_head" | "rollout";
   head_index: number | null;
   target_class: string | null;
+  attribution_method?: DiagnosticAttributionMethod;
   display_mode: "signed" | "positive";
 };
 
@@ -1457,6 +1465,8 @@ export type FalsePositiveSearchRow = {
   external_model?: string;
   historical_case?: string;
   historical_revision?: number;
+  dataset_id?: string;
+  dataset_name?: string;
   review?: { verdict: string; reviewer: string; reason: string; at: string };
 };
 
@@ -1467,6 +1477,7 @@ export type FalsePositiveSearchSourceSummary = {
   truncated: boolean;
   label_status: string;
   folder_sha256?: string | null;
+  dataset?: { id: string; name: string; n_files: number; truncated: boolean; label_status: string };
 };
 
 export type FalsePositiveSearch = {
@@ -1483,6 +1494,24 @@ export type FalsePositiveSearch = {
   skipped_total: number;
   top_k: number;
   limit_per_source: number;
+};
+
+export type FalsePositiveComparisonFolders = {
+  normal_folder: string;
+  defect_folder: string;
+  normal_folder_grant_id: string | null;
+  defect_folder_grant_id: string | null;
+};
+
+export type FalsePositiveComparisonJob = {
+  id: string;
+  item_id: string;
+  state: "queued" | "running" | "succeeded" | "failed" | "cancelled" | "interrupted";
+  progress: number;
+  stage: string;
+  search_id?: string;
+  error?: string;
+  required_folders: Array<"normal" | "defect">;
 };
 
 export type FalsePositiveCandidate = {
@@ -2890,22 +2919,36 @@ export const api = {
       body: JSON.stringify({ expected_revision: expectedRevision, ...input }),
     },
   ),
-  searchFalsePositiveCase: (caseId: string, input: {
+  searchFalsePositiveCase: (caseId: string, input: FalsePositiveComparisonFolders & {
     expected_revision: number;
     item_id: string;
-    normal_folder: string;
-    defect_folder: string;
+    normal_dataset_id?: string;
+    defect_dataset_id?: string;
     candidate_scope: "whole_image" | "same_roi";
     limit: number;
     top_k: number;
     include_history: boolean;
     attribution_evidence_id?: string;
-  }) => request<{ case: FalsePositiveCase; search_id: string }>(
+    background?: boolean;
+  }) => request<{ case: FalsePositiveCase; search_id: string } | { job: FalsePositiveComparisonJob }>(
     "/api/v1/fp-cases/" + encodeURIComponent(caseId) + "/searches", {
       method: "POST",
       body: JSON.stringify(input),
     },
   ),
+  falsePositiveComparisonJobs: (caseId: string) => request<{ items: FalsePositiveComparisonJob[] }>(
+    "/api/v1/fp-cases/" + encodeURIComponent(caseId) + "/comparison-jobs",
+  ),
+  falsePositiveComparisonJob: (caseId: string, jobId: string, action?: "cancel" | "retry", folders?: FalsePositiveComparisonFolders) =>
+    request<FalsePositiveComparisonJob>(
+      "/api/v1/fp-cases/" + encodeURIComponent(caseId) + "/comparison-jobs/" + encodeURIComponent(jobId) + (action ? "/" + action : ""),
+      action ? { method: "POST", ...(folders ? { body: JSON.stringify(folders) } : {}) } : undefined,
+    ),
+  saveFalsePositiveComparisonResult: (caseId: string, jobId: string) =>
+    request<{ case: FalsePositiveCase; search_id: string }>(
+      "/api/v1/fp-cases/" + encodeURIComponent(caseId) + "/comparison-jobs/" + encodeURIComponent(jobId) + "/result",
+      { method: "POST" },
+    ),
   addFalsePositiveSearchCandidate: (
     caseId: string,
     searchId: string,

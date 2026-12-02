@@ -25,7 +25,9 @@ Legacy 測試只作為 Streamlit 行為錨點，不算 React 通過證據。Reac
 
 ### 2026-12-03 裝置覆核
 
-- **LV-WEB-05-CASE-01**。固定 Streamlit 版本 `bf246f2` 能依連結開啟案件、來源與區域。`test_react_case_link_e2e.py` 驗證 React 可重開同一組 `inv_case`、`inv_source`、`inv_item`，並在案件遺失時提供重新選擇。
+- **LV-WEB-04-HEAD-01／EXPL-01**。分類診斷可一次建立對應解析度的分類頭並產生標準 Grad-CAM。預設收合的研究選項可切換至逐 token 梯度 × 活化，並可在同一次結果切換帶方向或僅正向熱圖。固定 DINOv2 在 CLS 整圖及 meanpool 裁切的兩種演算法歸因陣列、疊圖及遮蔽指標均與 `bf246f2` 精確一致。
+- **LV-WEB-05-CASE-01**。固定 Streamlit 版本 `bf246f2` 能依連結開啟案件、來源與區域。`test_react_case_link_e2e.py` 驗證 React 可重開同一組 `inv_case`、`inv_source`、`inv_item`，並在案件遺失時提供重新選擇。合併收案、逐張收案與補入舊案件的同批測資比對亦保留來源種類和 SHA-256、標註角色、ROI 及待覆核狀態；再次補入相同資料不會增加相同區域。
+- **LV-WEB-05-RETRIEVE-01**。React 調查資料庫支援預覽並保存圖片、標註及 ZIP。案件可混用已保存資料集及 NativeApp 授權資料夾，並取消或重試搜尋。使用同一張報案原圖、同一 ROI 及 DINOv2 權重時，兩筆合成對照的 cosine 分數與 `bf246f2` 完全一致。隔離 macOS NativeApp 驗證無授權會被拒絕、有授權可搜尋，並在工作程序重啟後只保存一筆相同結果。
 - **LV-WEB-05-EXT-01**。外部 YOLO 候選版支援依舊連結重開指定偵測框、從案件原圖執行固定版本 Grad-CAM，以及檢視遮擋、遮罩與隨機化結果。候選版也可人工評估遮擋結果、在熱圖另圈區域找對照、批次處理多個偵測框。Chromium 測試覆蓋結論與對照來源保存、批次進度及重載讀回。同一組真實 YOLO 測試證據的四種自動摘要與 Streamlit 基準逐位元一致。正式 NativeApp 的固定版本執行環境仍待驗收。
 - **LV-WEB-10-SEND-01／READBACK-01**。以正式 LV `e39b4cf`、真 DINOv2 和合成影像建立兩批交接。已安裝的 macOS NativeApp 0.1.8 在缺少 ANnoTation 註冊時回報未安裝。隔離環境補上相容的舊版標註工作區後，仍會忽略指定批次而開啟最新一批。隔離修正版能重用已開啟的標註服務並開啟指定批次，部分匯出不送回，完整匯出後只讀回該批次的兩筆標註。兩種測試的來源影像雜湊皆維持一致。正式環境仍需安裝並驗證配套的 NativeApp 與 ANnoTation 版本。
 

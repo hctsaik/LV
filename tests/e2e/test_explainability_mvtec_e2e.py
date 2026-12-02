@@ -478,7 +478,6 @@ def test_real_mvtec_capsule_gradcam_react_matches_streamlit(
         )
         react_page.get_by_test_id("diagnostic-method").select_option("gradcam")
         react_page.get_by_test_id("diagnostic-target-class").select_option(_CAPSULE_TARGET)
-        react_page.get_by_test_id("diagnostic-display-mode").select_option("signed")
         with react_page.expect_response(
             lambda response: response.url.endswith("/explanations")
             and response.request.method == "POST",

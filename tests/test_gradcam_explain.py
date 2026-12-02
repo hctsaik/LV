@@ -88,6 +88,15 @@ def test_gradcam_meanpool_shape():
         _req(pooling="meanpool"), head, target_class="neg", explainer=expl)
     assert r.raw_patch_scores.shape == (4, 4)
     assert r.pooling == "meanpool"
+    assert r.attribution_method == "global_channel"
+    experimental = token_gradcam_map(
+        _req(pooling="meanpool"), head, target_class="neg", explainer=expl,
+        attribution_method="token_gradient_product",
+    )
+    assert experimental.attribution_method == "token_gradient_product"
+    assert np.abs(experimental.raw_patch_scores).max() > 1e-5
+    assert not np.allclose(experimental.raw_patch_scores, r.raw_patch_scores)
+    assert experimental.target_score == pytest.approx(r.target_score)
 
 
 def test_rejects_normal_and_unknown():

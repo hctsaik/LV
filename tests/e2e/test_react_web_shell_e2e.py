@@ -5686,9 +5686,10 @@ def test_lv_web_04_expl_01_visible_attention_and_gradcam_journey(
             warnings=("Attention is not a defect mask.",),
         )
 
-    def fake_gradcam(request, head, *, target_class, explainer=None):
+    def fake_gradcam(request, head, *, target_class, explainer=None, attribution_method="global_channel"):
         gradcam_calls.append((request, target_class))
         return types.SimpleNamespace(
+            attribution_method=attribution_method,
             raw_patch_scores=np.array([[-1.0, 2.0], [0.5, -0.25]], dtype=np.float32),
             display_patch_scores=np.array([[-0.5, 1.0], [0.25, -0.125]], dtype=np.float32),
             grid=(2, 2), patch_size=14,
@@ -5806,7 +5807,7 @@ def test_lv_web_04_expl_01_visible_attention_and_gradcam_journey(
             expect(page.get_by_test_id("diagnostics-no-auto-inference")).to_be_visible()
             method = page.get_by_test_id("diagnostic-method")
             method.select_option("gradcam")
-            expect(page.get_by_test_id("diagnostic-explain-run")).to_be_disabled()
+            expect(page.get_by_test_id("diagnostic-explain-run")).to_be_enabled()
             method.select_option("attention")
             expect(page.get_by_test_id("diagnostic-explain-run")).to_be_enabled()
             assert not attention_calls and not gradcam_calls and not explanation_responses
@@ -5843,12 +5844,11 @@ def test_lv_web_04_expl_01_visible_attention_and_gradcam_journey(
             assert len(attention_calls) == 1
             page.get_by_test_id("open-diagnostics-reference").click()
             method.select_option("gradcam")
-            expect(page.get_by_test_id("diagnostic-explain-run")).to_be_disabled()
+            expect(page.get_by_test_id("diagnostic-explain-run")).to_be_enabled()
             page.get_by_test_id("diagnostic-head-build").click()
             expect(page.get_by_test_id("diagnostic-head-status")).to_contain_text("Head ready: 224×224")
             expect(page.get_by_test_id("diagnostic-explain-run")).to_be_enabled()
             page.get_by_test_id("diagnostic-target-class").select_option("banana")
-            page.get_by_test_id("diagnostic-display-mode").select_option("signed")
             with page.expect_response(
                 lambda response: response.url.endswith("/explanations")
                 and response.request.method == "POST"
@@ -6163,30 +6163,45 @@ def test_lv_web_04_expl_01_visible_real_dinov2_attention_and_gradcam(
             ).to_have_count(256)
 
             page.get_by_test_id("diagnostic-method").select_option("gradcam")
-            expect(page.get_by_test_id("diagnostic-explain-run")).to_be_disabled()
-            page.get_by_test_id("diagnostic-head-build").click()
-            expect(page.get_by_test_id("diagnostic-head-status")).to_contain_text(
-                "Head ready: 224×224", timeout=180_000
-            )
-            page.get_by_test_id("diagnostic-target-class").select_option("banana")
-            page.get_by_test_id("diagnostic-display-mode").select_option("signed")
+            explain = page.get_by_test_id("diagnostic-explain-run")
+            expect(explain).to_be_enabled()
+            expect(explain).to_have_text("Build 224×224 head and run explanation")
+            advanced_options = page.get_by_test_id("diagnostic-advanced-options")
+            expect(advanced_options).to_have_count(0)
+            head_requests = []
+            gradcam_requests = []
+            def record_explanation(request):
+                if request.method != "POST":
+                    return
+                if request.url.endswith("/heads"):
+                    head_requests.append(request.post_data_json)
+                elif request.url.endswith("/explanations"):
+                    gradcam_requests.append(request.post_data_json)
+            page.on("request", record_explanation)
             with page.expect_response(
                 lambda response: response.url.endswith("/explanations")
                 and response.request.method == "POST",
                 timeout=180_000,
             ) as gradcam_response:
-                page.get_by_test_id("diagnostic-explain-run").click()
+                explain.click()
+            assert gradcam_response.value.ok, gradcam_response.value.text()
             gradcam_payload = gradcam_response.value.json()
+            expect(page.get_by_test_id("diagnostic-head-status")).to_contain_text("Head ready: 224×224")
+            assert [entry["resolution"] for entry in head_requests] == [224]
+            expect(advanced_options).to_be_visible()
+            expect(page.get_by_test_id("diagnostic-attribution-method")).to_be_hidden()
             assert gradcam_payload["method"] == "gradcam"
-            assert gradcam_payload["target_class"] == "banana"
+            assert gradcam_payload["attribution_method"] == "global_channel"
+            assert gradcam_payload["target_class"] == gradcam_payload["predicted_class"]
             assert gradcam_payload["score_mode"] == "signed"
             assert gradcam_payload["grid"] == [16, 16]
             assert np.isfinite(
                 np.asarray(gradcam_payload["display_scores"], dtype=np.float32)
             ).all()
             expect(page.get_by_test_id("diagnostic-target-result")).to_contain_text(
-                "banana"
+                gradcam_payload["target_class"]
             )
+            expect(page.get_by_test_id("diagnostic-attribution-result")).to_have_text("Canonical signed Grad-CAM")
             expect(page.get_by_test_id("diagnostic-model-input-image")).to_be_visible()
             expect(page.get_by_test_id("diagnostic-overlay-image")).to_have_js_property(
                 "naturalWidth", 224
@@ -6201,9 +6216,85 @@ def test_lv_web_04_expl_01_visible_real_dinov2_attention_and_gradcam(
             assert json_file
             metadata = json.loads(Path(json_file).read_text(encoding="utf-8"))
             assert metadata["method"] == "gradcam"
-            assert metadata["target_class"] == "banana"
+            assert metadata["attribution_method"] == "global_channel"
+            assert metadata["target_class"] == gradcam_payload["target_class"]
             assert "overlay_png_base64" not in metadata
             assert str(dataset) not in Path(json_file).read_text(encoding="utf-8")
+
+            advanced_options.locator("summary").click()
+            algorithm = page.get_by_test_id("diagnostic-attribution-method")
+            view = page.get_by_test_id("diagnostic-display-mode")
+            expect(algorithm).to_have_value("global_channel")
+            expect(view).to_have_value("signed")
+            view.select_option("positive")
+            alternative = gradcam_payload["alternate_view"]
+            assert alternative["score_mode"] == "positive"
+            expect(page.get_by_test_id("diagnostic-overlay-image")).to_have_attribute(
+                "src", f"data:image/png;base64,{alternative['overlay_png_base64']}",
+            )
+            with page.expect_download() as positive_json_download:
+                page.get_by_test_id("diagnostic-download-json").click()
+            positive_json_path = positive_json_download.value.path()
+            assert positive_json_path
+            positive_metadata = json.loads(positive_json_path.read_text(encoding="utf-8"))
+            assert positive_metadata["score_mode"] == "positive"
+            assert positive_metadata["raw_scores"] == gradcam_payload["raw_scores"]
+            assert positive_metadata["display_scores"] == alternative["display_scores"]
+            assert "alternate_view" not in positive_metadata
+            view.select_option("signed")
+            expect(page.get_by_test_id("diagnostic-overlay-image")).to_have_attribute(
+                "src", f"data:image/png;base64,{gradcam_payload['overlay_png_base64']}",
+            )
+            assert len(gradcam_requests) == 1
+
+            algorithm.select_option("token_gradient_product")
+            expect(page.get_by_test_id("diagnostic-explanation-result")).to_be_hidden()
+            algorithm.select_option("global_channel")
+            expect(page.get_by_test_id("diagnostic-attribution-result")).to_have_text("Canonical signed Grad-CAM")
+            assert len(gradcam_requests) == 1
+            algorithm.select_option("token_gradient_product")
+            with page.expect_response(
+                lambda response: response.url.endswith("/explanations")
+                and response.request.method == "POST",
+                timeout=180_000,
+            ) as experimental_response:
+                page.get_by_test_id("diagnostic-explain-run").click()
+            assert experimental_response.value.ok, experimental_response.value.text()
+            experimental = experimental_response.value.json()
+            assert experimental["attribution_method"] == "token_gradient_product"
+            for key in ("target_class", "reference_class", "target_score", "source_sha256", "preprocessing", "grid"):
+                assert experimental[key] == gradcam_payload[key]
+            assert not np.allclose(experimental["raw_scores"], gradcam_payload["raw_scores"])
+            assert gradcam_requests[-1]["attribution_method"] == "token_gradient_product"
+            assert len(gradcam_requests) == 2
+            assert [entry["resolution"] for entry in head_requests] == [224]
+            expect(page.get_by_test_id("diagnostic-attribution-result")).to_contain_text("experimental")
+            advanced_options.locator("summary").click()
+            expect(algorithm).to_be_hidden()
+            expect(page.get_by_test_id("diagnostic-explanation-result")).to_be_visible()
+            page.get_by_label("Interface language").select_option("zh-Hant")
+            expect(page.locator("html")).to_have_attribute("lang", "zh-Hant")
+            expect(advanced_options.locator("summary")).to_have_text("進階選項（研究用途）")
+            expect(page.get_by_test_id("diagnostic-attribution-result")).to_have_text("逐 token 梯度 × 活化（實驗）")
+
+            page.get_by_test_id("diagnostic-resolution").select_option("336")
+            expect(explain).to_have_text("建立 336×336 模型並分析此圖")
+            assert [entry["resolution"] for entry in head_requests] == [224]
+            assert len(gradcam_requests) == 2
+            with page.expect_response(
+                lambda response: response.url.endswith("/explanations")
+                and response.request.method == "POST",
+                timeout=180_000,
+            ) as combined_response:
+                explain.click()
+            assert combined_response.value.ok, combined_response.value.text()
+            combined = combined_response.value.json()
+            assert combined["attribution_method"] == "global_channel"
+            assert combined["grid"] == [24, 24]
+            assert combined["preprocessing"]["checkpoint_id"] == experimental["preprocessing"]["checkpoint_id"]
+            assert combined["score_mode"] == "signed"
+            assert [entry["resolution"] for entry in head_requests] == [224, 336]
+            assert len(gradcam_requests) == 3
             browser.close()
     finally:
         if server is not None:

@@ -70,7 +70,8 @@ def _list_files(folder: str, limit: int) -> tuple[Path, list[Path], bool]:
         raise ValueError("找不到指定的對照資料夾，請確認路徑。")
     found: list[Path] = []
     for path in root.rglob("*"):
-        if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS:
+        if (path.suffix.lower() in IMAGE_EXTENSIONS and path.is_file()
+                and path.resolve().is_relative_to(root)):
             found.append(path)
             if len(found) > limit:
                 return root, sorted(found[:limit]), True
@@ -102,6 +103,7 @@ def _new_evidence(case: dict, result: dict, row: dict) -> str:
         "source_sha256": row["sha256"],
         "source_kind": row.get("source_kind", "unknown"),
         "historical_case": row.get("historical_case"),
+        **({"dataset_id": row["dataset_id"]} if row.get("dataset_id") else {}),
     })
     return evidence_id
 
@@ -121,6 +123,8 @@ def search_case(
     recipe: dict | None = None,
     models_dir: str | Path | None = None,
     progress=None,
+    datasets: dict | None = None,
+    record_result: bool = True,
 ) -> dict:
     if candidate_scope not in {"whole_image", "same_roi"} or not 1 <= limit <= 5000 or not 1 <= top_k <= 100:
         raise ValueError("搜尋範圍或數量不正確")
@@ -134,13 +138,12 @@ def search_case(
         raise ValueError("搜尋區域已撤回")
     query_path = store.image_path(source)
     query_key = region_key(source["sha256"], item["roi"])
-    roots: dict[str, Path] = {}
     records: list[dict] = []
     folder_specs = (("normal", normal_folder), ("defect", defect_folder))
     summaries: dict[str, dict] = {}
+    compare_roi = item["roi"] if candidate_scope == "same_roi" else FULL_ROI
     for category, folder in folder_specs:
         root, files, truncated = _list_files(folder, limit)
-        roots[category] = root
         summaries[category] = {
             "folder_name": root.name if str(root) != "." else "",
             "n_files": len(files),
@@ -148,9 +151,9 @@ def search_case(
             "label_status": "supplied_folder_label",
             "folder_sha256": None,
         }
-        compare_roi = item["roi"] if candidate_scope == "same_roi" else FULL_ROI
         records.extend({
             "path": str(path),
+            "folder_root": str(root),
             "relative_name": path.relative_to(root).as_posix(),
             "name": path.name,
             "category": category,
@@ -159,6 +162,25 @@ def search_case(
             "external_model": "unknown",
             "source_kind": "reference_folder",
         } for path in files)
+        if dataset := (datasets or {}).get(category):
+            images = dataset["images"]
+            summaries[category]["dataset"] = {
+                "id": dataset["id"], "name": dataset["name"],
+                "n_files": min(len(images), limit), "truncated": len(images) > limit,
+                "label_status": "supplied_dataset_label",
+            }
+            records.extend({
+                "asset_source": row["source"],
+                "name": row["name"],
+                "category": category,
+                "roi": compare_roi,
+                "label_status": "supplied_dataset_label",
+                "external_model": "unknown",
+                "source_kind": "reference_dataset",
+                "dataset_id": dataset["id"],
+                "dataset_name": dataset["name"],
+                "expected_sha": row["source"]["sha256"],
+            } for row in images[:limit])
 
     if include_history:
         historical: list[dict] = []
@@ -202,7 +224,7 @@ def search_case(
         }
 
     if not records:
-        raise ValueError("請提供至少一個對照資料夾，或啟用已覆核歷史案件。")
+        raise ValueError("請提供對照資料集或資料夾，或啟用已覆核歷史案件。")
     if embed_fn is None:
         recipe, model_root = model_recipe(models_dir)
         from _utils import load_model
@@ -251,6 +273,14 @@ def search_case(
             temporary.unlink(missing_ok=True)
         return value
 
+    def reference_bytes(record: dict) -> bytes:
+        if source := record.get("asset_source"):
+            return store.image_path(source).read_bytes()
+        path = Path(record["path"]).resolve()
+        if record.get("folder_root") and not path.is_relative_to(record["folder_root"]):
+            raise ValueError("對照影像已移到選取的資料夾之外")
+        return path.read_bytes()
+
     query_bytes = query_path.read_bytes()
     if digest(query_bytes) != source["sha256"]:
         raise ValueError("案件搜尋起點影像指紋不符，請重新補入來源")
@@ -260,14 +290,13 @@ def search_case(
     seen: set[tuple[str, str]] = set()
     for index, record in enumerate(records):
         try:
-            data = Path(record["path"]).read_bytes()
+            data = reference_bytes(record)
             if not data or len(data) > MAX_IMAGE_BYTES:
                 raise ValueError("影像為空或超過 50 MB")
             sha = digest(data)
             if record.get("expected_sha") and record["expected_sha"] != sha:
-                raise ValueError("歷史來源影像指紋不符")
-            if record["category"] in manifest_rows:
-                root = roots[record["category"]]
+                raise ValueError("對照來源影像指紋不符")
+            if record.get("folder_root"):
                 manifest_rows[record["category"]].append((record["relative_name"], sha))
             identity = region_key(sha, record["roi"])
             category_identity = (record["category"], identity)
@@ -284,7 +313,8 @@ def search_case(
             })
             seen.add(category_identity)
         except (OSError, ValueError) as exc:
-            skipped.append({"name": record["name"], "category": record["category"], "reason": str(exc)})
+            reason = "無法讀取影像" if isinstance(exc, OSError) else str(exc)
+            skipped.append({"name": record["name"], "category": record["category"], "reason": reason})
         finally:
             if progress:
                 progress(index + 1, len(records))
@@ -300,7 +330,7 @@ def search_case(
         persisted_rows: list[dict] = []
         for row in category_rows:
             try:
-                data = Path(row["path"]).read_bytes()
+                data = reference_bytes(row)
                 if digest(data) != row["sha256"]:
                     raise ValueError("來源影像在搜尋後改變，請重新搜尋")
                 stored_source = store.ingest(data, row["name"], kind="reference")
@@ -308,12 +338,13 @@ def search_case(
                 public_row = {
                     key: copy.deepcopy(value)
                     for key, value in row.items()
-                    if key not in {"path", "relative_name", "expected_sha"}
+                    if key not in {"path", "folder_root", "relative_name", "expected_sha", "asset_source"}
                 }
                 public_row["source"] = stored_source
                 persisted_rows.append(public_row)
             except (OSError, ValueError) as exc:
-                skipped.append({"name": row["name"], "category": row["category"], "reason": str(exc)})
+                reason = "無法讀取影像" if isinstance(exc, OSError) else str(exc)
+                skipped.append({"name": row["name"], "category": row["category"], "reason": reason})
         groups[category] = persisted_rows
 
     normal_ids = {row["id"] for row in groups["normal"]}
@@ -338,11 +369,16 @@ def search_case(
         "top_k": top_k,
         "limit_per_source": limit,
     }
+    if record_result:
+        record_search(case, result)
+    return result
+
+
+def record_search(case: dict, result: dict) -> None:
     for rows in result["groups"].values():
         for row in rows:
             row["evidence_id"] = _new_evidence(case, result, row)
     case.setdefault("searches", []).append(result)
-    return result
 
 
 def add_candidate(case: dict, search_id: str, result_id: str, category: str) -> bool:

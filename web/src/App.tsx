@@ -16,6 +16,7 @@ import {
   type EmbeddingPoint,
   type KMeansBlocks,
   type ComparisonObjectPolicy,
+  type DiagnosticAttributionMethod,
   type DiagnosticExplanationInput,
   type DiagnosticExplanationResult,
   type DiagnosticHeadStatus,
@@ -674,8 +675,16 @@ export default function App() {
   const [diagnosticAttentionMethod, setDiagnosticAttentionMethod] = useState<DiagnosticExplanationInput["attention_method"]>("last_layer_head_mean");
   const [diagnosticHeadIndex, setDiagnosticHeadIndex] = useState(0);
   const [diagnosticTargetClass, setDiagnosticTargetClass] = useState("");
+  const [diagnosticAttributionMethod, setDiagnosticAttributionMethod] = useState<DiagnosticAttributionMethod>("global_channel");
   const [diagnosticDisplayMode, setDiagnosticDisplayMode] = useState<"signed" | "positive">("signed");
-  const [diagnosticExplanation, setDiagnosticExplanation] = useState<DiagnosticExplanationResult | null>(null);
+  const [savedDiagnosticExplanation, setDiagnosticExplanation] = useState<DiagnosticExplanationResult | null>(null);
+  const currentDiagnosticExplanation = savedDiagnosticExplanation?.method === "gradcam"
+    && (savedDiagnosticExplanation.attribution_method ?? "global_channel") !== diagnosticAttributionMethod
+    ? null : savedDiagnosticExplanation;
+  const alternateDiagnosticView = currentDiagnosticExplanation?.alternate_view;
+  const diagnosticExplanation = currentDiagnosticExplanation && alternateDiagnosticView?.score_mode === diagnosticDisplayMode
+    ? { ...currentDiagnosticExplanation, ...alternateDiagnosticView }
+    : currentDiagnosticExplanation;
   const [diagnosticExplanationLoading, setDiagnosticExplanationLoading] = useState(false);
   const [diagnosticExplanationError, setDiagnosticExplanationError] = useState("");
   const [diagnosticOpacity, setDiagnosticOpacity] = useState(defaultDiagnosticOpacity);
@@ -1891,22 +1900,21 @@ export default function App() {
     }
   }
 
-  async function buildDiagnosticHead() {
-    if (!diagnosticReference || !currentRunId || currentRunId !== diagnosticReference.run_id) return;
-    const requestId = diagnosticRequest.current;
+  async function prepareDiagnosticHead(reference: DiagnosticReference, runId: string, requestId: number) {
     setDiagnosticHeadLoading(true);
     setDiagnosticHeadError("");
     setDiagnosticHeadStatus(null);
     try {
       const status = await api.buildDiagnosticHead(
-        diagnosticReference.context_id,
+        reference.context_id,
         diagnosticResolution,
-        currentRunId,
+        runId,
       );
-      if (requestId !== diagnosticRequest.current) return;
+      if (requestId !== diagnosticRequest.current) return false;
       setDiagnosticHeadStatus(status);
       setDiagnosticExplanation(null);
       setDiagnosticExplanationError("");
+      return status.status === "ready";
     } catch (reason) {
       if (requestId === diagnosticRequest.current) {
         setDiagnosticHeadError(reason instanceof Error ? reason.message : t("The classifier head could not be prepared.", "無法準備分類頭。"));
@@ -1916,9 +1924,15 @@ export default function App() {
           reason: "No matching head was saved; you can retry this action.",
         });
       }
+      return false;
     } finally {
       if (requestId === diagnosticRequest.current) setDiagnosticHeadLoading(false);
     }
+  }
+
+  async function buildDiagnosticHead() {
+    if (!diagnosticReference || !currentRunId || !canPrepareDiagnosticHead) return;
+    await prepareDiagnosticHead(diagnosticReference, currentRunId, ++diagnosticRequest.current);
   }
 
   async function runDiagnosticExplanation() {
@@ -1929,6 +1943,14 @@ export default function App() {
     setDiagnosticExplanationError("");
     setDiagnosticExplanation(null);
     try {
+      const attributionMethod = diagnosticNeedsHead ? "global_channel" : diagnosticAttributionMethod;
+      const displayMode = diagnosticNeedsHead ? "signed" : diagnosticDisplayMode;
+      if (diagnosticNeedsHead) {
+        setDiagnosticAttributionMethod(attributionMethod);
+        setDiagnosticDisplayMode(displayMode);
+        setDiagnosticTargetClass("");
+        if (!await prepareDiagnosticHead(diagnosticReference, currentRunId, requestId)) return;
+      }
       const input: DiagnosticExplanationInput = {
         current_run_id: currentRunId,
         resolution: diagnosticResolution,
@@ -1936,8 +1958,9 @@ export default function App() {
         scope: diagnosticMethod === "attention" ? diagnosticScope : undefined,
         attention_method: diagnosticAttentionMethod,
         head_index: diagnosticAttentionMethod === "single_head" ? diagnosticHeadIndex : null,
-        target_class: diagnosticMethod === "gradcam" && diagnosticTargetClass ? diagnosticTargetClass : null,
-        display_mode: diagnosticDisplayMode,
+        target_class: diagnosticMethod === "gradcam" && !diagnosticNeedsHead && diagnosticTargetClass ? diagnosticTargetClass : null,
+        attribution_method: diagnosticMethod === "gradcam" ? attributionMethod : undefined,
+        display_mode: displayMode,
       };
       const result = await api.createDiagnosticExplanation(diagnosticReference.context_id, input);
       if (requestId === diagnosticRequest.current) setDiagnosticExplanation(result);
@@ -1954,7 +1977,7 @@ export default function App() {
     if (!diagnosticExplanation) return;
     const metadata = Object.fromEntries(
       Object.entries(diagnosticExplanation).filter(([key]) =>
-        !key.endsWith("_png_base64"),
+        key !== "alternate_view" && !key.endsWith("_png_base64"),
       ),
     );
     metadata.overlay_opacity = diagnosticOpacity;
@@ -2059,9 +2082,13 @@ export default function App() {
   const diagnosticsSupported = Boolean(diagnosticReference?.model_id.startsWith("dinov2"));
   const diagnosticHeadLimit = dinoDiagnosticHeads[diagnosticReference?.model_id ?? ""] ?? 6;
   const diagnosticResolutions = diagnosticReference?.unit === "object" ? [168, 196, 224, 280, 336, 392, 448] : [224, 336, 448];
-  const canExplainDiagnostic = diagnosticsSupported && diagnosticReference?.status === "current"
-    && currentRunId === diagnosticReference.run_id
-    && (diagnosticMethod === "attention" || diagnosticHeadStatus?.status === "ready");
+  const diagnosticSourceCurrent = diagnosticsSupported && diagnosticReference?.status === "current"
+    && currentRunId === diagnosticReference.run_id;
+  const diagnosticHeadReady = diagnosticHeadStatus?.status === "ready";
+  const canPrepareDiagnosticHead = diagnosticSourceCurrent && diagnosticHeadStatus?.status === "not_ready";
+  const diagnosticNeedsHead = diagnosticMethod === "gradcam" && canPrepareDiagnosticHead;
+  const canExplainDiagnostic = diagnosticSourceCurrent
+    && (diagnosticMethod === "attention" || diagnosticHeadReady || diagnosticNeedsHead);
   const showingObjectCrop = run?.unit === "object" && objectImageView === "crop";
   const canShowAnnotationBoxes = run?.mode === "detector" && run.class_names.length > 0 && !showingObjectCrop;
   const showSelectedBox = run?.unit === "object" && !showingObjectCrop && showAnnotationOverlay;
@@ -2151,7 +2178,7 @@ export default function App() {
         type="button"
         className="secondary-action diagnostic-head-build"
         data-testid="diagnostic-head-build"
-        disabled={!diagnosticsSupported || diagnosticHeadLoading || diagnosticExplanationLoading || diagnosticHeadStatus?.status !== "not_ready" || diagnosticReference.status !== "current" || currentRunId !== diagnosticReference.run_id}
+        disabled={!canPrepareDiagnosticHead || diagnosticHeadLoading || diagnosticExplanationLoading}
         onClick={buildDiagnosticHead}
       >
         {diagnosticHeadLoading
@@ -2223,7 +2250,7 @@ export default function App() {
               onChange={(event) => { setDiagnosticHeadIndex(Math.max(0, Math.min(diagnosticHeadLimit - 1, Math.floor(Number(event.target.value) || 0)))); setDiagnosticExplanation(null); }}
             />
           </label>}
-        </> : <>
+        </> :
           <label>
             {t("Target class", "目標類別")}
             <select
@@ -2239,23 +2266,39 @@ export default function App() {
               {(diagnosticHeadStatus?.classes || []).map((name) => <option key={name} value={name}>{name}</option>)}
             </select>
           </label>
+        }
+      </div>
+      {diagnosticMethod === "gradcam" && diagnosticSourceCurrent && diagnosticHeadReady && <details className="diagnostic-warnings" data-testid="diagnostic-advanced-options">
+        <summary>{t("Advanced options (research)", "進階選項（研究用途）")}</summary>
+        <div className="diagnostic-explanation-controls">
           <label>
-            {t("Evidence view", "歸因呈現")}
+            {t("Attribution algorithm", "歸因演算法")}
+            <select
+              data-testid="diagnostic-attribution-method"
+              value={diagnosticAttributionMethod}
+              disabled={diagnosticExplanationLoading}
+              onChange={(event) => {
+                setDiagnosticAttributionMethod(event.target.value as DiagnosticAttributionMethod);
+                setDiagnosticExplanationError("");
+              }}
+            >
+              <option value="global_channel">{t("Canonical signed Grad-CAM (default)", "標準帶方向 Grad-CAM（預設）")}</option>
+              <option value="token_gradient_product">{t("Token-wise gradient × activation (experimental)", "逐 token 梯度 × 活化（實驗）")}</option>
+            </select>
+          </label>
+          <label>
+            {t("Evidence view", "熱圖顯示")}
             <select
               data-testid="diagnostic-display-mode"
               value={diagnosticDisplayMode}
-              disabled={diagnosticExplanationLoading}
-              onChange={(event) => {
-                setDiagnosticDisplayMode(event.target.value as "signed" | "positive");
-                setDiagnosticExplanation(null);
-              }}
+              onChange={(event) => setDiagnosticDisplayMode(event.target.value as "signed" | "positive")}
             >
               <option value="signed">{t("Signed: supports target / reference", "帶方向：支持目標／對照類別")}</option>
               <option value="positive">{t("Positive target evidence only", "只看支持目標類別的證據")}</option>
             </select>
           </label>
-        </>}
-      </div>
+        </div>
+      </details>}
       {diagnosticMethod === "attention" && diagnosticReference.unit === "object" && diagnosticScope === "whole_image" && <p className="alert alert-info" data-testid="diagnostic-context-only">{t("This attention map is for whole-image context. The selected object embedding uses its crop.", "整張影像的注意力圖用來查看周圍脈絡。所選物件的特徵仍來自裁切圖。")}</p>}
       {diagnosticExplanationError && <div className="alert alert-error" data-testid="diagnostic-explanation-error" role="alert">{diagnosticExplanationError}</div>}
       <button
@@ -2265,7 +2308,13 @@ export default function App() {
         disabled={diagnosticExplanationLoading || diagnosticHeadLoading || !canExplainDiagnostic}
         onClick={runDiagnosticExplanation}
       >
-        {diagnosticExplanationLoading ? t("Running explanation…", "正在計算歸因…") : t("Run explanation", "分析此圖")}
+        {diagnosticExplanationLoading
+          ? diagnosticHeadLoading
+            ? t("Preparing the head and running explanation…", "正在準備分類頭並分析此圖…")
+            : t("Running explanation…", "正在計算歸因…")
+          : diagnosticNeedsHead
+            ? t(`Build ${diagnosticResolution}×${diagnosticResolution} head and run explanation`, `建立 ${diagnosticResolution}×${diagnosticResolution} 模型並分析此圖`)
+            : t("Run explanation", "分析此圖")}
       </button>
       {diagnosticExplanation && diagnosticReference.status === "current" && currentRunId === diagnosticReference.run_id && <div className="diagnostic-explanation-result" data-testid="diagnostic-explanation-result">
         <div className="diagnostic-explanation-summary">
@@ -2277,7 +2326,12 @@ export default function App() {
           {diagnosticExplanation.method === "gradcam" && <div>
             <span className="eyebrow">{t("TARGET / REFERENCE", "目標／對照")}</span>
             <strong data-testid="diagnostic-target-result">{diagnosticExplanation.target_class} / {diagnosticExplanation.reference_class}</strong>
-            <small>{diagnosticExplanation.is_predicted_target ? "Target matches actual top-1" : "Counterfactual target hypothesis"} · margin {diagnosticExplanation.target_score?.toFixed(4)}</small>
+            <small data-testid="diagnostic-attribution-result">{diagnosticExplanation.attribution_method === "token_gradient_product"
+              ? t("Token-wise gradient × activation (experimental)", "逐 token 梯度 × 活化（實驗）")
+              : t("Canonical signed Grad-CAM", "標準帶方向 Grad-CAM")}</small>
+            <small>{diagnosticExplanation.is_predicted_target
+              ? t("Target matches actual top-1", "目標是模型實際最高分的類別")
+              : t("Counterfactual target hypothesis", "假設目標類別")} · {t("margin", "分數差")} {diagnosticExplanation.target_score?.toFixed(4)}</small>
           </div>}
         </div>
         <div className="diagnostic-export-actions">
@@ -2349,6 +2403,7 @@ export default function App() {
           <pre>{JSON.stringify({
             model_id: diagnosticExplanation.model_id, source_sha256: diagnosticExplanation.source_sha256,
             scope: diagnosticExplanation.scope, embedding_scope: diagnosticExplanation.embedding_scope,
+            attribution_method: diagnosticExplanation.attribution_method, score_mode: diagnosticExplanation.score_mode,
             input_size: diagnosticExplanation.input_size, grid: diagnosticExplanation.grid, patch_size: diagnosticExplanation.patch_size,
             timing_s: diagnosticExplanation.timing_s, cls_mass: diagnosticExplanation.cls_mass,
             ...diagnosticExplanation.preprocessing,

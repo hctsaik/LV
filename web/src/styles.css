@@ -832,7 +832,15 @@ button:disabled, select:disabled { cursor: not-allowed; opacity: .56; }
 .fp-review-detail .run-button { margin: 0; }
 .fp-muted { color: #9aa4b2; font-size: 9px; }
 .fp-search-card { margin-top: 14px; }
+.fp-reference-library { margin-bottom: 14px; }
+.fp-reference-library > summary { cursor: pointer; color: #425572; font-weight: 650; }
+.fp-search-settings { margin-top: 14px; }
+.fp-search-settings > summary { cursor: pointer; color: #425572; font-weight: 650; }
 .fp-search-form { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: end; gap: 11px 13px; margin-top: 13px; }
+.fp-compare-folder { display: grid; gap: 6px; min-width: 0; }
+.fp-comparison-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.fp-comparison-job { display: grid; justify-items: start; gap: 8px; margin-top: 12px; padding: 10px; border: 1px solid #e6ebf2; border-radius: 7px; color: #53637c; }
+.fp-comparison-job progress { width: min(100%, 24rem); }
 .fp-search-form label, .fp-search-history-select { display: grid; gap: 6px; min-width: 0; color: #68758c; font-size: 9px; font-weight: 600; }
 .fp-search-form input:not([type=checkbox]), .fp-search-form select, .fp-search-history-select select { width: 100%; min-width: 0; min-height: 34px; border: 1px solid #dfe5ed; border-radius: 6px; padding: 7px 8px; color: #53627a; outline: none; background: #fff; font: 9px/1.4 "Segoe UI", sans-serif; }
 .fp-history-toggle { display: flex !important; align-items: center; min-height: 34px; gap: 7px !important; }

@@ -65,6 +65,9 @@ from fp_external_runtime import Runtime as ExternalOnnxRuntime, compare_referenc
 import react_detector_attribution as detector_attribution
 import react_detector_batch as detector_batch
 import react_detector_heatmap_region as detector_heatmap_region
+import react_case_comparison as case_comparison
+from fp_reference_datasets import ReferenceDatasetRegistry, reference_dataset_router
+from fp_reference_intake import reference_dataset_intake_router
 from explanation_summary import (
     QUESTION_NEEDS, QUESTION_TYPES, build_explanation_summary, preservation_review,
     record_preservation_review, render_summary_text, save_cohort_summary, snapshot_cohort, variant_hashes,
@@ -73,7 +76,7 @@ from explanation_summary import (
 from fp_external_evaluation import export_training as export_fp_training
 from fp_external_evaluation import paired_evaluation as run_fp_paired_evaluation
 from fp_case_search import add_candidate as add_fp_search_candidate
-from fp_case_search import model_recipe as fp_case_model_recipe
+from fp_case_search import record_search as record_fp_case_search
 from fp_case_search import search_case as run_fp_case_search
 from fp_case_report import report_json as fp_case_report_json
 from fp_case_report import report_markdown as fp_case_report_markdown
@@ -469,6 +472,7 @@ class CreateDiagnosticExplanationRequest(BaseModel):
     attention_method: Literal["last_layer_head_mean", "single_head", "rollout"] = "last_layer_head_mean"
     head_index: int | None = Field(default=None, ge=0, le=63)
     target_class: str | None = Field(default=None, min_length=1, max_length=256)
+    attribution_method: Literal["global_channel", "token_gradient_product"] = "global_channel"
     display_mode: Literal["signed", "positive"] = "signed"
 
 
@@ -517,11 +521,23 @@ class CreateFalsePositiveSearchRequest(BaseModel):
     item_id: str = Field(min_length=1, max_length=64)
     normal_folder: str = Field(default="", max_length=4096)
     defect_folder: str = Field(default="", max_length=4096)
+    normal_folder_grant_id: str | None = Field(default=None, max_length=256)
+    defect_folder_grant_id: str | None = Field(default=None, max_length=256)
+    normal_dataset_id: str | None = Field(default=None, max_length=80)
+    defect_dataset_id: str | None = Field(default=None, max_length=80)
     candidate_scope: Literal["whole_image", "same_roi"] = "whole_image"
     limit: int = Field(default=300, ge=1, le=5000)
     top_k: int = Field(default=6, ge=1, le=100)
     include_history: bool = True
     attribution_evidence_id: str | None = Field(default=None, pattern=r"^e_[a-f0-9]{12}$")
+    background: bool = False
+
+
+class RetryFalsePositiveSearchRequest(BaseModel):
+    normal_folder: str = Field(default="", max_length=4096)
+    defect_folder: str = Field(default="", max_length=4096)
+    normal_folder_grant_id: str | None = Field(default=None, max_length=256)
+    defect_folder_grant_id: str | None = Field(default=None, max_length=256)
 
 
 class AddFalsePositiveSearchCandidateRequest(BaseModel):
@@ -1468,9 +1484,12 @@ def create_app(
     app.state.anomaly_scorer = anomaly_scorer
     app.state.curation_store = CurationStore()
     app.state.fp_case_store = FalsePositiveCaseStore()
+    app.state.reference_dataset_registry = ReferenceDatasetRegistry(app.state.fp_case_store)
+    app.include_router(reference_dataset_router(app.state.reference_dataset_registry))
     app.state.external_model_registry = ExternalModelRegistry(app.state.fp_case_store.root)
     app.state.case_search_model_provider = case_search_model_provider
     app.state.fp_case_lock = threading.RLock()
+    app.include_router(reference_dataset_intake_router(app.state.reference_dataset_registry, app.state.fp_case_lock))
     app.state.lock = threading.RLock()
     app.state.evaluation_runs = {}
 
@@ -1694,41 +1713,76 @@ def create_app(
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             return save_fp_case(case)
 
+    def comparison_folders(request):
+        folders = {}
+        for category in ("normal", "defect"):
+            folder_key = f"{category}_folder"
+            value = getattr(request, folder_key).strip()
+            grant_id = getattr(request, f"{folder_key}_grant_id")
+            if not value and grant_id:
+                raise _folder_permission_error(403, "FOLDER_GRANT_MISMATCH", "請重新選擇對照資料夾。")
+            folders[folder_key] = _resolve_nativeapp_folder_list([value], [grant_id])[0] if value else ""
+        return folders
+
+    def case_comparison_job_view(job):
+        response = {key: job[key] for key in ("id", "state", "progress", "stage")}
+        response["item_id"] = job["payload"]["item_id"]
+        response["required_folders"] = [
+            category for category in ("normal", "defect") if job["payload"]["settings"][f"{category}_folder"]
+        ]
+        if job.get("error") or job["state"] == "failed":
+            response["error"] = ("工作已中斷，請重試搜尋。" if job["state"] == "interrupted"
+                                 else "搜尋未完成，請檢查本機模型、來源資料或區域後重試。")
+        if job["publication"]["state"] == "published":
+            response["search_id"] = job["publication"]["evidence_id"]
+        return response
+
+    def get_case_comparison_job(case_id, job_id):
+        store = detector_manager().store
+        try:
+            job = store.get(job_id)
+        except ValueError:
+            job = {}
+        if job.get("task") != case_comparison.TASK or job["context"].get("case_id") != case_id:
+            raise HTTPException(status_code=404, detail="找不到此案件的對照搜尋工作。")
+        return store, job
+
     @app.post("/api/v1/fp-cases/{case_id}/searches", status_code=201)
-    def search_fp_case(case_id: str, request: CreateFalsePositiveSearchRequest) -> dict:
+    def search_fp_case(case_id: str, request: CreateFalsePositiveSearchRequest, response: Response) -> dict:
+        store = app.state.fp_case_store
         with app.state.fp_case_lock:
             current = get_fp_case(case_id)
             check_fp_revision(current, request.expected_revision)
             case_snapshot = copy.deepcopy(current)
+        folders = comparison_folders(request)
+        dataset_ids = {category: value for category, value in (
+            ("normal", request.normal_dataset_id), ("defect", request.defect_dataset_id),
+        ) if value}
+        settings = {
+            **folders, **request.model_dump(include={"candidate_scope", "limit", "top_k", "include_history"}),
+        }
         try:
-            association = detector_heatmap_region.validate_heatmap_search(
-                app.state.fp_case_store, case_snapshot, request.item_id, request.attribution_evidence_id,
+            target = case_comparison.comparison_target(
+                store, case_snapshot, request.item_id, request.attribution_evidence_id,
             )
-            if app.state.case_search_model_provider is not None:
-                recipe, embed_fn = app.state.case_search_model_provider()
-            else:
-                recipe, models_root = fp_case_model_recipe()
-                embed_fn = load_model(
-                    "dinov2_vits14",
-                    models_dir=models_root,
-                    keep_aspect=True,
-                    target_res=224,
-                    head="cls",
-                )
+            datasets = case_comparison.load_datasets(app.state.reference_dataset_registry, dataset_ids)
+            if not any(folders.values()) and not datasets and not request.include_history:
+                raise ValueError("請提供對照資料集或資料夾，或啟用已覆核歷史案件。")
+            provider = app.state.case_search_model_provider
+            if request.background and provider is None:
+                payload = {"case_id": case_id, "item_id": request.item_id, "target": target,
+                           "case_revision": request.expected_revision, "attribution_evidence_id": request.attribution_evidence_id,
+                           "settings": settings, "datasets": dataset_ids}
+                compute_key = hashlib.sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
+                manager = detector_manager()
+                job = manager.submit(case_comparison.TASK, payload, compute_key, context={"case_id": case_id})
+                response.status_code = 202
+                return {"job": case_comparison_job_view(job)}
+            recipe, embed_fn = provider() if provider else (None, None)
             result = run_fp_case_search(
-                case_snapshot,
-                request.item_id,
-                app.state.fp_case_store,
-                request.normal_folder,
-                request.defect_folder,
-                candidate_scope=request.candidate_scope,
-                limit=request.limit,
-                top_k=request.top_k,
-                include_history=request.include_history,
-                embed_fn=embed_fn,
-                recipe=recipe,
+                case_snapshot, request.item_id, store, **settings, datasets=datasets, embed_fn=embed_fn, recipe=recipe,
             )
-            detector_heatmap_region.record_heatmap_search(case_snapshot, result, association)
+            detector_heatmap_region.record_heatmap_search(case_snapshot, result, target["attribution"])
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except Exception as exc:  # local weights/backend failures must not leak paths or traces
@@ -1741,6 +1795,67 @@ def create_app(
             latest = get_fp_case(case_id)
             check_fp_revision(latest, request.expected_revision)
             saved = save_fp_case(case_snapshot)
+        return {"case": saved, "search_id": result["id"]}
+
+    comparison_job_path = "/api/v1/fp-cases/{case_id}/comparison-jobs"
+
+    @app.get(comparison_job_path)
+    def list_fp_case_comparison_jobs(case_id: str) -> dict:
+        get_fp_case(case_id)
+        store = detector_manager().store
+        return {"items": [case_comparison_job_view(job) for job in store.list(case_id=case_id)
+                          if job["task"] == case_comparison.TASK]}
+
+    @app.get(comparison_job_path + "/{job_id}")
+    def get_fp_case_comparison_job(case_id: str, job_id: str) -> dict:
+        _, job = get_case_comparison_job(case_id, job_id)
+        return case_comparison_job_view(job)
+
+    @app.post(comparison_job_path + "/{job_id}/cancel")
+    def cancel_fp_case_comparison_job(case_id: str, job_id: str) -> dict:
+        store, _ = get_case_comparison_job(case_id, job_id)
+        return case_comparison_job_view(store.cancel(job_id))
+
+    @app.post(comparison_job_path + "/{job_id}/retry", status_code=202)
+    def retry_fp_case_comparison_job(case_id: str, job_id: str, request: RetryFalsePositiveSearchRequest) -> dict:
+        store, job = get_case_comparison_job(case_id, job_id)
+        payload = job["payload"]
+        try:
+            case_comparison.validate_target(app.state.fp_case_store, get_fp_case(case_id), payload)
+            if os.environ.get("NATIVEAPP_APP_ID", "").strip():
+                if any(payload["settings"][key] != value for key, value in comparison_folders(request).items()):
+                    raise ValueError("請重新選取這筆工作使用的原對照資料夾。若要更換來源，請開始新搜尋。")
+            return case_comparison_job_view(store.retry(job_id))
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post(comparison_job_path + "/{job_id}/result")
+    def publish_fp_case_comparison_job(case_id: str, job_id: str) -> dict:
+        store, job = get_case_comparison_job(case_id, job_id)
+        if job["state"] != "succeeded":
+            raise HTTPException(status_code=409, detail="對照搜尋仍未完成。")
+        try:
+            result = store.result(job_id)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail="已完成的對照結果缺失，請重新搜尋。") from exc
+        with app.state.fp_case_lock:
+            case = get_fp_case(case_id)
+            if any(row["id"] == result["id"] for row in case["searches"]):
+                saved = public_case(case)
+            else:
+                try:
+                    payload = job["payload"]
+                    case_comparison.validate_target(app.state.fp_case_store, case, payload)
+                    if (result["query_item_id"], result["query_sha256"], result["query_roi"]) != (
+                        payload["item_id"], payload["target"]["source_sha256"], payload["target"]["roi"],
+                    ):
+                        raise ValueError("已完成的對照結果與原區域不符，請重新搜尋。")
+                    record_fp_case_search(case, result)
+                    detector_heatmap_region.record_heatmap_search(case, result, payload["target"]["attribution"])
+                except ValueError as exc:
+                    raise HTTPException(status_code=409, detail=str(exc)) from exc
+                saved = save_fp_case(case)
+        store.mark_published(job_id, case_id=case_id, evidence_id=result["id"])
         return {"case": saved, "search_id": result["id"]}
 
     def fp_case_search_row(case: dict, search_id: str, result_id: str, category: str | None = None) -> dict:
@@ -2157,8 +2272,11 @@ def create_app(
         manager = JobManager.get(
             app.state.fp_case_store.root,
             {detector_attribution.TASK: "react_detector_attribution:work",
-             detector_batch.TASK: "react_detector_batch:schedule"},
-            runtime_selector=detector_batch.runtime_for_task,
+             detector_batch.TASK: "react_detector_batch:schedule",
+             case_comparison.TASK: "react_case_comparison:work"},
+            runtime_selector=lambda task, payload, root: (
+                None if task == case_comparison.TASK else detector_batch.runtime_for_task(task, payload, root)
+            ),
         )
         app.state.detector_job_manager = manager
         return manager
@@ -8613,13 +8731,13 @@ def create_app(
                     explainer=explainer,
                 )
                 display_scores = np.asarray(result.display_patch_scores, dtype=np.float32)
+                score_mode = "positive"
                 payload.update({
                     "method": "attention",
                     "attention_method": result.method,
+                    "attribution_method": None,
                     "grid": list(result.grid),
                     "patch_size": int(result.patch_size),
-                    "score_mode": "positive",
-                    "display_scores": display_scores.tolist(),
                     "raw_scores": np.asarray(result.raw_patch_scores, dtype=np.float32).tolist(),
                     "warnings": list(result.warnings),
                 })
@@ -8631,19 +8749,21 @@ def create_app(
                     compatible_head["head"],
                     target_class=request.target_class,
                     explainer=explainer,
+                    attribution_method=request.attribution_method,
                 )
                 raw_scores = np.asarray(result.raw_patch_scores, dtype=np.float32)
-                if request.display_mode == "positive":
-                    display_scores = target_positive_norm(raw_scores)
-                else:
-                    display_scores = np.asarray(result.display_patch_scores, dtype=np.float32)
+                score_mode = request.display_mode
+                gradcam_views = {
+                    "signed": np.asarray(result.display_patch_scores, dtype=np.float32),
+                    "positive": target_positive_norm(raw_scores),
+                }
+                display_scores = gradcam_views[score_mode]
                 payload.update({
                     "method": "gradcam",
                     "attention_method": None,
+                    "attribution_method": result.attribution_method,
                     "grid": list(result.grid),
                     "patch_size": int(result.patch_size),
-                    "score_mode": request.display_mode,
-                    "display_scores": display_scores.tolist(),
                     "raw_scores": raw_scores.tolist(),
                     "target_class": result.target_class,
                     "target_score": float(result.target_score),
@@ -8665,16 +8785,24 @@ def create_app(
                 })
             from explanation_render import export_png_bytes, render_overlay
 
-            signed_view = request.method == "gradcam" and request.display_mode == "signed"
             cmap = "blue_white_red" if request.method == "gradcam" else "viridis"
-            overlay = render_overlay(
-                result.input_image,
-                display_scores,
-                alpha=0.45,
-                cmap=cmap,
-                signed=signed_view,
-            )
-            full_strength = render_overlay(result.input_image, display_scores, alpha=1.0, cmap=cmap, signed=signed_view)
+
+            def render_view(mode: str, scores: np.ndarray) -> dict:
+                def overlay_png(alpha: float) -> str:
+                    overlay = render_overlay(result.input_image, scores, alpha=alpha, cmap=cmap, signed=mode == "signed")
+                    return base64.b64encode(export_png_bytes(overlay)).decode("ascii")
+
+                return {
+                    "score_mode": mode,
+                    "display_scores": scores.tolist(),
+                    "overlay_png_base64": overlay_png(0.45),
+                    "overlay_full_strength_png_base64": overlay_png(1.0),
+                }
+
+            payload.update(render_view(score_mode, display_scores))
+            if request.method == "gradcam":
+                alternate_mode = "positive" if score_mode == "signed" else "signed"
+                payload["alternate_view"] = render_view(alternate_mode, gradcam_views[alternate_mode])
             payload.update({
                 "source_sha256": expected_hash,
                 "input_size": list(result.input_image.size),
@@ -8683,10 +8811,6 @@ def create_app(
                 "model_input_png_base64": base64.b64encode(
                     export_png_bytes(result.input_image)
                 ).decode("ascii"),
-                "overlay_png_base64": base64.b64encode(
-                    export_png_bytes(overlay)
-                ).decode("ascii"),
-                "overlay_full_strength_png_base64": base64.b64encode(export_png_bytes(full_strength)).decode("ascii"),
             })
             try:
                 source_is_current = (
