@@ -7544,7 +7544,7 @@ def test_visible_anomaly_score_charts_use_worker_vectors_and_reviewed_costs(tmp_
             expect(preview).to_contain_text("物件 12")
             object_11 = page.get_by_test_id("anomaly-object-11")
             object_11.get_by_role("button", name="顯示異常熱圖").click()
-            expect(object_11.locator("figcaption")).to_have_text("紅＝相對 Normal Bank 不相似，不是 DINO attention。")
+            expect(object_11.locator("figcaption")).to_have_text("顏色越紅，表示該區域和正常參考的差距越大。")
 
             min_score = page.get_by_label("瑕疵最低分數")
             min_score.fill("0.8")
@@ -8105,7 +8105,7 @@ def test_lv_web_07_export_01_visible_monitor_queue_without_anomaly_model(
             page.get_by_test_id("fewshot-target-folders").fill(str(target_root))
             page.get_by_test_id("fewshot-monitor-directory").fill(str(tmp_path / "fewshot-monitor"))
             page.get_by_test_id("fewshot-monitor-scan").click()
-            expect(page.get_by_test_id("fewshot-monitor-summary")).to_contain_text("待標佇列 3 項", timeout=60_000)
+            expect(page.get_by_test_id("fewshot-monitor-summary")).to_contain_text("待確認 3 項", timeout=60_000)
             items = page.get_by_test_id("fewshot-monitor-queue-item")
             expect(items).to_have_count(3)
             preview = items.nth(0).get_by_test_id("fewshot-monitor-preview")
