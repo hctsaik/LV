@@ -11,6 +11,9 @@ import {
 import FalsePositiveCaseReport from "./FalsePositiveCaseReport";
 import FalsePositiveReviewBatches from "./FalsePositiveReviewBatches";
 import FalsePositiveExternalModels from "./FalsePositiveExternalModels";
+import FalsePositiveExperiment from "./FalsePositiveExperiment";
+import FalsePositiveReportedContext from "./FalsePositiveReportedContext";
+import { CaseRegionRevisionEditor, WithdrawnCaseRegions, type CaseRegionChange } from "./CaseRegionRevision";
 import FalsePositiveEvaluationTraining from "./FalsePositiveEvaluationTraining";
 import { LocalFolderInput } from "./AnomalyFolderFields";
 import { comparisonRunning, useFalsePositiveComparisonJob } from "./useFalsePositiveComparisonJob";
@@ -143,11 +146,15 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
   const [searchTopK, setSearchTopK] = useState(6);
   const [includeHistory, setIncludeHistory] = useState(true);
   const [activeSearchId, setActiveSearchId] = useState("");
+  const [unavailableSources, setUnavailableSources] = useState<string[]>([]);
+  const [imageVersion, setImageVersion] = useState(0);
   const createFileRef = useRef<HTMLInputElement>(null);
   const addSourceFileRef = useRef<HTMLInputElement>(null);
+  const restoreSourceFileRef = useRef<HTMLInputElement>(null);
   const predictionFileRef = useRef<HTMLInputElement>(null);
   const comparisonRef = useRef<HTMLElement>(null);
   const modelsRef = useRef<HTMLDivElement>(null);
+  const experimentRef = useRef<HTMLDivElement>(null);
   const canChooseFolder = Boolean(window.cimHost?.chooseFile);
   const selectedCaseId = selectedCase?.id;
   const activeCaseRef = useRef(selectedCaseId);
@@ -174,9 +181,10 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
     () => selectedCase?.sources.find((source) => source.id === selectedSourceId) || selectedCase?.sources[0] || null,
     [selectedCase, selectedSourceId],
   );
-  const selectedRegionIndex = selectedCase?.items.findIndex((item) => item.id === selectedRegionId) ?? -1;
-  const selectedRegion = selectedRegionIndex >= 0 ? selectedCase?.items[selectedRegionIndex] || null : null;
-  const searchRegions = selectedCase?.items.filter((item) => !("withdrawn" in item && item.withdrawn)) ?? [];
+  const searchRegions = selectedCase?.items.filter((item) => !item.withdrawn) ?? [];
+  const selectedRegionIndex = searchRegions.findIndex((item) => item.id === selectedRegionId);
+  const selectedRegion = searchRegions[selectedRegionIndex] ?? null;
+  const sourceUnavailable = selectedSource ? unavailableSources.includes(selectedSource.id) : false;
   const searchRegion = searchRegions.find((item) => item.id === selectedRegionId);
   const searchAttribution = initialLink?.caseId === selectedCase?.id && initialLink?.regionId === searchRegion?.id
     ? initialLink?.attributionEvidenceId : undefined;
@@ -271,19 +279,19 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
       const latest = await api.falsePositiveCase(selectId);
       setSelectedCase(latest);
       setSelectedSourceId(latest.sources[0]?.id || "");
-      setSelectedRegionId(latest.items[0]?.id || "");
+      setSelectedRegionId(latest.items.find((item) => !item.withdrawn)?.id || "");
     }
     return response.items;
   }
 
   const selectOpenedCase = useCallback((opened: FalsePositiveCase, link?: FalsePositiveCaseLink) => {
-    const linkedRegion = opened.items.find((item) => item.id === link?.regionId && !("withdrawn" in item && item.withdrawn));
+    const linkedRegion = opened.items.find((item) => item.id === link?.regionId && !item.withdrawn);
     const linkedSource = opened.sources.find((source) => source.id === link?.sourceId);
     const regionSource = opened.sources.find((source) => source.id === linkedRegion?.source_id);
     const selectedSource = linkedSource ?? regionSource;
     setSelectedCase(opened);
     setSelectedSourceId(selectedSource?.id ?? opened.sources[0]?.id ?? "");
-    setSelectedRegionId(linkedRegion?.id ?? opened.items[0]?.id ?? "");
+    setSelectedRegionId(linkedRegion?.id ?? opened.items.find((item) => !item.withdrawn && (!selectedSource || item.source_id === selectedSource.id))?.id ?? "");
     setRoiDrag(null);
     setRoiDrawing(false);
     setActiveSearchId(opened.searches[opened.searches.length - 1]?.id || "");
@@ -303,6 +311,32 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
       setNotice(`已匯入 ${imported.length} 個案件，已開啟第一件。`);
     }
     void refreshCases().catch((reason: unknown) => setError(errorMessage(reason)));
+  }
+
+  function acceptCaseUpdate(next: FalsePositiveCase) {
+    setSelectedCase((current) => current?.id === next.id && current.revision <= next.revision ? next : current);
+    void refreshCases().catch((reason: unknown) => setError(errorMessage(reason)));
+  }
+
+  function selectRegion(item: FalsePositiveRegion) {
+    setSelectedRegionId(item.id);
+    setSelectedSourceId(item.source_id);
+    setRoiDrag(null);
+  }
+
+  function applyRegionChange(next: FalsePositiveCase, change: CaseRegionChange) {
+    if (activeCaseRef.current !== next.id) return;
+    if (change.kind === "region") {
+      const item = next.items.find((region) => region.id === change.targetId);
+      if (item) {
+        setReviewDrafts((current) => ({ ...current, [item.id]: updateReviewDraft({}, item) }));
+        if (!item.withdrawn) selectRegion(item);
+        else if (selectedRegionId === item.id) setSelectedRegionId("");
+      }
+      setRoiDrag(null);
+      setRoiDrawing(false);
+    }
+    acceptCaseUpdate(next);
   }
 
   useEffect(() => {
@@ -335,7 +369,8 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
 
   useEffect(() => {
     if (selectedCaseId !== initialLink?.caseId || !initialLink?.caseSection) return;
-    const section = initialLink.caseSection === "comparison" ? comparisonRef.current : modelsRef.current;
+    const section = initialLink.caseSection === "comparison" ? comparisonRef.current
+      : initialLink.caseSection === "experiment" ? experimentRef.current : modelsRef.current;
     const frame = window.requestAnimationFrame(() => {
       section?.focus({ preventScroll: true });
       section?.scrollIntoView({ block: "start" });
@@ -347,8 +382,8 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
     if (!selectedCase) return;
     setSelectedSourceId((current) => selectedCase.sources.some((source) => source.id === current)
       ? current : selectedCase.sources[0]?.id || "");
-    setSelectedRegionId((current) => selectedCase.items.some((item) => item.id === current)
-      ? current : selectedCase.items[0]?.id || "");
+    setSelectedRegionId((current) => selectedCase.items.some((item) => !item.withdrawn && item.id === current)
+      ? current : selectedCase.items.find((item) => !item.withdrawn && item.source_id === selectedSourceId)?.id || "");
     setReviewDrafts((current) => {
       const next = { ...current };
       for (const item of selectedCase.items) {
@@ -362,7 +397,7 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
       }
       return next;
     });
-  }, [selectedCase]);
+  }, [selectedCase, selectedSourceId]);
 
   async function createCase(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -628,7 +663,7 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
   }
 
   async function addSearchCandidate(row: FalsePositiveSearchRow) {
-    if (!selectedCase || !activeSearch) return;
+    if (!selectedCase || !activeSearch || activeSearch.query_revision_stale) return;
     setBusy(true);
     setError("");
     setNotice("");
@@ -660,6 +695,34 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
     setActiveSearchId("");
     setError("");
     setNotice("");
+  }
+
+  function retrySourceImage(sourceId: string) {
+    setUnavailableSources((current) => current.filter((id) => id !== sourceId));
+    setImageVersion((value) => value + 1);
+  }
+
+  async function restoreSourceImage(event: React.FormEvent) {
+    event.preventDefault();
+    const file = restoreSourceFileRef.current?.files?.[0];
+    if (!selectedCase || !selectedSource || !file) {
+      setError("請先選擇要補回的原始圖片。");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const restored = await api.restoreFalsePositiveSource(
+        selectedCase.id, selectedSource.id, selectedCase.revision, await fileToBase64(file),
+      );
+      retrySourceImage(restored.source_id);
+      setNotice("原始圖片已依 SHA-256 驗證並修復，既有區域和證據已重新連結。");
+    } catch (reason) {
+      setError(errorMessage(reason));
+    } finally {
+      setBusy(false);
+    }
   }
 
   return (
@@ -748,6 +811,7 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
               </div>
               <button type="button" className="fp-secondary-button" onClick={() => void reloadCase()} disabled={busy}>重新載入案件</button>
             </header>
+            <FalsePositiveReportedContext key={selectedCase.id} value={selectedCase} onSaved={acceptCaseUpdate} />
             <details className="fp-card fp-reference-library">
               <summary>補入多張圖片／匯入紀錄</summary>
               <ReferenceDatasetIntake key={selectedCase.id} caseId={selectedCase.id} caseRevision={selectedCase.revision}
@@ -768,14 +832,29 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
                       key={source.id}
                       data-testid={`fp-source-${source.id}`}
                       aria-pressed={selectedSource?.id === source.id}
-                      onClick={() => { setSelectedSourceId(source.id); setRoiDrag(null); }}
+                      onClick={() => {
+                        setSelectedSourceId(source.id);
+                        setSelectedRegionId(searchRegions.find((item) => item.source_id === source.id)?.id || "");
+                        setRoiDrag(null);
+                      }}
                     >
                       <strong>{sourceKindLabel(source.kind)} · {source.name}</strong>
                       <small>{shortHash(source.sha256)}</small>
                     </button>
                   ))}
                 </div>
-                {selectedSource && <>
+                {selectedSource && sourceUnavailable && <form className="fp-add-source-form" onSubmit={(event) => void restoreSourceImage(event)}
+                  data-testid="fp-restore-source">
+                  <p className="alert alert-error" role="alert">案件影像遺失或內容已改變。請補回同一份原始檔案，以保留區域與證據的對應。</p>
+                  <label>補回原始檔案
+                    <input key={selectedSource.id} ref={restoreSourceFileRef} aria-label="補回原始檔案" type="file"
+                      accept="image/png,image/jpeg,image/bmp,image/tiff,image/webp" disabled={busy} />
+                  </label>
+                  <button type="submit" className="fp-secondary-button" disabled={busy}>驗證並修復案件圖片</button>
+                  <button type="button" className="fp-secondary-button" disabled={busy}
+                    onClick={() => retrySourceImage(selectedSource.id)}>重新讀取案件圖片</button>
+                </form>}
+                {selectedSource && !sourceUnavailable && <>
                   <button
                     type="button"
                     className="fp-secondary-button fp-roi-draw-toggle"
@@ -793,9 +872,10 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
                     >
                       <img
                         data-testid="fp-source-image"
-                        src={api.falsePositiveSourceImageUrl(selectedCase.id, selectedSource.id)}
+                        src={api.falsePositiveSourceImageUrl(selectedCase.id, selectedSource.id) + `?read=${imageVersion}`}
                         alt={`${sourceKindLabel(selectedSource.kind)} ${selectedSource.name}`}
                         draggable={false}
+                        onError={() => setUnavailableSources((current) => current.includes(selectedSource.id) ? current : [...current, selectedSource.id])}
                       />
                       {previewRegion && <svg
                         data-testid="fp-selected-region-roi"
@@ -843,7 +923,7 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
               <section className="fp-card fp-region-card">
                 <div className="fp-card-heading">
                   <div><div className="eyebrow">REGION REVIEW</div><h3>案件與區域</h3></div>
-                  <span data-testid="fp-region-count">{selectedCase.items.length} 個區域</span>
+                  <span data-testid="fp-region-count">{searchRegions.length} 個區域</span>
                 </div>
                 <p className="fp-boundary-note">每個 ROI 獨立記錄 normal／defect／disputed／insufficient；缺少預測或標註不會自動成為正常。</p>
                 <form className="fp-prediction-import" onSubmit={(event) => void importPredictions(event)}>
@@ -875,20 +955,20 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
                   <button type="submit" className="fp-secondary-button" disabled={busy || !selectedSource}>加入爭議區域</button>
                 </form>
 
-                {selectedCase.items.length === 0 ? <div className="fp-empty-regions">尚無爭議區域。可以手動新增，或匯入 YOLO 預測檔。</div> : <>
+                {searchRegions.length === 0 ? <div className="fp-empty-regions">尚無爭議區域。可以手動新增，或匯入 YOLO 預測檔。</div> : <>
                   <div className="fp-region-nav" aria-label="區域導航">
-                    <button type="button" className="fp-secondary-button" disabled={selectedRegionIndex <= 0} onClick={() => setSelectedRegionId(selectedCase.items[selectedRegionIndex - 1]?.id || "")}>上一區域</button>
-                    <span data-testid="fp-region-position">{Math.max(selectedRegionIndex + 1, 1)} / {selectedCase.items.length}</span>
-                    <button type="button" className="fp-secondary-button" disabled={selectedRegionIndex < 0 || selectedRegionIndex >= selectedCase.items.length - 1} onClick={() => setSelectedRegionId(selectedCase.items[selectedRegionIndex + 1]?.id || "")}>下一區域</button>
+                    <button type="button" className="fp-secondary-button" disabled={selectedRegionIndex <= 0} onClick={() => selectRegion(searchRegions[selectedRegionIndex - 1])}>上一區域</button>
+                    <span data-testid="fp-region-position">{Math.max(selectedRegionIndex + 1, 0)} / {searchRegions.length}</span>
+                    <button type="button" className="fp-secondary-button" disabled={selectedRegionIndex >= searchRegions.length - 1} onClick={() => selectRegion(searchRegions[selectedRegionIndex + 1])}>下一區域</button>
                   </div>
                   <div className="fp-region-tabs" aria-label="選擇案件區域">
-                    {selectedCase.items.map((item, index) => (
+                    {searchRegions.map((item, index) => (
                       <button
                         type="button"
                         key={item.id}
                         data-testid={`fp-region-tab-${item.id}`}
                         aria-current={item.id === selectedRegionId ? "step" : undefined}
-                        onClick={() => setSelectedRegionId(item.id)}
+                        onClick={() => selectRegion(item)}
                       >
                         <strong>區域 {index + 1} · {item.label || "未命名"}</strong>
                         <small>{verdictLabels.get(item.review.verdict)}</small>
@@ -933,10 +1013,14 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
                       }))} rows={3} maxLength={4000} />
                     </label>
                     <button type="button" className="run-button" data-testid="fp-save-review" onClick={() => void saveReview()} disabled={busy}>儲存此區域覆核</button>
+                    <CaseRegionRevisionEditor key={selectedRegion.id} caseId={selectedCase.id} caseRevision={selectedCase.revision}
+                      target={selectedRegion} kind="region" disabled={busy} onChanged={applyRegionChange}
+                      drawnRoi={selectedRegion.source_id === selectedSource?.id ? regionDraft.drawn : null} />
                   </section>}
                 </>}
               </section>
             </div>
+            <WithdrawnCaseRegions key={selectedCase.id} caseData={selectedCase} onChanged={applyRegionChange} />
             <div ref={modelsRef} tabIndex={-1}>
               <FalsePositiveExternalModels
                 key={selectedCase.id}
@@ -949,7 +1033,12 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
                 onOpenDetectorDiagnostics={(target) => onOpenDetectorDiagnostics({ caseId: selectedCase.id, ...target })}
               />
             </div>
-            {selectedCase.items.some((item) => item.external_target) && <details className="fp-card" key={`batch-${selectedCase.id}`}
+            <div ref={experimentRef} tabIndex={-1}>
+              <FalsePositiveExperiment key={selectedCase.id} caseData={selectedCase} onCaseUpdated={acceptCaseUpdate}
+                preferredRunId={initialLink?.caseSection === "experiment" ? selectedRegion?.external_target?.run_id : undefined}
+                preferredRegionId={initialLink?.caseSection === "experiment" ? selectedRegion?.id : undefined} />
+            </div>
+            {searchRegions.some((item) => item.external_target) && <details className="fp-card" key={`batch-${selectedCase.id}`}
               onToggle={(event) => setOpenBatchCase(event.currentTarget.open ? selectedCase.id : "")}>
               <summary>批次檢查已選模型框</summary>
               {openBatchCase === selectedCase.id && <DetectorAttributionBatch caseId={selectedCase.id}
@@ -1080,6 +1169,9 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
               </label>}
 
               {activeSearch && <>
+                {activeSearch.query_revision_stale && <div className="alert alert-info" role="status">
+                  搜尋起點已修改或撤回。這是歷史結果，請用目前區域重新搜尋以加入候選。
+                </div>}
                 <div className="fp-search-summary" data-testid="fp-search-summary">
                   <div>
                     <strong>搜尋起點：{activeSearchSource?.name || activeSearch.query_item_id}</strong>
@@ -1135,7 +1227,8 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
                               {row.dataset_name && <small>來源資料集 {row.dataset_name}</small>}
                               {row.label_conflict && <span className="fp-search-conflict" role="alert">同一內容也出現在另一個標籤來源，請先確認資料夾標籤。</span>}
                               <small>證據 {row.evidence_id}</small>
-                              <button type="button" className="fp-secondary-button" disabled={busy || alreadyAdded} onClick={() => void addSearchCandidate(row)}>
+                              <button type="button" className="fp-secondary-button"
+                                disabled={busy || alreadyAdded || activeSearch.query_revision_stale} onClick={() => void addSearchCandidate(row)}>
                                 {alreadyAdded ? "已加入待覆核" : "加入待覆核"}
                               </button>
                             </div>
@@ -1156,6 +1249,7 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
             <FalsePositiveReviewBatches
               key={selectedCase.id}
               caseData={selectedCase}
+              onRegionChanged={applyRegionChange}
               onCaseUpdated={(next) => {
                 setSelectedCase(next);
                 void refreshCases();

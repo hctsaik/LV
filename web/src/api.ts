@@ -1492,6 +1492,7 @@ export type FalsePositiveSearch = {
   groups: Record<"normal" | "defect" | "history", FalsePositiveSearchRow[]>;
   skipped: Array<{ name: string; category: string; reason: string }>;
   skipped_total: number;
+  query_revision_stale?: boolean;
   top_k: number;
   limit_per_source: number;
 };
@@ -2919,6 +2920,17 @@ export const api = {
     method: "POST",
     body: JSON.stringify({ expected_revision: expectedRevision, ...input }),
   }),
+  updateFalsePositiveReportContext: (caseId: string, expectedRevision: number, input: {
+    description: string; external_model_id: string; threshold: string; raw_output: string;
+  }) => request<FalsePositiveCase>(`/api/v1/fp-cases/${encodeURIComponent(caseId)}/reported-context`, {
+    method: "PATCH", body: JSON.stringify({ expected_revision: expectedRevision, ...input }),
+  }),
+  restoreFalsePositiveSource: (caseId: string, sourceId: string, expectedRevision: number, source_base64: string) =>
+    request<{ source_id: string; sha256: string }>(
+      `/api/v1/fp-cases/${encodeURIComponent(caseId)}/sources/${encodeURIComponent(sourceId)}/restore`, {
+        method: "POST", body: JSON.stringify({ expected_revision: expectedRevision, source_base64 }),
+      },
+    ),
   addFalsePositiveRegion: (caseId: string, expectedRevision: number, input: {
     source_id: string;
     roi: number[];

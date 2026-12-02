@@ -4,6 +4,7 @@ from copy import deepcopy
 
 import pytest
 
+from fp_case_region_revision import RegionRevisionRequest, revise_region
 from fp_case_store import FalsePositiveCaseStore
 from react_detector_attribution import bind_detection, target_identity
 from react_detector_heatmap_region import (
@@ -94,3 +95,31 @@ def test_heatmap_comparison_guards_overlay_region_and_current_source(detector_ca
     store.image_path(source).write_bytes(b"different bytes")
     with pytest.raises(ValueError, match="影像副本指紋不符"):
         prepare_heatmap_comparison(store, case, target["id"], "job_first", report, "a" * 64, None)
+
+
+def test_revised_heatmap_region_requires_fresh_link_and_keeps_old_evidence(detector_case):
+    store, case, source, target, report = detector_case
+    roi = [0.1, 0.15, 0.25, 0.3]
+    linked, _ = prepare_heatmap_comparison(store, case, target["id"], "job_first", report, "a" * 64, roi)
+    drawn_id = linked["item_id"]
+    attribution_id = linked["attribution_evidence_id"]
+    first_link = deepcopy(next(row for row in case["evidence"] if row["id"] == linked["region_evidence_id"]))
+
+    for operation in ("withdraw", "restore"):
+        revise_region(case, drawn_id, RegionRevisionRequest(expected_revision=case["revision"],
+                                                              operation=operation, reason="再次檢查"))
+    with pytest.raises(ValueError, match="關聯已變更"):
+        validate_heatmap_search(store, case, drawn_id, attribution_id)
+    fresh, changed = prepare_heatmap_comparison(store, case, target["id"], "job_first", report, "a" * 64, roi)
+    assert changed and fresh["item_id"] == drawn_id and fresh["region_evidence_id"] != first_link["id"]
+    assert validate_heatmap_search(store, case, drawn_id, attribution_id)["region_evidence_id"] == fresh["region_evidence_id"]
+    assert next(row for row in case["evidence"] if row["id"] == first_link["id"]) == first_link
+
+    derived_search = {"id": "search_derived", "query_item_id": drawn_id, "query_sha256": source["sha256"], "query_roi": roi}
+    evidence = {"id": "e_derived", "role": "lv_auxiliary", "search_id": derived_search["id"]}
+    case["evidence"].append(evidence)
+    record_heatmap_search(case, derived_search, validate_heatmap_search(store, case, drawn_id, attribution_id))
+    case["searches"].append(derived_search)
+    case["claims"].append({"id": "claim_derived", "refs": [evidence["id"]]})
+    revise_region(case, target["id"], RegionRevisionRequest(expected_revision=case["revision"], operation="withdraw", reason="重取來源"))
+    assert derived_search["query_revision_stale"] and case["claims"][-1]["needs_review"]

@@ -385,6 +385,12 @@ def add_candidate(case: dict, search_id: str, result_id: str, category: str) -> 
     result = next((entry for entry in case.get("searches", []) if entry["id"] == search_id), None)
     if result is None:
         raise ValueError("找不到搜尋紀錄")
+    if result.get("query_revision_stale"):
+        raise ValueError("搜尋起點已修正或撤回，請重新搜尋後再加入候選")
+    if query_item_id := result.get("query_item_id"):
+        query_item = next((item for item in case.get("items", []) if item["id"] == query_item_id), None)
+        if query_item is None or query_item.get("withdrawn") or result.get("query_roi", query_item["roi"]) != query_item["roi"]:
+            raise ValueError("搜尋起點已修正或撤回，請重新搜尋後再加入候選")
     if category not in {"normal", "defect", "history"}:
         raise ValueError("未知對照類別")
     row = next((candidate for candidate in result.get("groups", {}).get(category, [])

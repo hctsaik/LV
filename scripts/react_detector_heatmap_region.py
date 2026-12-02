@@ -18,6 +18,7 @@ def _region_link(case: dict, item: dict, attribution_evidence_id: str) -> dict |
                  if row["role"] == "attribution_region"
                  and _evidence_value(row, "item_id") == item["id"]
                  and _evidence_value(row, "roi") == item["roi"]
+                 and (_evidence_value(row, "region_version") or 0) == item.get("region_version", 0)
                  and _evidence_value(row, "attribution_evidence_id") == attribution_evidence_id), None)
 
 
@@ -67,6 +68,7 @@ def prepare_heatmap_comparison(
                 "original_item_id": original["id"], "attribution_evidence_id": attribution_id,
                 "attribution_id": report["id"], "overlay_sha256": overlay_sha256,
                 "source_id": source["id"], "source_sha256": source["sha256"], "roi": selected_roi,
+                "region_version": comparison_item.get("region_version", 0),
             }
             case["evidence"].append(link)
             changed = True

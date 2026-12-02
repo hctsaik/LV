@@ -9,7 +9,7 @@ import { useUiLanguage } from "./UiLanguage";
 import DetectorAttributionAssessment from "./DetectorAttributionAssessment";
 import DetectorHeatmapRegion, { type HeatmapRoi } from "./DetectorHeatmapRegion";
 
-export type DetectorCaseSection = "comparison" | "models";
+export type DetectorCaseSection = "comparison" | "models" | "experiment";
 
 type MaskDraft = { base64: string; sha256: string };
 
@@ -413,6 +413,10 @@ export default function DetectorDiagnosticsWorkspace({ caseId, regionId, onRetur
           {context.availability !== "ready" ? <div className="diagnostic-head-panel" role="status" data-testid="detector-attribution-unavailable">
             <p>{context.message || t("This target has no runnable detector attribution.", "此區域目前沒有可執行的模型歸因。")}</p>
             <button type="button" className="secondary-action" onClick={() => onReturn(source?.id, "models")}>{t("Open external models in the case", "回案件查看外部模型")}</button>
+            {context.availability === "gradient_missing" && context.run_id && context.target &&
+              <button type="button" className="secondary-action" onClick={() => onReturn(source?.id, "experiment")}>
+                {t("Open a controlled experiment for this detection", "以此偵測框執行對照實驗")}
+              </button>}
           </div> : <form className="diagnostic-explanation-panel" onSubmit={(event) => void submit(event)}>
             <h2>{t("Attribution settings", "歸因設定")}</h2>
             <div className="diagnostic-explanation-controls">

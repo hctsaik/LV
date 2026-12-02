@@ -44,9 +44,12 @@ def bind_detection(store, case, run, output_index, class_name):
 
 
 def target_identity(item, source):
-    return digest(canonical({"source": source["sha256"], "id": item["id"], "roi": item["roi"],
-                             "label": item["label"], "target": item.get("external_target"),
-                             "withdrawn": bool(item.get("withdrawn"))}).encode())
+    snapshot = {"source": source["sha256"], "id": item["id"], "roi": item["roi"],
+                "label": item["label"], "target": item.get("external_target"),
+                "withdrawn": bool(item.get("withdrawn"))}
+    if item.get("region_version"):
+        snapshot["region_version"] = item["region_version"]
+    return digest(canonical(snapshot).encode())
 
 
 def resolve_target(case, item_id):

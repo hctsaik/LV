@@ -30,6 +30,7 @@ CASE_DEFAULTS = {
     "effort_minutes": 0.0,
     "effort_log": [],
     "external_runs": [],
+    "experiments": [],
     "evaluations": [],
     "training_exports": [],
 }
@@ -266,7 +267,8 @@ class FalsePositiveCaseStore:
         checked = checked_roi(roi)
         if score is not None and not math.isfinite(float(score)):
             raise ValueError("預測分數必須是有限數值")
-        if any(row["source_id"] == source_id and row["roi"] == checked and row["label"] == label for row in case["items"]):
+        if any(not row.get("withdrawn") and row["source_id"] == source_id
+               and row["roi"] == checked and row["label"] == label for row in case["items"]):
             raise ValueError("同一來源、區域與預測類別已存在")
         item = {
             "id": "i_" + uuid.uuid4().hex[:12],
@@ -334,6 +336,8 @@ class FalsePositiveCaseStore:
         item = next((row for row in case["items"] if row["id"] == item_id), None)
         if item is None:
             raise ValueError("找不到覆核區域")
+        if item.get("withdrawn"):
+            raise ValueError("此區域已撤回，請先恢復再覆核")
         item["review"] = {"verdict": verdict, "reviewer": reviewer, "reason": reason, "at": utc_now()}
         case["evidence"].append({
             "id": "e_" + uuid.uuid4().hex[:12],

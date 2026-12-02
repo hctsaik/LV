@@ -59,7 +59,7 @@ from interaction import (
 )
 from curation_store import CurationStore, CurationStoreError, curation_item_id
 from react_visualize_setup import VisualizeSetup, VisualizeSetupStore
-from fp_case_store import FalsePositiveCaseStore, public_case
+from fp_case_store import FalsePositiveCaseStore, public_case, utc_now as fp_case_utc_now
 from fp_external_models import ExternalModelRegistry, MAX_MODEL_BYTES
 from fp_external_runtime import Runtime as ExternalOnnxRuntime, compare_reference as compare_external_reference
 import react_detector_attribution as detector_attribution
@@ -67,6 +67,8 @@ import react_detector_batch as detector_batch
 import react_detector_heatmap_region as detector_heatmap_region
 import react_case_comparison as case_comparison
 import react_case_evaluation as case_evaluation
+import react_case_experiment as case_experiment
+from fp_case_region_revision import case_region_revision_router
 from fp_reference_datasets import ReferenceDatasetRegistry, reference_dataset_router
 from fp_reference_evaluation import ReferenceEvaluationSelection, reference_evaluation_router
 from fp_reference_intake import reference_dataset_intake_router
@@ -493,6 +495,28 @@ class AddFalsePositiveSourceRequest(BaseModel):
     source_name: str = Field(min_length=1, max_length=512)
     source_kind: Literal["original", "screenshot"]
     source_base64: str = Field(min_length=1, max_length=70_000_000)
+
+
+class RestoreFalsePositiveSourceRequest(BaseModel):
+    expected_revision: int = Field(ge=1)
+    source_base64: str = Field(min_length=1, max_length=70_000_000)
+
+
+class UpdateFalsePositiveReportContextRequest(BaseModel):
+    expected_revision: int = Field(ge=1)
+    description: str = Field(max_length=10000)
+    external_model_id: str = Field(max_length=240)
+    threshold: str = Field(max_length=120)
+    raw_output: str = Field(max_length=20000)
+
+
+class StartFalsePositiveExperimentRequest(case_experiment.ExperimentSettings):
+    expected_revision: int = Field(ge=1)
+    baseline_id: str = Field(min_length=1, max_length=64)
+
+
+class PublishFalsePositiveExperimentRequest(BaseModel):
+    expected_revision: int | None = Field(default=None, ge=1)
 
 
 class AddFalsePositiveRegionRequest(BaseModel):
@@ -1494,6 +1518,7 @@ def create_app(
     app.state.case_search_model_provider = case_search_model_provider
     app.state.fp_case_lock = threading.RLock()
     app.include_router(reference_dataset_intake_router(app.state.reference_dataset_registry, app.state.fp_case_lock))
+    app.include_router(case_region_revision_router(app.state.fp_case_store, app.state.fp_case_lock))
     app.state.lock = threading.RLock()
     app.state.evaluation_runs = {}
 
@@ -1631,6 +1656,23 @@ def create_app(
         with app.state.fp_case_lock:
             return public_case(get_fp_case(case_id))
 
+    @app.patch("/api/v1/fp-cases/{case_id}/reported-context")
+    def update_fp_report_context(case_id: str, request: UpdateFalsePositiveReportContextRequest) -> dict:
+        with app.state.fp_case_lock:
+            case = get_fp_case(case_id)
+            check_fp_revision(case, request.expected_revision)
+            external = {"model_id": request.external_model_id.strip(), "threshold": request.threshold,
+                        "raw_output": request.raw_output}
+            if case["description"] == request.description and all(case["external"].get(key) == value for key, value in external.items()):
+                return public_case(case)
+            case["description"] = request.description
+            case["external"].update(external, replay_status="not_replayed")
+            case["evidence"].append({
+                "id": "e_" + uuid.uuid4().hex[:12], "role": "reported_output", "at": fp_case_utc_now(),
+                "text": "更新報案資訊（尚未重播）", "description": request.description, **external,
+            })
+            return save_fp_case(case)
+
     @app.get("/api/v1/fp-cases/{case_id}/sources/{source_id}/image")
     def get_fp_case_source_image(case_id: str, source_id: str) -> Response:
         with app.state.fp_case_lock:
@@ -1643,6 +1685,8 @@ def create_app(
                 content = path.read_bytes()
             except ValueError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except OSError as exc:
+                raise HTTPException(status_code=409, detail="案件影像無法讀取，請補回原始檔案。") from exc
         media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         return Response(content=content, media_type=media_type, headers={
             "Cache-Control": "no-store",
@@ -1664,6 +1708,39 @@ def create_app(
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             return save_fp_case(case)
+
+    @app.post("/api/v1/fp-cases/{case_id}/sources/{source_id}/restore")
+    def restore_fp_case_source(case_id: str, source_id: str, request: RestoreFalsePositiveSourceRequest) -> dict:
+        data = decode_fp_image(request.source_base64)
+        with app.state.fp_case_lock:
+            case = get_fp_case(case_id)
+            check_fp_revision(case, request.expected_revision)
+            source = next((row for row in case["sources"] if row["id"] == source_id), None)
+            if source is None:
+                raise HTTPException(status_code=404, detail="找不到案件影像來源")
+            sha = hashlib.sha256(data).hexdigest()
+            name = source.get("asset", "")
+            if sha != source["sha256"]:
+                raise HTTPException(status_code=422, detail="補回影像與案件的原始 SHA-256 不符。請選擇同一份檔案。")
+            if not re.fullmatch(re.escape(sha) + r"\.(png|jpg|jpeg|bmp|tif|tiff|webp)", name):
+                raise HTTPException(status_code=409, detail="案件影像位置無法驗證。")
+            folder = app.state.fp_case_store.assets
+            destination = folder / name
+            try:
+                if destination.is_symlink() or not destination.is_file() or hashlib.sha256(destination.read_bytes()).hexdigest() != sha:
+                    file_descriptor, temporary_name = tempfile.mkstemp(dir=folder)
+                    temporary = Path(temporary_name)
+                    try:
+                        with os.fdopen(file_descriptor, "wb") as stream:
+                            stream.write(data)
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                        os.replace(temporary, destination)
+                    finally:
+                        temporary.unlink(missing_ok=True)
+            except OSError as exc:
+                raise HTTPException(status_code=409, detail="無法修復已保存的案件影像。") from exc
+            return {"source_id": source_id, "sha256": sha}
 
     @app.post("/api/v1/fp-cases/{case_id}/regions", status_code=201)
     def add_fp_case_region(case_id: str, request: AddFalsePositiveRegionRequest) -> dict:
@@ -2278,13 +2355,169 @@ def create_app(
             {detector_attribution.TASK: "react_detector_attribution:work",
              detector_batch.TASK: "react_detector_batch:schedule",
              case_comparison.TASK: "react_case_comparison:work",
-             case_evaluation.TASK: "react_case_evaluation:work"},
+             case_evaluation.TASK: "react_case_evaluation:work",
+             case_experiment.TASK: "react_case_experiment:work"},
             runtime_selector=lambda task, payload, root: (
-                None if task in {case_comparison.TASK, case_evaluation.TASK} else detector_batch.runtime_for_task(task, payload, root)
+                None if task in {case_comparison.TASK, case_evaluation.TASK, case_experiment.TASK}
+                else detector_batch.runtime_for_task(task, payload, root)
             ),
         )
         app.state.detector_job_manager = manager
         return manager
+
+    experiment_jobs_path = "/api/v1/fp-cases/{case_id}/experiment-jobs"
+    experiments_path = "/api/v1/fp-cases/{case_id}/experiments"
+
+    def experiment_job_view(job):
+        value = {key: job[key] for key in ("id", "state", "stage", "progress")}
+        value["baseline_id"] = job["context"]["baseline_id"]
+        value["item_id"] = job["context"]["item_id"]
+        if job["publication"]["state"] == "published":
+            value["experiment_id"] = job["publication"]["evidence_id"]
+        if job["state"] == "interrupted":
+            value["error"] = "對照實驗已中斷，可以重試。"
+        elif job["state"] == "failed":
+            error = str(job.get("error") or "")
+            known_messages = (
+                "基準推論找不到", "同一來源的基準輸出未重現", "模型內容已變更", "所選框身分或座標已改變",
+                "所選區域", "來源／區域或報案資訊已變更", "此區域已撤回", "原圖", "目標類別",
+            )
+            detail = error.removeprefix("ValueError: ").splitlines()[0] if error else ""
+            value["error"] = (detail[:220] if detail.startswith(known_messages)
+                              else "對照實驗未完成，請核對基準推論、來源影像與本機模型環境後重試。")
+        return value
+
+    def get_experiment_job(case_id, job_id):
+        store = detector_manager().store
+        try:
+            job = store.get(job_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail="找不到此案件的對照實驗工作。") from exc
+        if job["task"] != case_experiment.TASK or job["context"].get("case_id") != case_id:
+            raise HTTPException(status_code=404, detail="找不到此案件的對照實驗工作。")
+        return store, job
+
+    def experiment_result(store, job, *, verify_all=False):
+        if job["state"] != "succeeded":
+            raise HTTPException(status_code=409, detail="對照實驗尚未完成。")
+        try:
+            result = store.result(job["id"], verify_all=verify_all)
+            if "experiment" not in result or "evidence" not in result:
+                raise ValueError("experiment artifact is incomplete")
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail="對照實驗結果或影像已缺失，請重新執行。") from exc
+        return result
+
+    @app.post(experiments_path, status_code=202)
+    def start_fp_experiment(case_id: str, request: StartFalsePositiveExperimentRequest) -> dict:
+        with app.state.fp_case_lock:
+            case = get_fp_case(case_id)
+            check_fp_revision(case, request.expected_revision)
+            try:
+                settings = case_experiment.ExperimentSettings.model_validate(
+                    request.model_dump(exclude={"expected_revision", "baseline_id"})
+                )
+                payload = case_experiment.prepare_experiment(case, app.state.external_model_registry, request.baseline_id, settings)
+            except (KeyError, OSError, ValueError) as exc:
+                raise HTTPException(status_code=422, detail=str(exc.args[0])) from exc
+        settings_key = {"payload": payload, "case_revision": request.expected_revision}
+        compute_key = hashlib.sha256(json.dumps(settings_key, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        manager = detector_manager()
+        job = manager.submit(case_experiment.TASK, payload, compute_key, context={
+            "case_id": case_id, "baseline_id": request.baseline_id, "item_id": request.target_item_id,
+        })
+        return {"job": experiment_job_view(job)}
+
+    @app.get(experiment_jobs_path)
+    def list_fp_experiment_jobs(case_id: str) -> dict:
+        get_fp_case(case_id)
+        jobs = detector_manager().store.list(case_id=case_id)
+        return {"items": [experiment_job_view(job) for job in jobs if job["task"] == case_experiment.TASK]}
+
+    @app.get(experiment_jobs_path + "/{job_id}")
+    def read_fp_experiment_job(case_id: str, job_id: str) -> dict:
+        _, job = get_experiment_job(case_id, job_id)
+        return experiment_job_view(job)
+
+    @app.post(experiment_jobs_path + "/{job_id}/cancel")
+    def cancel_fp_experiment_job(case_id: str, job_id: str) -> dict:
+        store, _ = get_experiment_job(case_id, job_id)
+        return experiment_job_view(store.cancel(job_id))
+
+    @app.post(experiment_jobs_path + "/{job_id}/retry", status_code=202)
+    def retry_fp_experiment_job(case_id: str, job_id: str) -> dict:
+        store, job = get_experiment_job(case_id, job_id)
+        try:
+            case_experiment.check_experiment_context(get_fp_case(case_id), job["payload"])
+            return experiment_job_view(store.retry(job_id))
+        except (KeyError, OSError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail="已無法重試原對照實驗，請重新核對基準和目標後再執行。") from exc
+
+    @app.get(experiment_jobs_path + "/{job_id}/result")
+    def get_fp_experiment_result(case_id: str, job_id: str) -> dict:
+        store, job = get_experiment_job(case_id, job_id)
+        return {"experiment": public_case({**experiment_result(store, job)["experiment"], "job_id": job_id})}
+
+    @app.post(experiment_jobs_path + "/{job_id}/publish")
+    def publish_fp_experiment(case_id: str, job_id: str, request: PublishFalsePositiveExperimentRequest | None = None) -> dict:
+        job_store, job = get_experiment_job(case_id, job_id)
+        result = experiment_result(job_store, job, verify_all=True)
+        report = {**result["experiment"], "job_id": job_id}
+        with app.state.fp_case_lock:
+            case = get_fp_case(case_id)
+            if any(row["id"] == report["id"] for row in case["experiments"]):
+                saved = public_case(case)
+            else:
+                if request and request.expected_revision is not None:
+                    check_fp_revision(case, request.expected_revision)
+                try:
+                    case_experiment.check_experiment_context(case, job["payload"])
+                    if (report["baseline_id"], report["item_id"]) != (job["context"]["baseline_id"], job["context"]["item_id"]):
+                        raise ValueError("對照實驗結果與原始基準或目標不符。")
+                    source = next(row for row in case["sources"] if row["id"] == report["source_id"])
+                    app.state.fp_case_store.image_path(source)
+                except (KeyError, StopIteration, ValueError) as exc:
+                    raise HTTPException(status_code=409, detail="基準影像或區域已變更；實驗可在工作紀錄查看。") from exc
+                case["experiments"].append(report)
+                case["evidence"].append(result["evidence"])
+                saved = save_fp_case(case)
+        job_store.mark_published(job_id, case_id=case_id, evidence_id=report["id"])
+        published = next(row for row in saved["experiments"] if row["id"] == report["id"])
+        return {"case": saved, "experiment": published}
+
+    def read_fp_experiment_artifact(store, job, artifact_name):
+        if job["state"] != "succeeded" or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}\.png", artifact_name):
+            raise HTTPException(status_code=404, detail="找不到對照實驗影像。")
+        manifest = next((row for row in job["artifacts"] if row["path"] == artifact_name), None)
+        if manifest is None:
+            raise HTTPException(status_code=404, detail="找不到對照實驗影像。")
+        root = store.artifact_dir(job["id"]).resolve()
+        try:
+            path = (root / artifact_name).resolve()
+            if path.parent != root or not path.is_file():
+                raise ValueError
+            data = path.read_bytes()
+            if len(data) != manifest["size"] or hashlib.sha256(data).hexdigest() != manifest["sha256"]:
+                raise ValueError
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail="對照實驗影像與存證指紋不符。") from exc
+        return Response(data, media_type="image/png", headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+    @app.get(experiment_jobs_path + "/{job_id}/artifacts/{artifact_name}")
+    def get_fp_experiment_job_artifact(case_id: str, job_id: str, artifact_name: str) -> Response:
+        store, job = get_experiment_job(case_id, job_id)
+        return read_fp_experiment_artifact(store, job, artifact_name)
+
+    @app.get(experiments_path + "/{experiment_id}/artifacts/{artifact_name}")
+    def get_fp_saved_experiment_artifact(case_id: str, experiment_id: str, artifact_name: str) -> Response:
+        case = get_fp_case(case_id)
+        report = next((row for row in case["experiments"] if row["id"] == experiment_id), None)
+        if not report or not report.get("job_id"):
+            raise HTTPException(status_code=404, detail="找不到這筆已保存實驗的影像。")
+        store, job = get_experiment_job(case_id, report["job_id"])
+        if experiment_result(store, job)["experiment"]["id"] != experiment_id:
+            raise HTTPException(status_code=409, detail="已保存的實驗與工作紀錄不符。")
+        return read_fp_experiment_artifact(store, job, artifact_name)
 
     def detector_job_result(store, job, *, verify_all=False):
         try:

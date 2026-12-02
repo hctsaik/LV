@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, type FalsePositiveCase, type FalsePositiveRegion } from "./api";
+import { CaseRegionRevisionEditor, type CaseRegionChange } from "./CaseRegionRevision";
 
 type Verdict = FalsePositiveRegion["review"]["verdict"];
 type ReviewDraft = { verdict: Verdict; reviewer: string; reason: string };
@@ -15,6 +16,7 @@ const verdicts: Array<{ value: Verdict; label: string }> = [
 type Props = {
   caseData: FalsePositiveCase;
   onCaseUpdated: (next: FalsePositiveCase) => void;
+  onRegionChanged?: (next: FalsePositiveCase, change: CaseRegionChange) => void;
 };
 
 function errorMessage(reason: unknown) {
@@ -36,7 +38,7 @@ function countReviews(rows: FalsePositiveCase["candidates"]) {
   return { total: active.length, reviewed, pending: active.length - reviewed };
 }
 
-export default function FalsePositiveReviewBatches({ caseData, onCaseUpdated }: Props) {
+export default function FalsePositiveReviewBatches({ caseData, onCaseUpdated, onRegionChanged }: Props) {
   const [batchId, setBatchId] = useState(caseData.batches.at(-1)?.id || "");
   const [drafts, setDrafts] = useState<Record<string, ReviewDraft>>({});
   const [dirtyDraftIds, setDirtyDraftIds] = useState<Set<string>>(new Set());
@@ -68,6 +70,17 @@ export default function FalsePositiveReviewBatches({ caseData, onCaseUpdated }: 
   function updateDraft(candidateId: string, draft: ReviewDraft) {
     setDrafts((current) => ({ ...current, [candidateId]: draft }));
     setDirtyDraftIds((current) => new Set(current).add(candidateId));
+  }
+
+  function candidateChanged(next: FalsePositiveCase, change: CaseRegionChange) {
+    setDirtyDraftIds((current) => {
+      const remaining = new Set(current);
+      remaining.delete(change.targetId);
+      return remaining;
+    });
+    if (onRegionChanged) onRegionChanged(next, change);
+    else onCaseUpdated(next);
+    setNotice(change.operation === "withdraw" ? "候選已撤回。" : "候選修正已保存。");
   }
 
   async function createBatch() {
@@ -240,6 +253,8 @@ export default function FalsePositiveReviewBatches({ caseData, onCaseUpdated }: 
                 <textarea aria-label={`候選 ${candidate.source.name} 判斷依據`} rows={2} value={draft.reason} disabled={busy} onChange={(event) => updateDraft(candidate.id, { ...draft, reason: event.target.value })} />
               </label>
               <button type="button" className="fp-secondary-button" disabled={busy} onClick={() => void reviewCandidate(candidate.id)}>儲存此候選覆核</button>
+              <CaseRegionRevisionEditor caseId={caseData.id} caseRevision={caseData.revision} kind="candidate" target={candidate}
+                onChanged={candidateChanged} disabled={busy} />
             </div>
           </article>;
         })}

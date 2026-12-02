@@ -1,0 +1,80 @@
+.fp-experiment,
+.fp-experiment-settings,
+.fp-experiment-job,
+.fp-experiment-history,
+.fp-experiment-result {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.fp-experiment :is(h3, p, figure, dl, dd) { margin: 0; }
+.fp-experiment :is(select, input[type="number"]) { min-width: 0; }
+.fp-experiment :is(.run-button, .fp-secondary-button) { justify-self: start; }
+
+.fp-experiment-fields,
+.fp-experiment-coordinates,
+.fp-experiment-artifacts,
+.fp-experiment-measurement {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+  align-items: start;
+  gap: 10px;
+}
+
+.fp-experiment-coordinates {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 90px), 1fr));
+}
+
+.fp-experiment label,
+.fp-experiment-output {
+  display: grid;
+  gap: 5px;
+}
+
+.fp-experiment .fp-experiment-confirmation {
+  display: flex;
+  gap: 7px;
+  align-items: baseline;
+}
+
+.fp-experiment-job,
+.fp-experiment-history {
+  border-top: 1px solid #e2e8f0;
+  padding-top: 12px;
+}
+
+.fp-experiment progress { width: 100%; max-width: 450px; }
+.fp-experiment-measurement dt { font-weight: 700; }
+.fp-experiment-measurement dd { overflow-wrap: anywhere; }
+
+.fp-experiment figure img {
+  display: block;
+  max-width: 100%;
+  max-height: 350px;
+  object-fit: contain;
+}
+
+.fp-experiment figure figcaption { margin-top: 5px; }
+
+.fp-experiment-target > div {
+  position: relative;
+  width: fit-content;
+  max-width: 100%;
+}
+
+.fp-experiment-target span {
+  position: absolute;
+  outline: 2px solid #ba2816;
+  outline-offset: -2px;
+  pointer-events: none;
+}
+
+.fp-experiment-variant {
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 9px;
+}
+
+.fp-experiment-variant > :not(summary) { margin-top: 8px; }
+.fp-experiment-variant summary { cursor: pointer; font-weight: 700; }

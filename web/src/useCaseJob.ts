@@ -16,12 +16,14 @@ const errorMessage = (reason: unknown) => reason instanceof Error ? reason.messa
 
 export function useCaseJob<Job extends CaseJob, Result, Retry>(
   caseId: string | undefined, operations: Operations<Job, Result, Retry>, onResult: (result: Result) => void,
+  { autoPublish = true }: { autoPublish?: boolean } = {},
 ) {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [jobId, setJobId] = useState("");
   const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
   const [loadedCase, setLoadedCase] = useState<string>();
+  const [publishing, setPublishing] = useState(false);
   const activeCase = useRef(caseId);
   activeCase.current = caseId;
   const receiveResult = useRef(onResult);
@@ -47,6 +49,11 @@ export function useCaseJob<Job extends CaseJob, Result, Retry>(
     update(next);
   }
 
+  function markPublished(id: string, result: Result) {
+    receiveResult.current(result);
+    setJobs((current) => current.map((row) => row.id === id ? operations.published(row, result) : row));
+  }
+
   useEffect(() => {
     let open = true;
     setLoadedCase(undefined);
@@ -65,15 +72,14 @@ export function useCaseJob<Job extends CaseJob, Result, Retry>(
   }, [caseId, operations]);
 
   useEffect(() => {
-    if (!caseId || !jobId || !state || resultId) return;
+    if (!caseId || !jobId || !state || resultId || (!autoPublish && state === "succeeded")) return;
     let open = true;
     let timer: ReturnType<typeof setTimeout>;
     const currentCase = caseId;
     async function publish() {
       const result = await operations.publish(currentCase, jobId);
       if (!open) return;
-      receiveResult.current(result);
-      setJobs((current) => current.map((row) => row.id === jobId ? operations.published(row, result) : row));
+      markPublished(jobId, result);
     }
     async function poll() {
       try {
@@ -83,7 +89,7 @@ export function useCaseJob<Job extends CaseJob, Result, Retry>(
         }
         const latest = await operations.read(currentCase, jobId);
         if (!open) return;
-        if (operations.resultId(latest)) {
+        if (autoPublish && operations.resultId(latest)) {
           // Another window saved the result. Read it through the same idempotent action.
           await publish();
           return;
@@ -96,7 +102,21 @@ export function useCaseJob<Job extends CaseJob, Result, Retry>(
     }
     if (state === "succeeded" || state === "queued" || state === "running") void poll();
     return () => { open = false; clearTimeout(timer); };
-  }, [caseId, jobId, state, resultId, refresh, operations]);
+  }, [caseId, jobId, state, resultId, refresh, operations, autoPublish]);
+
+  async function publish() {
+    if (!caseId || !job || state !== "succeeded" || resultId || publishing) return;
+    setError("");
+    setPublishing(true);
+    try {
+      const result = await operations.publish(caseId, job.id);
+      if (activeCase.current === caseId) markPublished(job.id, result);
+    } catch (reason) {
+      if (activeCase.current === caseId) setError(errorMessage(reason));
+    } finally {
+      setPublishing(false);
+    }
+  }
 
   async function change(action: "cancel" | "retry", retry?: Retry) {
     if (!caseId || !job) return;
@@ -122,5 +142,5 @@ export function useCaseJob<Job extends CaseJob, Result, Retry>(
     });
   }
 
-  return { jobs: visibleJobs, job, error, select, track, change, reload };
+  return { jobs: visibleJobs, job, error, publishing, publish, select, track, change, reload };
 }
