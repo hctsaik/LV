@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   type FalsePositiveCase,
@@ -89,7 +89,17 @@ function updateReviewDraft(
   };
 }
 
-export default function FalsePositiveCaseWorkspace() {
+export type FalsePositiveCaseLink = {
+  caseId: string;
+  sourceId?: string;
+  regionId?: string;
+  diagnostic?: boolean;
+};
+
+export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionChange }: {
+  initialLink: FalsePositiveCaseLink | null;
+  onSelectionChange: (selection: FalsePositiveCaseLink | null) => void;
+}) {
   const [cases, setCases] = useState<FalsePositiveCase[]>([]);
   const [selectedCase, setSelectedCase] = useState<FalsePositiveCase | null>(null);
   const [selectedSourceId, setSelectedSourceId] = useState("");
@@ -222,14 +232,45 @@ export default function FalsePositiveCaseWorkspace() {
     return response.items;
   }
 
+  const selectOpenedCase = useCallback((opened: FalsePositiveCase, link?: FalsePositiveCaseLink) => {
+    const linkedRegion = opened.items.find((item) => item.id === link?.regionId && !("withdrawn" in item && item.withdrawn));
+    const linkedSource = opened.sources.find((source) => source.id === link?.sourceId);
+    const regionSource = opened.sources.find((source) => source.id === linkedRegion?.source_id);
+    const selectedSource = link?.diagnostic ? regionSource ?? linkedSource : linkedSource ?? regionSource;
+    setSelectedCase(opened);
+    setSelectedSourceId(selectedSource?.id ?? opened.sources[0]?.id ?? "");
+    setSelectedRegionId(linkedRegion?.id ?? opened.items[0]?.id ?? "");
+    setRoiDrag(null);
+    setRoiDrawing(false);
+    setActiveSearchId(opened.searches[opened.searches.length - 1]?.id || "");
+    setReviewDrafts(Object.fromEntries(opened.items.map((item) => [item.id, updateReviewDraft({}, item)])));
+    setNotice(link?.diagnostic
+      ? "舊版連結指向外部 YOLO 歸因。目前已開啟案件供覆核，歸因工作區尚待移植。"
+      : `已讀回案件版本 ${opened.revision}。`);
+  }, []);
+
   useEffect(() => {
     let current = true;
     void api.falsePositiveCases()
       .then((response) => { if (current) setCases(response.items); })
       .catch((reason: unknown) => { if (current) setError(errorMessage(reason)); })
       .finally(() => { if (current) setLoading(false); });
+    if (initialLink) {
+      setBusy(true);
+      void api.falsePositiveCase(initialLink.caseId)
+        .then((opened) => { if (current) selectOpenedCase(opened, initialLink); })
+        .catch(() => { if (current) setError("無法從連結開啟案件。請從左側選擇已保存的案件。"); })
+        .finally(() => { if (current) setBusy(false); });
+    }
     return () => { current = false; };
-  }, []);
+  }, [initialLink, selectOpenedCase]);
+
+  const selectedCaseId = selectedCase?.id;
+  useEffect(() => {
+    if (selectedCaseId) {
+      onSelectionChange({ caseId: selectedCaseId, sourceId: selectedSourceId, regionId: selectedRegionId });
+    }
+  }, [onSelectionChange, selectedCaseId, selectedRegionId, selectedSourceId]);
 
   useEffect(() => {
     if (!selectedCase) return;
@@ -299,19 +340,7 @@ export default function FalsePositiveCaseWorkspace() {
     setError("");
     setNotice("");
     try {
-      const opened = await api.falsePositiveCase(caseId);
-      setSelectedCase(opened);
-      setSelectedSourceId(opened.sources[0]?.id || "");
-      setSelectedRegionId(opened.items[0]?.id || "");
-      setRoiDrag(null);
-      setRoiDrawing(false);
-      setActiveSearchId(opened.searches[opened.searches.length - 1]?.id || "");
-      setReviewDrafts(Object.fromEntries(opened.items.map((item) => [item.id, {
-        verdict: item.review.verdict,
-        reviewer: item.review.reviewer,
-        reason: item.review.reason,
-      }])));
-      setNotice(`已讀回案件版本 ${opened.revision}。`);
+      selectOpenedCase(await api.falsePositiveCase(caseId));
     } catch (reason) {
       setError(errorMessage(reason));
     } finally {
@@ -523,6 +552,7 @@ export default function FalsePositiveCaseWorkspace() {
   }
 
   function showNewCaseForm() {
+    onSelectionChange(null);
     setSelectedCase(null);
     setSelectedSourceId("");
     setSelectedRegionId("");
@@ -539,7 +569,7 @@ export default function FalsePositiveCaseWorkspace() {
         <div className="eyebrow">FALSE-POSITIVE CASES</div>
         <h1 id="fp-case-title">誤逮案件</h1>
         <p>保存外部報案來源，逐區域覆核並保留每次案件版本。</p>
-        <button type="button" className="fp-new-case-button" onClick={showNewCaseForm}>＋ 建立案件</button>
+        <button type="button" className="fp-new-case-button" disabled={busy} onClick={showNewCaseForm}>＋ 建立案件</button>
         <div className="fp-case-list-heading">案件列表 <span>{cases.length}</span></div>
         {loading ? <p className="fp-muted">載入案件…</p> : cases.length === 0 ? (
           <p className="fp-muted">尚無已保存案件。</p>

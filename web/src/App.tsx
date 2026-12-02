@@ -49,6 +49,7 @@ import VisualizeReviewTools from "./VisualizeReviewTools";
 import VisualizeLabelingAction from "./VisualizeLabelingAction";
 import SelectionGallery, { useSelectionGallery } from "./SelectionGallery";
 import { useUiLanguage } from "./UiLanguage";
+import type { FalsePositiveCaseLink } from "./FalsePositiveCaseWorkspace";
 import CurationJournal from "./CurationJournal";
 import WorkspaceNavigation, { isRunReview, RunReviewNavigation, type WorkerStatus, type Workspace } from "./WorkspaceNavigation";
 import { disagreementColor, disagreementColorscale, projectionAxis, splitSymbol, visibleDisagreementPairs, visualizeAxisTitles, visualizeClassPalette, visualizeSceneTitles } from "./visualizeChartPresentation";
@@ -71,6 +72,39 @@ const LazyAnomalyBankWorkspace = lazy(() => import("./AnomalyBankWorkspace"));
 const LazyFewshotSampleBankWorkspace = lazy(() => import("./FewshotSampleBankWorkspace"));
 const compactSetupQuery = "(max-width: 768px)";
 const retainedWorkspaces = new Set<Workspace>(["compare", "coverage", "groupdiff", "anomaly", "fewshot"]);
+
+function readInitialCaseLink(): FalsePositiveCaseLink | null {
+  const search = new URLSearchParams(window.location.search);
+  const readId = (key: string, pattern: RegExp) => {
+    const value = search.get(key);
+    return value && pattern.test(value) ? value : undefined;
+  };
+  const casePattern = /^case_[a-f0-9]{16}$/;
+  const regionPattern = /^i_[a-f0-9]{12}$/;
+  const diagnosticCase = readId("diagnostic_case", casePattern);
+  const caseId = diagnosticCase ?? readId("inv_case", casePattern);
+  if (!caseId) return null;
+  return {
+    caseId,
+    sourceId: readId("inv_source", /^s_[a-f0-9]{12}$/),
+    regionId: (diagnosticCase ? readId("diagnostic_item", regionPattern) : undefined)
+      ?? readId("inv_item", regionPattern),
+    diagnostic: Boolean(diagnosticCase),
+  };
+}
+
+function replaceCaseLocation(selection: FalsePositiveCaseLink | null) {
+  const url = new URL(window.location.href);
+  url.searchParams.delete("diagnostic_case");
+  url.searchParams.delete("diagnostic_item");
+  for (const [key, value] of [
+    ["inv_case", selection?.caseId], ["inv_source", selection?.sourceId], ["inv_item", selection?.regionId],
+  ] as const) {
+    if (value) url.searchParams.set(key, value);
+    else url.searchParams.delete(key);
+  }
+  if (url.href !== window.location.href) window.history.replaceState(window.history.state, "", url);
+}
 
 function traditionalRunWarning(warning: string) {
   return warning
@@ -584,7 +618,8 @@ export default function App() {
   const [classNamesDraft, setClassNamesDraft] = useState(savedSetup.classNames);
   const [classFile, setClassFile] = useState(savedSetup.classFile);
   const [predictionFolder, setPredictionFolder] = useState(savedSetup.predictionFolder);
-  const [activeTool, setActiveTool] = useState<Workspace>("visualize");
+  const [initialCaseLink, setInitialCaseLink] = useState(readInitialCaseLink);
+  const [activeTool, setActiveTool] = useState<Workspace>(initialCaseLink ? "false_positive" : "visualize");
   const [feedbackRequest, setFeedbackRequest] = useState(0);
   const [mountedWorkspaces, setMountedWorkspaces] = useState<Set<Workspace>>(() => new Set());
   const groupDiffScrollPosition = useRef(0);
@@ -1950,6 +1985,7 @@ export default function App() {
 
   function navigateTo(tool: Workspace, section?: "feedback") {
     if (activeTool === "groupdiff" && tool !== "groupdiff") groupDiffScrollPosition.current = window.scrollY;
+    if (activeTool === "false_positive" && tool !== activeTool) setInitialCaseLink(null);
     if (tool === "visualize" && activeTool !== tool && !window.matchMedia(compactSetupQuery).matches) setSetupOpen(true);
     if (section === "feedback") setFeedbackRequest((current) => current + 1);
     else setFeedbackRequest(0);
@@ -2407,7 +2443,9 @@ export default function App() {
           </section>
         </main>
       ) : activeTool === "false_positive" ? (
-        <Suspense fallback={<WorkspaceLoading title={t("False positive cases", "誤逮案件")} />}><LazyFalsePositiveCaseWorkspace /></Suspense>
+        <Suspense fallback={<WorkspaceLoading title={t("False positive cases", "誤逮案件")} />}>
+          <LazyFalsePositiveCaseWorkspace initialLink={initialCaseLink} onSelectionChange={replaceCaseLocation} />
+        </Suspense>
       ) : activeTool === "label_quality" && run && currentRunId ? (
         <Suspense fallback={<WorkspaceLoading title={t("Label quality", "標錯偵測／類別混淆")} />}>
           <LazyLabelQualityWorkspace
