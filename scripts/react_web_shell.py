@@ -63,6 +63,13 @@ from fp_case_store import FalsePositiveCaseStore, public_case
 from fp_external_models import ExternalModelRegistry, MAX_MODEL_BYTES
 from fp_external_runtime import Runtime as ExternalOnnxRuntime, compare_reference as compare_external_reference
 import react_detector_attribution as detector_attribution
+import react_detector_batch as detector_batch
+import react_detector_heatmap_region as detector_heatmap_region
+from explanation_summary import (
+    QUESTION_NEEDS, QUESTION_TYPES, build_explanation_summary, preservation_review,
+    record_preservation_review, render_summary_text, save_cohort_summary, snapshot_cohort, variant_hashes,
+    verified_item_review,
+)
 from fp_external_evaluation import export_training as export_fp_training
 from fp_external_evaluation import paired_evaluation as run_fp_paired_evaluation
 from fp_case_search import add_candidate as add_fp_search_candidate
@@ -514,6 +521,7 @@ class CreateFalsePositiveSearchRequest(BaseModel):
     limit: int = Field(default=300, ge=1, le=5000)
     top_k: int = Field(default=6, ge=1, le=100)
     include_history: bool = True
+    attribution_evidence_id: str | None = Field(default=None, pattern=r"^e_[a-f0-9]{12}$")
 
 
 class AddFalsePositiveSearchCandidateRequest(BaseModel):
@@ -582,6 +590,34 @@ class StartDetectorAttributionRequest(BaseModel):
 
 class SaveDetectorEvidenceRequest(BaseModel):
     expected_revision: int = Field(ge=1)
+
+
+class SetDetectorQuestionRequest(SaveDetectorEvidenceRequest):
+    question: Literal["class_score", "box_localization", "postprocessing", "machine_alarm"]
+
+
+class ReviewDetectorPerturbationsRequest(SaveDetectorEvidenceRequest):
+    verdict: Literal["uncertain", "preserved", "changed"]
+    reviewer: str = Field(max_length=256)
+    reason: str = Field(max_length=4000)
+    checked: bool
+
+
+class ChooseDetectorComparisonRegionRequest(SaveDetectorEvidenceRequest):
+    roi: list[float] | None = Field(default=None, min_length=4, max_length=4)
+
+
+class CreateDetectorBatchRequest(SaveDetectorEvidenceRequest):
+    item_ids: list[str] = Field(min_length=1, max_length=200)
+    fractions: list[float] = Field(min_length=3, max_length=3)
+
+
+class SetDetectorCohortRequest(SaveDetectorEvidenceRequest):
+    group_id: str = Field(max_length=256)
+    role: Literal["normal", "true_defect", "false_positive"]
+    reviewer: str = Field(max_length=256)
+    reason: str = Field(max_length=4000)
+    verified: bool
 
 
 class CreateAnomalyModelJobRequest(BaseModel):
@@ -1665,6 +1701,9 @@ def create_app(
             check_fp_revision(current, request.expected_revision)
             case_snapshot = copy.deepcopy(current)
         try:
+            association = detector_heatmap_region.validate_heatmap_search(
+                app.state.fp_case_store, case_snapshot, request.item_id, request.attribution_evidence_id,
+            )
             if app.state.case_search_model_provider is not None:
                 recipe, embed_fn = app.state.case_search_model_provider()
             else:
@@ -1689,6 +1728,7 @@ def create_app(
                 embed_fn=embed_fn,
                 recipe=recipe,
             )
+            detector_heatmap_region.record_heatmap_search(case_snapshot, result, association)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except Exception as exc:  # local weights/backend failures must not leak paths or traces
@@ -2116,8 +2156,9 @@ def create_app(
 
         manager = JobManager.get(
             app.state.fp_case_store.root,
-            {detector_attribution.TASK: "react_detector_attribution:work"},
-            runtime_selector=lambda _task, payload, _root: payload["runtime_id"],
+            {detector_attribution.TASK: "react_detector_attribution:work",
+             detector_batch.TASK: "react_detector_batch:schedule"},
+            runtime_selector=detector_batch.runtime_for_task,
         )
         app.state.detector_job_manager = manager
         return manager
@@ -2324,6 +2365,198 @@ def create_app(
             saved = save_fp_case(case) if changed else public_case(case)
         store.mark_published(job_id, case_id=case_id, evidence_id=evidence_id)
         return {"case": saved, "evidence_id": evidence_id}
+
+    def detector_assessment(case, result):
+        question = case.get("explanation_question", {}).get("type", "class_score")
+        if question not in QUESTION_TYPES:
+            question = "class_score"
+        saved = next((row for row in case.get("attributions", []) if row["id"] == result["id"]), None)
+        response = {"case_revision": case["revision"], "question": question,
+                    "questions": [{"value": value, "label": label, "needs": QUESTION_NEEDS.get(value)}
+                                  for value, label in QUESTION_TYPES.items()],
+                    "saved_evidence_id": saved.get("evidence_id") if saved else None,
+                    "variant_sha256": variant_hashes(saved) if saved else [],
+                    "review": preservation_review(case, saved) if saved else None,
+                    "summary_text": None, "observations": []}
+        if saved and saved.get("evidence_id"):
+            summary = build_explanation_summary(case, [saved["evidence_id"]], attribution_id=saved["id"])
+            response.update(summary_text=render_summary_text(summary), status=summary["status"],
+                            observations=[row for row in summary["observations"] if row.get("kind") == "variant"])
+        return response
+
+    @app.get(detector_path + "/jobs/{job_id}/assessment")
+    def get_detector_assessment(case_id: str, item_id: str, job_id: str) -> dict:
+        store, job = load_detector_job(case_id, item_id, job_id)
+        result = detector_job_result(store, job)
+        with app.state.fp_case_lock:
+            return detector_assessment(get_fp_case(case_id), result)
+
+    @app.patch(detector_path + "/jobs/{job_id}/assessment/question")
+    def set_detector_question(case_id: str, item_id: str, job_id: str, request: SetDetectorQuestionRequest) -> dict:
+        store, job = load_detector_job(case_id, item_id, job_id)
+        result = detector_job_result(store, job)
+        with app.state.fp_case_lock:
+            case = get_fp_case(case_id)
+            check_fp_revision(case, request.expected_revision)
+            if case.get("explanation_question", {}).get("type", "class_score") != request.question:
+                case["explanation_question"] = {"type": request.question}
+                case = save_fp_case(case)
+            return detector_assessment(case, result)
+
+    @app.post(detector_path + "/jobs/{job_id}/assessment/preservation", status_code=201)
+    def review_detector_perturbations(case_id: str, item_id: str, job_id: str,
+                                      request: ReviewDetectorPerturbationsRequest) -> dict:
+        if not request.checked:
+            raise HTTPException(status_code=422, detail="請先核對全部修改圖再保存確認。")
+        store, job = load_detector_job(case_id, item_id, job_id)
+        result = detector_job_result(store, job)
+        with app.state.fp_case_lock:
+            case = get_fp_case(case_id)
+            check_fp_revision(case, request.expected_revision)
+            saved = next((row for row in case.get("attributions", []) if row["id"] == result["id"]), None)
+            if saved is None:
+                raise HTTPException(status_code=422, detail="需要先保存分析為案件證據。")
+            hashes = set(variant_hashes(saved))
+            if not hashes or hashes != set(variant_hashes(result)) or saved.get("target_identity") != result.get("target_identity"):
+                raise HTTPException(status_code=409, detail="保存的歸因結果缺少一致的修改圖指紋。")
+            verified = set()
+            for row in result["faithfulness"]["rows"]:
+                if row.get("modified_image"):
+                    data = read_detector_artifact(store, job, result, row["modified_image"])
+                    sha = hashlib.sha256(data).hexdigest()
+                    if sha != row.get("modified_sha256"):
+                        raise HTTPException(status_code=409, detail="修改圖內容與原分析指紋不符。")
+                    verified.add(sha)
+            if verified != hashes:
+                raise HTTPException(status_code=409, detail="部分修改圖資產缺失，請重新分析。")
+            try:
+                record_preservation_review(case, saved["id"], verdict=request.verdict,
+                                           reviewer=request.reviewer, reason=request.reason)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            return detector_assessment(save_fp_case(case), result)
+
+    @app.post(detector_path + "/jobs/{job_id}/comparison-region")
+    def prepare_detector_comparison_region(case_id: str, item_id: str, job_id: str,
+                                           request: ChooseDetectorComparisonRegionRequest) -> dict:
+        store, job = load_detector_job(case_id, item_id, job_id)
+        result = detector_job_result(store, job, verify_all=True)
+        overlay = read_detector_artifact(store, job, result, "overlay.png")
+        with app.state.fp_case_lock:
+            case = get_fp_case(case_id)
+            check_fp_revision(case, request.expected_revision)
+            try:
+                comparison, changed = detector_heatmap_region.prepare_heatmap_comparison(
+                    app.state.fp_case_store, case, item_id, job_id, result,
+                    hashlib.sha256(overlay).hexdigest(), request.roi,
+                )
+            except (KeyError, ValueError) as exc:
+                raise HTTPException(status_code=409, detail=exc.args[0]) from exc
+            saved = save_fp_case(case) if changed else public_case(case)
+        store.mark_published(job_id, case_id=case_id, evidence_id=comparison["attribution_evidence_id"])
+        return {"case": saved, **comparison}
+
+    @app.patch(detector_path + "/cohort")
+    def update_detector_cohort(case_id: str, item_id: str, request: SetDetectorCohortRequest) -> dict:
+        with app.state.fp_case_lock:
+            case, item, _, _, detection = case_detector_target(case_id, item_id)
+            check_fp_revision(case, request.expected_revision)
+            if detection is None:
+                raise HTTPException(status_code=422, detail="請選擇實際的模型偵測框再核對群組。")
+            metadata = {key: getattr(request, key).strip() for key in ("group_id", "reviewer", "reason")}
+            if request.verified:
+                review = verified_item_review(case, item)
+                expected = "defect" if request.role == "true_defect" else "normal"
+                if not review or review["details"]["verdict"] != expected:
+                    raise HTTPException(status_code=422, detail="請先完成人工區域覆核，並確認樣本角色與正常／瑕疵判讀一致。")
+                if not all(metadata.values()):
+                    raise HTTPException(status_code=422, detail="核實資料需要群組、覆核者與依據。")
+            item["cohort"] = snapshot_cohort(case, item, metadata={**metadata, "verified": request.verified, "role": request.role})
+            saved = save_fp_case(case)
+            return {"case_revision": saved["revision"], "cohort": item["cohort"]}
+
+    batch_detector_path = "/api/v1/fp-cases/{case_id}/detector-attribution/batches"
+
+    def detector_batch_view(case, store, job, *, verify_all=False):
+        view = detector_batch.view(store, job, verify_all=verify_all)
+        evidence = next((row for row in case["evidence"] if row["role"] == "cohort_summary"
+                         and row.get("details", row).get("job_id") == job["id"]), None)
+        if evidence:
+            view["published_evidence_id"] = evidence["id"]
+        return view
+
+    def load_detector_batch(store, case_id, batch_id):
+        try:
+            return detector_batch.load_batch(store, case_id, batch_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail="找不到此案件的批次歸因工作。") from exc
+
+    @app.get(batch_detector_path)
+    def list_detector_batches(case_id: str) -> dict:
+        case = get_fp_case(case_id)
+        store = detector_manager().store
+        return {"case_revision": case["revision"], "targets": detector_batch.targets(case, app.state.external_model_registry),
+                "batches": [detector_batch_view(case, store, job) for job in detector_batch.list_batches(store, case_id)]}
+
+    @app.post(batch_detector_path, status_code=202)
+    def start_detector_batch(case_id: str, request: CreateDetectorBatchRequest) -> dict:
+        manager = detector_manager()
+        with app.state.fp_case_lock:
+            case = get_fp_case(case_id)
+            check_fp_revision(case, request.expected_revision)
+            try:
+                job = detector_batch.submit(manager, case, app.state.external_model_registry, request.item_ids, request.fractions)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return detector_batch_view(case, manager.store, job)
+
+    @app.get(batch_detector_path + "/{batch_id}")
+    def get_detector_batch(case_id: str, batch_id: str) -> dict:
+        case = get_fp_case(case_id)
+        store = detector_manager().store
+        return detector_batch_view(case, store, load_detector_batch(store, case_id, batch_id))
+
+    @app.post(batch_detector_path + "/{batch_id}/cancel")
+    def cancel_detector_batch(case_id: str, batch_id: str) -> dict:
+        case = get_fp_case(case_id)
+        manager = detector_manager()
+        job = load_detector_batch(manager.store, case_id, batch_id)
+        try:
+            job = detector_batch.cancel(manager, job)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return detector_batch_view(case, manager.store, job)
+
+    @app.post(batch_detector_path + "/{batch_id}/retry", status_code=202)
+    def retry_detector_batch(case_id: str, batch_id: str) -> dict:
+        manager = detector_manager()
+        job = load_detector_batch(manager.store, case_id, batch_id)
+        with app.state.fp_case_lock:
+            case = get_fp_case(case_id)
+            try:
+                job = detector_batch.retry(manager, job, case)
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return detector_batch_view(case, manager.store, job)
+
+    @app.post(batch_detector_path + "/{batch_id}/evidence")
+    def publish_detector_batch(case_id: str, batch_id: str, request: SaveDetectorEvidenceRequest) -> dict:
+        store = detector_manager().store
+        job = load_detector_batch(store, case_id, batch_id)
+        if job["state"] != "succeeded":
+            raise HTTPException(status_code=409, detail="尚未完成批次排程。")
+        with app.state.fp_case_lock:
+            case = get_fp_case(case_id)
+            check_fp_revision(case, request.expected_revision)
+        view = detector_batch_view(case, store, job, verify_all=True)
+        with app.state.fp_case_lock:
+            case = get_fp_case(case_id)
+            check_fp_revision(case, request.expected_revision)
+            before = len(case["evidence"])
+            evidence_id = save_cohort_summary(case, batch_id, view["cohort_summary"])
+            saved = save_fp_case(case) if len(case["evidence"]) != before else public_case(case)
+        store.mark_published(batch_id, case_id=case_id, evidence_id=evidence_id)
+        return {"case_revision": saved["revision"], "evidence_id": evidence_id, "case": saved}
 
     @app.post("/api/v1/fp-cases/{case_id}/evaluations", status_code=201)
     def evaluate_fp_case_models(

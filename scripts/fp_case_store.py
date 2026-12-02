@@ -326,6 +326,9 @@ class FalsePositiveCaseStore:
             "at": utc_now(),
             "item_id": item_id,
             "verdict": verdict,
+            "roi": list(item["roi"]),
+            "reviewer": reviewer,
+            "reason": reason,
         })
         return item
 

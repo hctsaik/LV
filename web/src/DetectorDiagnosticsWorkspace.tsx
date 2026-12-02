@@ -6,6 +6,8 @@ import {
   type DetectorAttributionSettings,
 } from "./api";
 import { useUiLanguage } from "./UiLanguage";
+import DetectorAttributionAssessment from "./DetectorAttributionAssessment";
+import DetectorHeatmapRegion, { type HeatmapRoi } from "./DetectorHeatmapRegion";
 
 export type DetectorCaseSection = "comparison" | "models";
 
@@ -44,7 +46,7 @@ type AttributionResult = {
 type DiagnosticsProps = {
   caseId: string;
   regionId?: string;
-  onReturn: (sourceId?: string, section?: DetectorCaseSection) => void;
+  onReturn: (sourceId?: string, section?: DetectorCaseSection, comparison?: { itemId: string; evidenceId: string }) => void;
 };
 
 const fractionPresets = { standard: [0.1, 0.25, 0.5], small: [0.02, 0.05, 0.1] };
@@ -351,6 +353,19 @@ export default function DetectorDiagnosticsWorkspace({ caseId, regionId, onRetur
     }
   }
 
+  async function compareHeatmapRegion(roi: HeatmapRoi | null) {
+    if (!context || !regionId || !job) return;
+    setBusy(true);
+    try {
+      const selected = await api.prepareDetectorComparisonRegion(caseId, regionId, job.id, {
+        expected_revision: context.case_revision, roi,
+      });
+      onReturn(selected.source_id, "comparison", { itemId: selected.item_id, evidenceId: selected.attribution_evidence_id });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const jobLabels: Record<DetectorAttributionJob["state"], string> = {
     queued: t("Queued", "等待執行"), running: t("Running", "執行中"), succeeded: t("Completed", "已完成"),
     failed: t("Failed", "失敗"), cancelled: t("Cancelled", "已取消"), interrupted: t("Interrupted", "已中斷"),
@@ -443,8 +458,16 @@ export default function DetectorDiagnosticsWorkspace({ caseId, regionId, onRetur
             {jobReadFailed && <p role="alert">{t("Could not update the job state.", "無法更新分析進度。")} <button type="button" className="secondary-action" onClick={() => { setJobReadFailed(false); setPollAttempt((value) => value + 1); }}>{t("Retry status", "重試讀取進度")}</button></p>}
             {(job.state === "failed" || job.state === "interrupted" || job.state === "cancelled") && <button type="button" className="secondary-action" disabled={busy} onClick={() => void updateJob("retry")}>{t("Retry this job", "重試這項工作")}</button>}
           </section>}
-          {job?.state === "succeeded" && job.result && regionId && <AttributionEvidence key={job.id} caseId={caseId} regionId={regionId} job={job}
-            historical={historical} saving={busy} onSave={() => void saveEvidence()} />}
+          {job?.state === "succeeded" && job.result && regionId && <div key={job.id}>
+            <AttributionEvidence caseId={caseId} regionId={regionId} job={job}
+              historical={historical} saving={busy} onSave={() => void saveEvidence()} />
+            <DetectorAttributionAssessment caseId={caseId} regionId={regionId} jobId={job.id}
+              caseRevision={context.case_revision}
+              onRevision={(revision) => setContext((state) => state && { ...state, case_revision: revision })} />
+            {source && (job.result as AttributionResult).asset_names?.includes("overlay.png") &&
+              <DetectorHeatmapRegion imageUrl={api.detectorAttributionArtifactUrl(caseId, regionId, job.id, "overlay.png")}
+                sourceSize={source.size} disabled={busy} onCompare={compareHeatmapRegion} />}
+          </div>}
         </>}
       </>}
     </section>

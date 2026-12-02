@@ -26,7 +26,7 @@ RUNTIME = "legacy-8.3.203"
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def make_yolov8_checkpoint(directory: Path) -> Path:
+def make_yolov8_checkpoint(directory: Path, *, seed: int = 34) -> Path:
     if not probe_yolo_runtime(RUNTIME)["installed"]:
         pytest.skip("the fixed YOLOv8 worker needs compatible Ultralytics 8.3.203 and Torch 2.6.0")
     directory.mkdir(parents=True, exist_ok=True)
@@ -38,12 +38,12 @@ import sys
 import torch
 from ultralytics.nn.tasks import DetectionModel
 torch.set_num_threads(1)
-torch.manual_seed(34)
+torch.manual_seed(int(sys.argv[2]))
 model = DetectionModel('yolov8n.yaml', ch=3, nc=2, verbose=False)
 model.names = {0: 'scratch', 1: 'dent'}
 torch.save({'model': model.eval()}, sys.argv[1])
 """
-    subprocess.run([str(interpreter), "-Bs", "-c", create_model, str(checkpoint)],
+    subprocess.run([str(interpreter), "-Bs", "-c", create_model, str(checkpoint), str(seed)],
                    cwd=directory, env=env, check=True, capture_output=True, text=True, timeout=40)
     return checkpoint
 

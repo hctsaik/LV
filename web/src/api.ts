@@ -1430,6 +1430,7 @@ export type FalsePositiveRegion = {
   label: string;
   score: number | null;
   prediction_id: string;
+  external_target?: { run_id: string; output_index: number; class: string };
   origin: string;
   withdrawn?: boolean;
   review: {
@@ -1630,6 +1631,21 @@ export type DetectorAttributionContext = {
   jobs: DetectorAttributionJob[];
 };
 
+export type DetectorQuestion = "class_score" | "box_localization" | "postprocessing" | "machine_alarm";
+export type DetectorPreservationVerdict = "uncertain" | "preserved" | "changed";
+
+export type DetectorAssessment = {
+  case_revision: number;
+  question: DetectorQuestion;
+  questions: { value: DetectorQuestion; label: string; needs?: string | null }[];
+  saved_evidence_id: string | null;
+  variant_sha256: string[];
+  review: { status: DetectorPreservationVerdict | "unconfirmed"; reviewer: string; evidence_id: string | null } | null;
+  summary_text: string | null;
+  status?: "supports" | "opposes" | "unstable" | "inconclusive";
+  observations: { text: string; evidence_ids: string[]; modified_sha256: string | null }[];
+};
+
 export type FalsePositiveEvaluation = {
   id: string;
   at: string;
@@ -1733,7 +1749,7 @@ function detectorAttributionPath(caseId: string, itemId: string, jobId?: string)
   return jobId ? `${region}/jobs/${encodeURIComponent(jobId)}` : region;
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const base = window.NATIVEAPP_LOCAL_API || "";
   const response = await fetch(base + path, {
     ...init,
@@ -2755,6 +2771,25 @@ export const api = {
       + "/artifacts/" + encodeURIComponent(fileName) + (opacity === undefined ? "" : `?opacity=${opacity}`),
   detectorAttributionEvidenceZipUrl: (caseId: string, itemId: string, jobId: string) =>
     (window.NATIVEAPP_LOCAL_API || "") + detectorAttributionPath(caseId, itemId, jobId) + "/evidence.zip",
+  detectorAssessment: (caseId: string, itemId: string, jobId: string) =>
+    request<DetectorAssessment>(detectorAttributionPath(caseId, itemId, jobId) + "/assessment"),
+  setDetectorQuestion: (caseId: string, itemId: string, jobId: string, input: {
+    expected_revision: number; question: DetectorQuestion;
+  }) => request<DetectorAssessment>(detectorAttributionPath(caseId, itemId, jobId) + "/assessment/question", {
+    method: "PATCH", body: JSON.stringify(input),
+  }),
+  reviewDetectorPerturbations: (caseId: string, itemId: string, jobId: string, input: {
+    expected_revision: number; verdict: DetectorPreservationVerdict; reviewer: string; reason: string; checked: boolean;
+  }) => request<DetectorAssessment>(detectorAttributionPath(caseId, itemId, jobId) + "/assessment/preservation", {
+    method: "POST", body: JSON.stringify(input),
+  }),
+  prepareDetectorComparisonRegion: (caseId: string, itemId: string, jobId: string, input: {
+    expected_revision: number; roi: [number, number, number, number] | null;
+  }) => request<{ case: FalsePositiveCase; item_id: string; source_id: string;
+                   attribution_evidence_id: string; region_evidence_id: string | null }>(
+    detectorAttributionPath(caseId, itemId, jobId) + "/comparison-region", {
+      method: "POST", body: JSON.stringify(input),
+    }),
   externalModelInputPreviewUrl: (caseId: string, runId: string) =>
     (window.NATIVEAPP_LOCAL_API || "") + "/api/v1/fp-cases/" + encodeURIComponent(caseId)
       + "/external-runs/" + encodeURIComponent(runId) + "/input-preview.png",
@@ -2864,6 +2899,7 @@ export const api = {
     limit: number;
     top_k: number;
     include_history: boolean;
+    attribution_evidence_id?: string;
   }) => request<{ case: FalsePositiveCase; search_id: string }>(
     "/api/v1/fp-cases/" + encodeURIComponent(caseId) + "/searches", {
       method: "POST",

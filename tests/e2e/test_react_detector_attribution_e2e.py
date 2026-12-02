@@ -7,6 +7,7 @@ import zipfile
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import numpy as np
 import pytest
 
 from fp_case_store import FalsePositiveCaseStore
@@ -36,8 +37,18 @@ def test_real_external_detector_attribution_selects_target_and_saves_evidence(tm
     store = FalsePositiveCaseStore()
     source = store.ingest(source_bytes, "工站原圖.png", "original")
     case = store.create(source, "外部偵測框歸因")
+    references = tmp_path / "normal-references"
+    references.mkdir()
+    (references / "reference.png").write_bytes(png_bytes(size=(72, 48)))
 
-    server, thread, url = _start_api(create_app(model_catalog=lambda: []))
+    def embed(image):
+        return np.asarray(image.convert("RGB"), dtype=np.float32).mean(axis=(0, 1))
+
+    server, thread, url = _start_api(create_app(
+        model_catalog=lambda: [], case_search_model_provider=lambda: (
+            {"model": "fixture-appearance", "checkpoint_sha256": "1" * 64}, embed,
+        ),
+    ))
     try:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True)
@@ -133,10 +144,55 @@ def test_real_external_detector_attribution_selects_target_and_saves_evidence(tm
             assert any(row["id"] == evidence_id for row in store.load(case["id"])["evidence"])
             page.reload()
             expect(diagnostics.get_by_text("已保存為案件證據", exact=False)).to_contain_text(evidence_id)
+            diagnostics_url = page.url
             diagnostics.get_by_role("button", name="LV 輔助對照").click()
             diagnostics.get_by_role("button", name="以此區域找對照").click()
             expect(page.get_by_role("heading", name="找對照", exact=True)).to_be_visible()
             expect(page.get_by_test_id(f"fp-region-tab-{link['item_id']}")).to_have_attribute("aria-current", "step")
+
+            page.goto(diagnostics_url)
+            heatmap = diagnostics.get_by_test_id("detector-heatmap-comparison")
+            heatmap.get_by_text("圈選熱圖中的可疑區域找對照", exact=True).click()
+            stage = heatmap.get_by_test_id("detector-heatmap-roi-stage")
+            stage.scroll_into_view_if_needed()
+            expect(heatmap.get_by_role("spinbutton", name="ROI x1")).to_be_enabled()
+            bounds = stage.bounding_box()
+            assert bounds and bounds["width"] / bounds["height"] == pytest.approx(2.0, abs=0.02)
+            coordinates = [0.19, 0.23, 0.44, 0.64]
+            page.mouse.move(bounds["x"] + coordinates[0] * bounds["width"], bounds["y"] + coordinates[1] * bounds["height"])
+            page.mouse.down()
+            page.mouse.move(bounds["x"] + coordinates[2] * bounds["width"], bounds["y"] + coordinates[3] * bounds["height"], steps=8)
+            page.mouse.up()
+            expect(heatmap.get_by_test_id("detector-heatmap-roi-outline")).to_be_visible()
+            drawn = [float(heatmap.get_by_role("spinbutton", name=f"ROI {axis}").input_value())
+                     for axis in ("x1", "y1", "x2", "y2")]
+            assert drawn == pytest.approx(coordinates, abs=0.004)
+            assert len(store.load(case["id"])["items"]) == 1
+            with page.expect_response(re.compile(r"/detector-attribution/jobs/.+/comparison-region$")) as preparing:
+                heatmap.get_by_role("button", name="從此區域找同類案例").click()
+            assert preparing.value.ok, preparing.value.text()
+            prepared = preparing.value.json()
+            assert prepared["item_id"] != link["item_id"] and prepared["attribution_evidence_id"] == evidence_id
+            expect(page.get_by_role("combobox", name="搜尋起點區域")).to_have_value(prepared["item_id"])
+            expect(page.get_by_test_id("fp-search-heatmap-context")).to_contain_text(evidence_id)
+            opened_case = store.load(case["id"])
+            assert opened_case["searches"] == []
+            assert opened_case["items"][0]["roi"] == target["box"]
+            assert opened_case["items"][1]["roi"] == drawn and opened_case["items"][1]["origin"] == "cam_region"
+            page.get_by_role("textbox", name="正常對照資料夾（可留空）").fill(str(references))
+            with page.expect_response(re.compile(r"/fp-cases/[^/]+/searches$")) as searching:
+                page.get_by_role("button", name="找對照案例").click()
+            assert searching.value.ok, searching.value.text()
+            finished = store.load(case["id"])
+            search = next(row for row in finished["searches"] if row["id"] == searching.value.json()["search_id"])
+            assert search["query_item_id"] == prepared["item_id"] and search["query_roi"] == drawn
+            assert search["query_sha256"] == source_sha and search["attribution_evidence_id"] == evidence_id
+            assert search["region_evidence_id"] == prepared["region_evidence_id"]
+            candidates = [row for row in finished["evidence"] if row.get("search_id") == search["id"]]
+            assert candidates and all(row["attribution_evidence_id"] == evidence_id for row in candidates)
+            page.reload()
+            expect(page.get_by_role("combobox", name="搜尋起點區域")).to_have_value(prepared["item_id"])
+            expect(page.get_by_test_id("fp-search-saved-heatmap-context")).to_contain_text(evidence_id)
             assert len(post_jobs) == 1
             browser.close()
     finally:

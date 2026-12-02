@@ -2011,10 +2011,11 @@ export default function App() {
     window.scrollTo(0, 0);
   }
 
-  function returnToDetectorCase(sourceId?: string, caseSection?: DetectorCaseSection) {
+  function returnToDetectorCase(sourceId?: string, caseSection?: DetectorCaseSection,
+                                comparison?: { itemId: string; evidenceId: string }) {
     if (!detectorCaseLink) return;
-    const { caseId, regionId } = detectorCaseLink;
-    const link = { caseId, regionId, sourceId: sourceId ?? detectorCaseLink.sourceId, caseSection };
+    const link = { caseId: detectorCaseLink.caseId, regionId: comparison?.itemId ?? detectorCaseLink.regionId,
+      sourceId: sourceId ?? detectorCaseLink.sourceId, caseSection, attributionEvidenceId: comparison?.evidenceId };
     replaceCaseLocation(link);
     setInitialCaseLink(link);
     setDetectorCaseLink(null);

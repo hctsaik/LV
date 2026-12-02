@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import DetectorAttributionBatch from "./DetectorAttributionBatch";
 import {
   api,
   type FalsePositiveCase,
@@ -96,6 +97,7 @@ export type FalsePositiveCaseLink = {
   regionId?: string;
   diagnostic?: boolean;
   caseSection?: DetectorCaseSection;
+  attributionEvidenceId?: string;
 };
 
 export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionChange, onOpenDetectorDiagnostics }: {
@@ -103,6 +105,7 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
   onSelectionChange: (selection: FalsePositiveCaseLink | null) => void;
   onOpenDetectorDiagnostics: (target: FalsePositiveCaseLink) => void;
 }) {
+  const [openBatchCase, setOpenBatchCase] = useState("");
   const [cases, setCases] = useState<FalsePositiveCase[]>([]);
   const [selectedCase, setSelectedCase] = useState<FalsePositiveCase | null>(null);
   const [selectedSourceId, setSelectedSourceId] = useState("");
@@ -141,6 +144,10 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
   );
   const selectedRegionIndex = selectedCase?.items.findIndex((item) => item.id === selectedRegionId) ?? -1;
   const selectedRegion = selectedRegionIndex >= 0 ? selectedCase?.items[selectedRegionIndex] || null : null;
+  const searchRegions = selectedCase?.items.filter((item) => !("withdrawn" in item && item.withdrawn)) ?? [];
+  const searchRegion = searchRegions.find((item) => item.id === selectedRegionId);
+  const searchAttribution = initialLink?.caseId === selectedCase?.id && initialLink?.regionId === searchRegion?.id
+    ? initialLink?.attributionEvidenceId : undefined;
   const previewRegion = selectedRegion && selectedSource?.id === selectedRegion.source_id
     ? selectedRegion
     : null;
@@ -512,7 +519,7 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
 
   async function findComparison(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!selectedCase || !selectedRegion) {
+    if (!selectedCase || !searchRegion) {
       setError("先加入或選取一個爭議區域，再找對照。");
       return;
     }
@@ -522,7 +529,8 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
     try {
       const response = await api.searchFalsePositiveCase(selectedCase.id, {
         expected_revision: selectedCase.revision,
-        item_id: selectedRegion.id,
+        item_id: searchRegion.id,
+        attribution_evidence_id: searchAttribution,
         normal_folder: normalFolder,
         defect_folder: defectFolder,
         candidate_scope: candidateScope,
@@ -797,7 +805,7 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
                   </div>
                   {selectedRegion && selectedReviewDraft && <section className="fp-review-detail" data-testid={`fp-region-review-${selectedRegionIndex}`}>
                     <div className="fp-review-heading">
-                      <div><strong>區域 {selectedRegionIndex + 1} · {selectedRegion.label || "未命名"}</strong><small>{selectedRegion.origin === "yolo_prediction_file" ? "外部 YOLO 預測" : "手動建立"}</small></div>
+                      <div><strong>區域 {selectedRegionIndex + 1} · {selectedRegion.label || "未命名"}</strong><small>{selectedRegion.origin === "cam_region" ? "熱圖圈選" : selectedRegion.origin === "yolo_prediction_file" ? "外部 YOLO 預測" : "手動建立"}</small></div>
                       <span>{selectedRegion.score === null ? "分數未知" : `分數 ${selectedRegion.score}`}</span>
                     </div>
                     <dl className="fp-region-metadata">
@@ -849,6 +857,19 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
                 onOpenDetectorDiagnostics={(target) => onOpenDetectorDiagnostics({ caseId: selectedCase.id, ...target })}
               />
             </div>
+            {selectedCase.items.some((item) => item.external_target) && <details className="fp-card" key={`batch-${selectedCase.id}`}
+              onToggle={(event) => setOpenBatchCase(event.currentTarget.open ? selectedCase.id : "")}>
+              <summary>批次檢查已選模型框</summary>
+              {openBatchCase === selectedCase.id && <DetectorAttributionBatch caseId={selectedCase.id}
+                initialRegionId={selectedRegion?.id}
+                onCaseRevision={(revision) => {
+                  if (revision <= selectedCase.revision) return;
+                  void api.falsePositiveCase(selectedCase.id).then((next) => {
+                    setSelectedCase((current) => current?.id === next.id && current.revision < next.revision ? next : current);
+                    void refreshCases();
+                  }).catch((reason: unknown) => setError(errorMessage(reason)));
+                }} />}
+            </details>}
             <FalsePositiveEvaluationTraining
               key={"evaluation-training-" + selectedCase.id}
               caseData={selectedCase}
@@ -863,7 +884,20 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
                 <span>{selectedCase.searches.length} 筆搜尋</span>
               </div>
               <p className="fp-boundary-note">按下「找對照案例」才載入本機 DINOv2-small 並計算；不會自動執行推論或訓練分類 head。LV cosine 相似度是外觀線索，不是外部模型信心或原因。</p>
+              {searchAttribution && <p role="status" data-testid="fp-search-heatmap-context">搜尋起點連結熱圖證據 <code>{searchAttribution}</code></p>}
               <form className="fp-search-form" onSubmit={(event) => void findComparison(event)}>
+                <label>搜尋起點區域
+                  <select aria-label="搜尋起點區域" disabled={busy || searchRegions.length === 0} value={searchRegion?.id ?? ""}
+                    onChange={(event) => {
+                      const item = searchRegions.find((region) => region.id === event.target.value);
+                      if (!item) return;
+                      setSelectedRegionId(item.id);
+                      setSelectedSourceId(item.source_id);
+                    }}>
+                    {!searchRegion && <option value="" disabled>請選擇案件區域</option>}
+                    {searchRegions.map((item) => <option key={item.id} value={item.id}>{item.label || "未命名"} · {item.id}</option>)}
+                  </select>
+                </label>
                 <label>正常對照資料夾（可留空）
                   <input aria-label="正常對照資料夾（可留空）" value={normalFolder} onChange={(event) => setNormalFolder(event.target.value)} placeholder="本機資料夾路徑" maxLength={4096} />
                 </label>
@@ -886,7 +920,7 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
                   <input type="checkbox" aria-label="包含已覆核歷史案件" checked={includeHistory} onChange={(event) => setIncludeHistory(event.target.checked)} />
                   <span>包含已覆核歷史案件</span>
                 </label>
-                <button type="submit" className="run-button fp-search-run" data-testid="fp-run-search" disabled={busy || !selectedRegion}>
+                <button type="submit" className="run-button fp-search-run" data-testid="fp-run-search" disabled={busy || !searchRegion}>
                   {busy ? "正在搜尋…" : "找對照案例"}
                 </button>
               </form>
@@ -905,6 +939,9 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
                   <div>
                     <strong>搜尋起點：{activeSearchSource?.name || activeSearch.query_item_id}</strong>
                     <span>ROI {activeSearch.query_roi.map((value) => value.toFixed(3)).join(", ")}</span>
+                    {"attribution_evidence_id" in activeSearch && typeof activeSearch.attribution_evidence_id === "string" && <small data-testid="fp-search-saved-heatmap-context">
+                      來源熱圖證據 <code>{activeSearch.attribution_evidence_id}</code>
+                    </small>}
                     <small>{activeSearchSource?.kind === "screenshot" ? "來源為截圖；外部模型原始輸入與判定尚未重現。" : "外部模型判定未重播。"}</small>
                   </div>
                   <div>
