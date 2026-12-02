@@ -251,6 +251,7 @@ export type FewshotMonitorQueueItem = {
 
 export type FewshotMonitorStatus = {
   monitor_workspace_id: string;
+  k: number;
   last_run: {
     run_id?: string;
     at?: number;
@@ -266,6 +267,14 @@ export type FewshotMonitorStatus = {
   queue_len: number;
   locked: boolean;
   items: FewshotMonitorQueueItem[];
+};
+
+type FewshotMonitorLocation = {
+  sample_bank_id: string;
+  target_folders: string[];
+  folder_grant_ids?: Array<string | null>;
+  workspace_dir?: string;
+  workspace_folder_grant_id?: string | null;
 };
 
 export type FewshotMonitorJob = Omit<FewshotSampleBankJob, "result"> & {
@@ -1275,6 +1284,12 @@ export type CurationSubsetExport = {
   corrupt: number;
   warnings: number;
   errors: number;
+  issues: {
+    severity: "error" | "warning" | "unresolved" | "corrupt" | "skipped";
+    code: string;
+    filename?: string;
+    line?: number;
+  }[];
   annotations_preserved: number;
   partial: boolean;
   training_warning: string;
@@ -1638,12 +1653,12 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
-async function requestLabelingHandoff<T>(path: string, input: object): Promise<T> {
+async function requestLabelingHandoff<T extends { handoff_id: string }>(path: string, input: object): Promise<T> {
   const result = await request<T>(path, { method: "POST", body: JSON.stringify(input) });
   // The portal handles this existing command when LV is hosted inside it.
   if (window.top && window.top !== window) {
     window.top.postMessage({ source: "cim-platform", type: "OPEN_TOOL",
-      payload: { toolId: "sheet-annotation" }, timestamp: new Date().toISOString() }, "*");
+      payload: { toolId: "sheet-annotation", handoffId: result.handoff_id }, timestamp: new Date().toISOString() }, "*");
   }
   return result;
 }
@@ -1781,17 +1796,13 @@ export const api = {
     method: "POST",
     body: JSON.stringify(input),
   }),
-  createFewshotMonitorWorkspace: (input: {
-    sample_bank_id: string;
-    target_folders: string[];
-    folder_grant_ids?: Array<string | null>;
-    workspace_dir?: string;
-    workspace_folder_grant_id?: string | null;
-    k: number;
-  }) => request<FewshotMonitorStatus>("/api/v1/fewshot/monitors/workspaces", {
+  createFewshotMonitorWorkspace: (input: FewshotMonitorLocation & { k: number }) => request<FewshotMonitorStatus>("/api/v1/fewshot/monitors/workspaces", {
     method: "POST",
     body: JSON.stringify(input),
   }),
+  openFewshotMonitorWorkspace: (input: FewshotMonitorLocation) => request<{ monitor: FewshotMonitorStatus | null }>(
+    "/api/v1/fewshot/monitors/workspaces/open", { method: "POST", body: JSON.stringify(input) },
+  ),
   createFewshotMonitorScanJob: (monitorWorkspaceId: string) => request<{ job_id: string; state: string }>(
     "/api/v1/fewshot/monitors/scans/jobs",
     { method: "POST", body: JSON.stringify({ monitor_workspace_id: monitorWorkspaceId }) },

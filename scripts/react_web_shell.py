@@ -603,12 +603,15 @@ class ExportFewshotCandidatesRequest(BaseModel):
     copy_images: bool = True
 
 
-class CreateFewshotMonitorWorkspaceRequest(BaseModel):
+class FewshotMonitorLocation(BaseModel):
     sample_bank_id: str = Field(min_length=36, max_length=36)
     target_folders: list[str] = Field(min_length=1, max_length=32)
     folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
     workspace_dir: str | None = Field(default=None, max_length=4096)
     workspace_folder_grant_id: str | None = Field(default=None, min_length=1, max_length=256)
+
+
+class CreateFewshotMonitorWorkspaceRequest(FewshotMonitorLocation):
     k: int = Field(default=100, ge=10, le=500, multiple_of=10)
 
 
@@ -2257,6 +2260,7 @@ def create_app(
             with tempfile.TemporaryDirectory(prefix=".import-", dir=destination.parent) as temp:
                 staging = Path(temp) / "bank"
                 save_sample_bank(staging, bank)
+                (staging / "legacy-source.sha256").write_text(hashlib.sha256(os.fsencode(source)).hexdigest(), encoding="ascii")
                 os.replace(staging, destination)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise HTTPException(status_code=422, detail="舊版樣本集不完整、損毀或不相容") from exc
@@ -2835,6 +2839,10 @@ def create_app(
             workspace = app.state.fewshot_monitor_workspaces.get(monitor_workspace_id)
         if workspace is None:
             raise HTTPException(status_code=404, detail="找不到此 worker 的監看工作區；請重新初始化")
+        try:
+            assert_fewshot_monitor_artifacts(workspace["path"])
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="監看工作區包含無法安全讀取的檔案") from exc
         return workspace
 
     def fewshot_monitor_status(workspace: dict) -> dict:
@@ -2868,16 +2876,25 @@ def create_app(
             })
         return {
             "monitor_workspace_id": workspace["id"],
+            "k": workspace["k"],
             "last_run": last_run,
             "queue_len": len(queue),
             "locked": bool(status.get("locked")),
             "items": items,
         }
 
-    @app.post("/api/v1/fewshot/monitors/workspaces", status_code=201)
-    def create_fewshot_monitor_workspace(request: CreateFewshotMonitorWorkspaceRequest) -> dict:
+    def assert_fewshot_monitor_artifacts(path: Path) -> None:
+        artifacts = ("profile.yaml", "state.json", "queue.jsonl", "labels.jsonl", "runs", "al_batch_ck", "lock")
+        if path.resolve() != path or any((path / name).is_symlink() for name in artifacts):
+            raise ValueError("linked monitor workspace artifact")
+        if any(file.is_symlink() for file in (path / "runs").glob("*.json")):
+            raise ValueError("linked monitor run summary")
+
+    def resolve_fewshot_monitor_location(request: FewshotMonitorLocation) -> dict:
+        import al_workspace
+        import sample_bank
+
         try:
-            import sample_bank
             bank_dir = fewshot_sample_bank_path(request.sample_bank_id)
             bank = sample_bank.load_sample_bank(bank_dir)
         except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
@@ -2892,15 +2909,74 @@ def create_app(
             if not root.is_dir():
                 raise HTTPException(status_code=422, detail="目標資料夾不存在或無法讀取")
             roots.append(root)
+        workspace_path = dataset_output_destination(request.workspace_dir, request.workspace_folder_grant_id, roots, "fewshot_watch")
+        if any(workspace_path.is_relative_to(source) or source.is_relative_to(workspace_path) for source in [bank_dir, *roots]):
+            raise ValueError("monitor workspace overlaps a selected source")
+        al_workspace.assert_safe_workspace(workspace_path, roots)
+        assert_fewshot_monitor_artifacts(workspace_path)
+        return {
+            "path": workspace_path,
+            "sample_bank_dir": bank_dir,
+            "target_folders": roots,
+            "classes": sorted({str(label) for label in np.asarray(bank["labels"]).tolist()}),
+        }
+
+    def load_scoped_fewshot_monitor_profile(workspace: dict) -> dict:
+        import al_workspace
+
+        assert_fewshot_monitor_artifacts(workspace["path"])
+        profile = al_workspace.load_profile(workspace["path"])
+        folders = profile["watch_folders"]
+        if (not isinstance(folders, list) or any(not isinstance(folder, str) or not Path(folder).is_absolute() for folder in folders)
+                or len(folders) != len(workspace["target_folders"])):
+            raise ValueError("unsupported monitor folders")
+        roots = [Path(folder).resolve() for folder in folders]
+        if sorted(roots) != sorted(workspace["target_folders"]):
+            raise ValueError("monitor profile folders differ from the selected targets")
+        bank_ref = profile["sample_bank_dir"]
+        if not isinstance(bank_ref, str) or not Path(bank_ref).is_absolute():
+            raise ValueError("unsupported sample bank reference")
+        profile_bank = Path(bank_ref).resolve()
+        bank_dir = workspace["sample_bank_dir"]
+        if profile_bank != bank_dir:
+            receipt = bank_dir / "legacy-source.sha256"
+            if (receipt.is_symlink() or not receipt.is_file()
+                    or receipt.read_text(encoding="ascii") != hashlib.sha256(os.fsencode(profile_bank)).hexdigest()):
+                raise ValueError("monitor profile sample bank differs from the selected sample bank")
+        if profile["objective"] != "retrieve" or type(profile["k"]) is not int or not 10 <= profile["k"] <= 500:
+            raise ValueError("unsupported few-shot monitor settings")
+        return {**profile, "watch_folders": [str(root) for root in roots], "sample_bank_dir": str(bank_dir)}
+
+    def register_fewshot_monitor(workspace: dict, k: int) -> dict:
+        with app.state.fewshot_lock:
+            workspace_id = next((key for key, active in app.state.fewshot_monitor_workspaces.items()
+                                 if active["path"] == workspace["path"]), None)
+            opened = {**workspace, "id": workspace_id or ("fwm_" + uuid.uuid4().hex), "k": k}
+            status = fewshot_monitor_status(opened)
+            app.state.fewshot_monitor_workspaces[opened["id"]] = opened
+            return status
+
+    @app.post("/api/v1/fewshot/monitors/workspaces/open")
+    def open_fewshot_monitor_workspace(request: FewshotMonitorLocation) -> dict:
+        import yaml
+
         try:
-            workspace_path = dataset_output_destination(request.workspace_dir, request.workspace_folder_grant_id, roots, "fewshot_watch")
-            bank_path = Path(bank_dir).resolve()
-            if (workspace_path == bank_path or workspace_path in bank_path.parents
-                    or bank_path in workspace_path.parents):
-                raise ValueError("monitor workspace overlaps sample bank storage")
-            if any((workspace_path / filename).is_symlink()
-                   for filename in ("profile.yaml", "state.json", "queue.jsonl", "labels.jsonl", "runs", "lock")):
-                raise ValueError("linked monitor workspace artifact")
+            workspace = resolve_fewshot_monitor_location(request)
+            if not (workspace["path"] / "profile.yaml").exists():
+                return {"monitor": None}
+            profile = load_scoped_fewshot_monitor_profile(workspace)
+            return {"monitor": register_fewshot_monitor(workspace, profile["k"])}
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, yaml.YAMLError) as exc:
+            raise HTTPException(status_code=422, detail="無法讀回監看設定，請確認工作區、樣本集及目標資料夾相符") from exc
+
+    @app.post("/api/v1/fewshot/monitors/workspaces", status_code=201)
+    def create_fewshot_monitor_workspace(request: CreateFewshotMonitorWorkspaceRequest) -> dict:
+        import al_service
+
+        try:
+            workspace = resolve_fewshot_monitor_location(request)
+            workspace_path = workspace["path"]
+            roots = workspace["target_folders"]
             with app.state.fewshot_lock:
                 prior_ids = [key for key, prior in app.state.fewshot_monitor_workspaces.items()
                              if prior["path"] == workspace_path]
@@ -2909,9 +2985,6 @@ def create_app(
                        and job.state in {"queued", "running", "cancelling"}
                        for job in app.state.fewshot_monitor_scan_jobs.values()):
                     raise HTTPException(status_code=409, detail="監看掃描進行中，無法重新初始化工作區")
-            import al_service
-            import al_workspace
-            al_workspace.assert_safe_workspace(workspace_path, roots)
             al_service.init_workspace(
                 workspace_path,
                 name=roots[0].name or "以樣搜樣監看",
@@ -2919,26 +2992,11 @@ def create_app(
                 model_dir="",
                 objective="retrieve",
                 k=int(request.k),
-                sample_bank_dir=str(bank_dir),
+                sample_bank_dir=str(workspace["sample_bank_dir"]),
             )
+            return register_fewshot_monitor(workspace, request.k)
         except (OSError, RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=422, detail="監看工作區不安全或無法初始化") from exc
-        with app.state.fewshot_lock:
-            workspace_id = next((key for key, prior in app.state.fewshot_monitor_workspaces.items()
-                                  if prior["path"] == workspace_path), "")
-        workspace_id = workspace_id or ("fwm_" + uuid.uuid4().hex)
-        workspace = {
-            "id": workspace_id,
-            "path": workspace_path,
-            "sample_bank_id": request.sample_bank_id,
-            "sample_bank_dir": bank_dir,
-            "target_folders": [str(root) for root in roots],
-            "k": int(request.k),
-            "classes": sorted({str(label) for label in np.asarray(bank["labels"]).tolist()}),
-        }
-        with app.state.fewshot_lock:
-            app.state.fewshot_monitor_workspaces[workspace_id] = workspace
-        return fewshot_monitor_status(workspace)
 
     def execute_fewshot_monitor_scan_job(job: _FewshotMonitorScanJob, workspace: dict) -> None:
         try:
@@ -2969,7 +3027,10 @@ def create_app(
                     job.total = max(1, int(data.get("images_total") or 1))
                     job.message = f"監看掃描 {job.done}/{job.total} 張影像"
 
-            result = al_service.run_once(workspace["path"], embed_fn=embed_fn, progress=update_progress)
+            profile = load_scoped_fewshot_monitor_profile(workspace)
+            if profile["k"] != workspace["k"]:
+                raise ValueError("monitor profile settings changed; reopen the workspace")
+            result = al_service.run_once(workspace["path"], embed_fn=embed_fn, progress=update_progress, profile=profile)
             if result.get("status") != "ok":
                 with app.state.lock:
                     job.state, job.phase, job.message = "failed", "failed", "監看掃描未完成"
@@ -3040,7 +3101,8 @@ def create_app(
         try:
             image_path = Path(record["image_path"]).resolve(strict=True)
             item_id = str(record.get("id") or "")
-            if not image_path.is_file() or _sha256_file(image_path)[:16] != item_id.split(":", 1)[0]:
+            if (not any(image_path.is_relative_to(root) for root in workspace["target_folders"])
+                    or not image_path.is_file() or _sha256_file(image_path)[:16] != item_id.split(":", 1)[0]):
                 raise OSError("source changed")
         except (KeyError, OSError, RuntimeError) as exc:
             raise HTTPException(status_code=409, detail="候選原始影像已變更或無法讀取，請重新監看掃描") from exc
@@ -8599,7 +8661,7 @@ def create_app(
         import labeling_handoff as _labeling_handoff
 
         status = row.get("status") or _labeling_handoff.STATUS_SENT
-        # Annotation also marks its own export as read_back in the shared registry.
+        # Handoff delivery can come from an export receipt or the historical shared registry.
         # LV's timestamp, applied identities and legacy round entries record actual read-back.
         total = int(row.get("n_total") or 0)
         applied = row.get("applied_shas") or []
@@ -9150,6 +9212,24 @@ def create_app(
                 ),
                 "request_id": uuid.uuid4().hex,
             }) from exc
+        issues = []
+        for severity, rows, limit, fallback in (
+            ("error", report.errors, 10, "export-error"),
+            ("warning", report.warnings, 50, "export-warning"),
+            ("unresolved", report.unresolved, 50, "image-unreadable"),
+            ("corrupt", report.corrupt, 50, "image-corrupt"),
+            ("skipped", report.skipped, 50, "destination-exists"),
+        ):
+            for row in rows[:limit]:
+                # Exporter exception text and annotation rows can contain local paths.
+                # Only send machine-readable reasons and basenames to the browser.
+                filename = row.get("filename") or row.get("src") or row.get("image_path") or row.get("target")
+                issue = {"severity": severity, "code": row.get("code") or row.get("kind") or fallback}
+                if filename:
+                    issue["filename"] = Path(filename).name
+                if isinstance(row.get("line"), int):
+                    issue["line"] = row["line"]
+                issues.append(issue)
         return {
             "exported": report.exported,
             "skipped": len(report.skipped),
@@ -9158,6 +9238,7 @@ def create_app(
             "corrupt": len(report.corrupt),
             "warnings": len(report.warnings),
             "errors": len(report.errors),
+            "issues": issues,
             "annotations_preserved": report.annotations_preserved,
             "partial": bool(report.unresolved or report.corrupt or report.errors),
             "training_warning": "This is a deliberately skewed diagnostic subset; evaluate with an independent hold-out set.",

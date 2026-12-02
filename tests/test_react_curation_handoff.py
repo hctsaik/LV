@@ -436,9 +436,9 @@ def test_duplicate_pair_answers_csv_counts_and_reads_keep_drop_by_sha256(
 
 
 @pytest.mark.parametrize("mode", ["classifier", "detector"])
-@pytest.mark.parametrize("annotation_exported", [False, True])
+@pytest.mark.parametrize("annotation_exported", [None, "shared_registry", "batch_receipt"])
 def test_react_labeling_readback_updates_run_overlay_pool_round_and_audit(
-    monkeypatch, tmp_path: Path, mode: str, annotation_exported: bool,
+    monkeypatch, tmp_path: Path, mode: str, annotation_exported: str | None,
 ):
     cache_dir = tmp_path / "cache"
     output_dir = tmp_path / "output"
@@ -493,8 +493,16 @@ def test_react_labeling_readback_updates_run_overlay_pool_round_and_audit(
         if annotation_exported:
             import labeling_handoff
 
-            # Module 014 retires the shared batch on Annotation export. LV still has to apply it.
-            labeling_handoff.update_pending(handoff_id, status=labeling_handoff.STATUS_READ)
+            if annotation_exported == "shared_registry":
+                labeling_handoff.update_pending(handoff_id, status=labeling_handoff.STATUS_READ)
+            else:
+                registry = handoff_dir.parent / "_pending.json"
+                registry_before = registry.read_bytes()
+                receipt = handoff_dir / "images" / labeling_handoff.ANNOTATION_EXPORT_RECEIPT
+                receipt.write_text(json.dumps({"version": 1, "handoff_id": "different-batch"}), encoding="utf-8")
+                assert client.get("/api/v1/labeling/handoffs").json()["items"][0]["status"] == "annotating"
+                receipt.write_text(json.dumps({"version": 1, "handoff_id": handoff_id}), encoding="utf-8")
+                assert registry.read_bytes() == registry_before
             exported = client.get("/api/v1/labeling/handoffs").json()["items"][0]
             assert exported["status"] == "exported"
             assert exported["n_annotated"] == 1 and exported["n_applied"] == 0

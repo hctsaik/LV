@@ -8593,7 +8593,7 @@ def test_lv_web_07_scan_01_real_dinov2_visible_reviews_and_appends_candidates(
 def test_lv_web_07_export_01_visible_monitor_queue_without_anomaly_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
-    """Initialize and run the local monitor, review queue items, and download its profile."""
+    """Scan, review, and reopen a saved queue and its profile in a new worker."""
     if not (ROOT / "web" / "dist" / "index.html").is_file():
         pytest.skip("build the web workspace with npm run build before running this E2E")
 
@@ -8624,7 +8624,9 @@ def test_lv_web_07_export_01_visible_monitor_queue_without_anomaly_model(
     source_files = [path for root in (sample_root, target_root) for path in root.rglob("*") if path.is_file()]
     source_hashes = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in source_files}
 
-    monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cache"))
+    cache_root = tmp_path / "cache"
+    monitor_root = tmp_path / "fewshot-monitor"
+    monkeypatch.setenv("LV_CACHE_DIR", str(cache_root))
     application = create_app(
         model_catalog=lambda: ["fixture-model"],
         model_loader=lambda _model: lambda crop: np.asarray(
@@ -8632,7 +8634,7 @@ def test_lv_web_07_export_01_visible_monitor_queue_without_anomaly_model(
             dtype=np.float32,
         ),
     )
-    server = server_thread = None
+    server = server_thread = reopened_worker = None
     try:
         server, server_thread, base_url = _start_api(application)
         from playwright.sync_api import expect, sync_playwright
@@ -8651,11 +8653,14 @@ def test_lv_web_07_export_01_visible_monitor_queue_without_anomaly_model(
             page.get_by_test_id("fewshot-object-source").select_option("yolo")
             page.get_by_test_id("fewshot-build-bank").click()
             expect(page.get_by_test_id("fewshot-bank-summary")).to_contain_text("3 個樣本", timeout=60_000)
+            bank_id = page.get_by_test_id("fewshot-bank-id").input_value()
+            assert bank_id.startswith("fsb_")
 
             page.get_by_test_id("fewshot-step-scan").click()
             page.get_by_test_id("fewshot-target-folders").fill(str(target_root))
             page.get_by_test_id("fewshot-step-monitor").click()
-            page.get_by_test_id("fewshot-monitor-directory").fill(str(tmp_path / "fewshot-monitor"))
+            page.get_by_test_id("fewshot-monitor-directory").fill(str(monitor_root))
+            page.get_by_test_id("fewshot-monitor-top-k").fill("20")
             page.get_by_test_id("fewshot-monitor-scan").click()
             expect(page.get_by_test_id("fewshot-monitor-summary")).to_contain_text("待確認 3 項", timeout=60_000)
             items = page.get_by_test_id("fewshot-monitor-queue-item")
@@ -8678,8 +8683,45 @@ def test_lv_web_07_export_01_visible_monitor_queue_without_anomaly_model(
             profile_path = Path(profile_download.value.path())
             assert "objective: retrieve" in profile_path.read_text(encoding="utf-8")
             assert anomaly_model_build_requests == []
+
+            saved_files = {path: path.read_bytes() for path in monitor_root.rglob("*") if path.is_file()}
+            page.close()
+            server.should_exit = True
+            server_thread.join(timeout=10)
+            assert not server_thread.is_alive()
+            reopened_worker, reopened_url = _start_anomaly_worker(cache_root)
+            assert reopened_worker.pid != os.getpid()
+            reopened = browser.new_page(viewport={"width": 1440, "height": 1100}, accept_downloads=True)
+            monitor_writes: list[str] = []
+            reopened.on("request", lambda request: monitor_writes.append(request.url)
+                        if request.method == "POST" and request.url.endswith(("/monitors/workspaces", "/monitors/scans/jobs")) else None)
+            reopened.goto(reopened_url, wait_until="networkidle")
+            reopened.get_by_role("button", name=re.compile(r"^More tools")).click()
+            reopened.get_by_test_id("open-fewshot-samples").click()
+            reopened.get_by_test_id("fewshot-bank-id").fill(bank_id)
+            reopened.get_by_test_id("fewshot-reload-bank").click()
+            expect(reopened.get_by_test_id("fewshot-bank-summary")).to_contain_text("3 個樣本")
+            reopened.get_by_test_id("fewshot-step-scan").click()
+            reopened.get_by_test_id("fewshot-target-folders").fill(str(target_root))
+            reopened.get_by_test_id("fewshot-step-monitor").click()
+            reopened.get_by_test_id("fewshot-monitor-directory").fill(str(monitor_root))
+            with reopened.expect_response(lambda response: response.url.endswith("/monitors/workspaces/open")) as restored:
+                reopened.get_by_test_id("fewshot-monitor-open").click()
+            assert restored.value.status == 200 and str(tmp_path) not in restored.value.text()
+            expect(reopened.get_by_test_id("fewshot-monitor-top-k")).to_have_value("20")
+            expect(reopened.get_by_test_id("fewshot-monitor-summary")).to_contain_text("待確認 3 項")
+            items = reopened.get_by_test_id("fewshot-monitor-queue-item")
+            expect(items.nth(0)).to_contain_text("已採納 stain")
+            expect(items.nth(1)).to_contain_text("已略過（下輪仍保留）")
+            with reopened.expect_download() as restored_download:
+                reopened.get_by_test_id("fewshot-monitor-export-profile").click()
+            assert Path(restored_download.value.path()).read_bytes() == saved_files[monitor_root / "profile.yaml"]
+            assert monitor_writes == []
+            assert {path: path.read_bytes() for path in monitor_root.rglob("*") if path.is_file()} == saved_files
             browser.close()
     finally:
+        if reopened_worker is not None:
+            _stop_worker(reopened_worker)
         if server is not None:
             server.should_exit = True
         if server_thread is not None:

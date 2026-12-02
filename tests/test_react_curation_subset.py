@@ -119,6 +119,9 @@ def test_react_curation_subset_preflight_safe_export_and_object_lineage(
         assert report["unresolved"] == 1
         assert report["skipped"] == 0
         assert report["partial"] is True
+        assert report["issues"] == [{
+            "severity": "unresolved", "code": "image-missing", "filename": "missing.png",
+        }]
         assert str(source) not in exported.text
 
         output_image = output_image_dir / "sample__1.png"

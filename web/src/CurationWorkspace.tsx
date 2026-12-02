@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, ActiveLearningRound, CurationHandoffPreview, CurationItem, CurationSubsetOptions, CurationSubsetPreview, LabelingHandoff, LearningCurveAdvice, ReadbackAuditResponse, VisualizationRun } from "./api";
+import { api, ActiveLearningRound, CurationHandoffPreview, CurationItem, CurationSubsetExport, CurationSubsetOptions, CurationSubsetPreview, LabelingHandoff, LearningCurveAdvice, ReadbackAuditResponse, VisualizationRun } from "./api";
 import { useChartWidth } from "./useChartWidth";
 import { projectionAxis } from "./visualizeChartPresentation";
 import { useUiLanguage } from "./UiLanguage";
@@ -18,6 +18,47 @@ const downloadName: Record<"csv" | "json" | "zip", string> = {
   zip: "curation_cart_images.zip",
 };
 const auditPageSize = 20;
+
+const subsetIssueReasons: Record<string, [string, string]> = {
+  "symlink-permission": ["Permission denied when creating the symlink. Try copying the image.", "沒有權限建立符號連結。請改用複製影像。"],
+  "symlink-write": ["The symlink could not be created. Check the destination or use image copying.", "無法建立符號連結。請檢查目的地或改用複製影像。"],
+  "copy-permission": ["Permission denied when copying the image.", "沒有權限複製影像。"],
+  "copy-write": ["The image could not be copied to the destination.", "無法將影像複製到目的地。"],
+  "annotation-copy": ["The original annotation file could not be copied.", "無法複製原始標註檔。"],
+  "label-parse": ["A malformed YOLO annotation row was omitted.", "YOLO 標註列格式有誤，該列已略過。"],
+  "unknown-class-id": ["A YOLO class ID is missing from the source class list.", "YOLO 標註內的類別編號未列在來源的類別清單。"],
+  "coord-out-of-range": ["A YOLO annotation coordinate is outside the 0–1 range.", "YOLO 標註的座標超出 0–1 範圍。"],
+  "sidecar-renamed": ["The annotation filename changed but its embedded image reference did not.", "標註檔已重新命名，檔內的影像名稱仍沿用原值。"],
+  "coco-filter": ["Some COCO annotations could not be read or matched to a category.", "部分 COCO 標註無法讀取或對應到類別。"],
+  "ndjson-filter": ["The NDJSON annotations could not be read.", "無法讀取 NDJSON 標註。"],
+  "image-missing": ["The source image is missing.", "找不到來源影像。"],
+  "image-unreadable": ["The source image could not be read.", "無法讀取來源影像。"],
+  "image-corrupt": ["The source image is damaged or unreadable.", "來源影像已損壞或無法讀取。"],
+  "destination-exists": ["The destination already contains this file. The export skipped it.", "目的地已有同名檔案，匯出時已略過。"],
+};
+
+function SubsetExportIssues({ report }: { report: CurationSubsetExport }) {
+  const { t } = useUiLanguage();
+  if (!report.issues?.length) return null;
+  const count = report.errors + report.warnings + report.unresolved + report.corrupt + report.skipped;
+  const severityNames = {
+    error: t("Error", "錯誤"), warning: t("Warning", "警示"), unresolved: t("Unresolved", "無法解析"),
+    corrupt: t("Damaged", "損壞"), skipped: t("Skipped", "略過"),
+  };
+  return <details className="curation-subset-preview" data-testid="curation-subset-issues">
+    <summary>{t(`View export issues (${count})`, `查看匯出問題（${count}）`)}</summary>
+    <ul>
+      {report.issues.map((issue, index) => {
+        const reason = subsetIssueReasons[issue.code] ?? ["Check the export settings and source files.", "請檢查匯出設定和來源檔案。"];
+        return <li key={`${issue.code}-${index}`}>
+          <strong>{severityNames[issue.severity]}</strong>{issue.filename && <> · {issue.filename}</>}
+          {issue.line !== undefined && <> · {t(`Line ${issue.line}`, `第 ${issue.line} 列`)}</>} · {t(...reason)}
+        </li>;
+      })}
+    </ul>
+    {report.issues.length < count && <p>{t(`Showing ${report.issues.length} of ${count} issues.`, `顯示 ${report.issues.length}／${count} 筆問題。`)}</p>}
+  </details>;
+}
 
 function ReadbackChangesTable({ events }: { events: ReadbackAuditResponse["events"] }) {
   const { t } = useUiLanguage();
@@ -111,6 +152,7 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
   const [subsetMode, setSubsetMode] = useState<CurationSubsetOptions["mode"]>("copy");
   const [subsetOnExists, setSubsetOnExists] = useState<CurationSubsetOptions["on_exists"]>("skip");
   const [subsetPreview, setSubsetPreview] = useState<{ key: string; data: CurationSubsetPreview } | null>(null);
+  const [subsetReport, setSubsetReport] = useState<CurationSubsetExport | null>(null);
   const [handoffPreview, setHandoffPreview] = useState<CurationHandoffPreview | null>(null);
   const [includeHandled, setIncludeHandled] = useState(false);
   const [newRound, setNewRound] = useState(true);
@@ -334,6 +376,7 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
     setError("");
     setNotice("");
     setSubsetPreview(null);
+    setSubsetReport(null);
     try {
       const response = await api.curationSubsetPreview(subsetRequest);
       setSubsetPreview({ key: subsetKey, data: response });
@@ -356,6 +399,7 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
         preview_token: currentSubsetPreview.preview_token,
       });
       setSubsetPreview(null);
+      setSubsetReport(response);
       const hasIssues = response.partial || response.warnings > 0;
       setNotice(t(
         `${hasIssues ? "Export completed with issues" : "YOLO subset exported"}: `
@@ -852,6 +896,7 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
             <span className="curation-subset-warning">{t("This is a deliberately skewed diagnostic subset. Evaluate with an independent hold-out set.", "這批診斷子集經過特別選樣。正式評估時請使用獨立保留集。")}</span>
           </div>
         )}
+        {subsetReport && <SubsetExportIssues report={subsetReport} />}
       </section>
 
       <section className="active-learning-timeline" aria-label={t("Active-learning rounds", "主動學習回合")} data-testid="active-learning-timeline">

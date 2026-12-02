@@ -331,26 +331,60 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
     }
   }
 
-  async function initializeMonitor() {
+  function monitorLocation() {
     const folders = splitLines(targetFolders);
     const workspace = monitorDirectory.trim();
     if (!bank || !folders.length) {
       setMonitorError("請先建立樣本集並選擇目標資料夾。");
       return null;
     }
-    const initialized = await api.createFewshotMonitorWorkspace({
+    return {
       sample_bank_id: bank.sample_bank_id,
       target_folders: folders,
       folder_grant_ids: api.folderGrantIds(folders),
       workspace_dir: workspace || undefined,
       workspace_folder_grant_id: workspace ? api.folderGrantIds([workspace])[0] : undefined,
-      k: monitorK,
-    });
-    setMonitorWorkspaceId(initialized.monitor_workspace_id);
-    setMonitorStatus(initialized);
-    setMonitorConfig(monitorSignature);
+    };
+  }
+
+  function showMonitor(status: FewshotMonitorStatus, location: NonNullable<ReturnType<typeof monitorLocation>>) {
+    setMonitorWorkspaceId(status.monitor_workspace_id);
+    setMonitorStatus(status);
+    setMonitorK(status.k);
+    setMonitorConfig(JSON.stringify([location.sample_bank_id, location.target_folders, location.workspace_dir || "", status.k]));
+    setMonitorLabels({});
     setMonitorQueueLimit(30);
-    return initialized.monitor_workspace_id;
+    return status.monitor_workspace_id;
+  }
+
+  async function initializeMonitor() {
+    const location = monitorLocation();
+    if (!location) return null;
+    const status = await api.createFewshotMonitorWorkspace({ ...location, k: monitorK });
+    return showMonitor(status, location);
+  }
+
+  async function openMonitor() {
+    const location = monitorLocation();
+    if (!location) return null;
+    const { monitor } = await api.openFewshotMonitorWorkspace(location);
+    return monitor ? showMonitor(monitor, location) : null;
+  }
+
+  async function openMonitorAction() {
+    if (busyStep || !connected) return;
+    setMonitorWorking(true);
+    setMonitorError("");
+    setMonitorNotice("");
+    try {
+      const workspaceId = await openMonitor();
+      if (workspaceId) setMonitorNotice("已開啟既有監看工作區並讀回待確認項目。");
+      else setMonitorError("這個位置尚無監看設定，可先初始化。");
+    } catch (reason) {
+      setMonitorError(reason instanceof Error ? reason.message : "無法開啟監看工作區。");
+    } finally {
+      setMonitorWorking(false);
+    }
   }
 
   async function initializeMonitorAction() {
@@ -373,9 +407,9 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
     setMonitorWorking(true);
     setMonitorError("");
     setMonitorNotice("");
-    setMonitorProgress("初始化監看設定…");
+    setMonitorProgress("正在讀取監看設定…");
     try {
-      const workspaceId = await initializeMonitor();
+      const workspaceId = monitorCurrent && monitorWorkspaceId ? monitorWorkspaceId : await openMonitor() ?? await initializeMonitor();
       if (!workspaceId) return;
       const created = await api.createFewshotMonitorScanJob(workspaceId);
       let job = await api.fewshotMonitorScanJob(created.job_id);
@@ -657,6 +691,10 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
               onChange={(event) => setMonitorK(Number(event.target.value))} />
           </label>
           <div className="anomaly-review-actions anomaly-wide">
+            <button type="button" className="secondary-action" data-testid="fewshot-monitor-open"
+              disabled={!!busyStep || !connected} onClick={() => void openMonitorAction()}>
+              開啟既有監看
+            </button>
             <button type="button" className="secondary-action" data-testid="fewshot-monitor-init"
               disabled={!!busyStep || !connected}
               onClick={() => void initializeMonitorAction()}>
@@ -678,7 +716,7 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
         {monitorProgress && <div className="anomaly-progress" role="status" data-testid="fewshot-monitor-progress">{monitorProgress}</div>}
         {monitorError && <div className="coverage-error" role="alert" data-testid="fewshot-monitor-error">{monitorError}</div>}
         {monitorNotice && monitorCurrent && <div className="coverage-notice" role="status" data-testid="fewshot-monitor-notice">{monitorNotice}</div>}
-        {!monitorCurrent && <p role="status">{monitorStatus ? "監看設定已變更。請重新初始化或立即掃描，以更新待確認清單。" : "尚未初始化監看。可先初始化，或直接掃描一次。"}</p>}
+        {!monitorCurrent && <p role="status">如已有監看設定，可開啟既有監看以讀回待確認清單。首次使用可初始化或立即掃描。</p>}
         {monitorStatus && monitorCurrent && <>
           <div className="anomaly-model-status" data-testid="fewshot-monitor-summary">
             <strong>{monitorStatus.last_run ? "監看掃描已執行" : "監看已初始化，尚未執行"}</strong>

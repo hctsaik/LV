@@ -177,26 +177,26 @@ def validate_export_destination(
     return resolved
 
 
-def _parse_label_lines(text: str) -> tuple[list[list[float]], list[str]]:
+def _parse_label_lines(text: str) -> tuple[list[list[float]], list[tuple[int, str]]]:
     """Parse a YOLO .txt → (rows, warnings). Each row is ``[cls, cx, cy, w, h]``
     with cls kept as the original (possibly-float-looking) int. Malformed lines
     are reported, never silently skipped."""
     rows: list[list[float]] = []
-    warns: list[str] = []
-    for ln, raw in enumerate(text.splitlines()):
+    warns: list[tuple[int, str]] = []
+    for ln, raw in enumerate(text.splitlines(), start=1):
         s = raw.strip()
         if not s:
             continue
         parts = s.split()
         if len(parts) < 5:
-            warns.append(f"label line {ln}: expected 5 cols, got {len(parts)} "
-                         f"({s!r}) — dropped")
+            warns.append((ln, f"label line {ln}: expected 5 cols, got {len(parts)} "
+                          f"({s!r}) — dropped"))
             continue
         try:
             cls = int(float(parts[0]))
             coords = [float(x) for x in parts[1:5]]
         except ValueError:
-            warns.append(f"label line {ln}: non-numeric ({s!r}) — dropped")
+            warns.append((ln, f"label line {ln}: non-numeric ({s!r}) — dropped"))
             continue
         rows.append([cls, *coords])
     return rows, warns
@@ -261,7 +261,7 @@ def _resolve_and_dedup(
         if not sha:
             if not img.exists():
                 report.unresolved.append({
-                    "image_path": str(img), "reason": "image not found",
+                    "image_path": str(img), "reason": "image not found", "code": "image-missing",
                     "source_tool": it.source_tool, "source_tag": it.source_tag,
                 })
                 continue
@@ -269,7 +269,7 @@ def _resolve_and_dedup(
                 sha = _file_sha256(img)
             except OSError as e:
                 report.unresolved.append({
-                    "image_path": str(img), "reason": f"unreadable: {e}",
+                    "image_path": str(img), "reason": f"unreadable: {e}", "code": "image-unreadable",
                     "source_tool": it.source_tool, "source_tag": it.source_tag,
                 })
                 continue
@@ -327,21 +327,23 @@ def _copy_or_link(src: Path, dst: Path, mode: str, report: ExportReport,
             os.symlink(src.resolve(), dst)
             return True
         except OSError as e:
-            report.errors.append({"sha256": sha, "src": str(src),
+            code = "symlink-permission" if isinstance(e, PermissionError) else "symlink-write"
+            report.errors.append({"sha256": sha, "src": str(src), "code": code,
                                   "reason": f"symlink failed: {e}"})
             return False
     try:
         shutil.copy2(src, dst)
         return True
     except OSError as e:
-        report.errors.append({"sha256": sha, "src": str(src),
+        code = "copy-permission" if isinstance(e, PermissionError) else "copy-write"
+        report.errors.append({"sha256": sha, "src": str(src), "code": code,
                               "reason": f"copy failed: {e}"})
         return False
 
 
 def _remap_label_text(
     rows: list[list[float]], remap: dict[int, int], report: ExportReport,
-    sha: str, drop_invalid: bool,
+    sha: str, drop_invalid: bool, label_name: str,
 ) -> str:
     """Remap class ids and validate coords; out-of-range / unknown-id rows are
     warned (and optionally dropped), never silently passed (§8.7)."""
@@ -352,14 +354,14 @@ def _remap_label_text(
         new_cls = remap.get(cls)
         if new_cls is None:
             report.warnings.append({
-                "sha256": sha, "kind": "unknown-class-id",
+                "sha256": sha, "kind": "unknown-class-id", "filename": label_name,
                 "detail": f"class id {cls} not in source class_names"})
             if drop_invalid:
                 continue
             new_cls = cls
         if any(not (0.0 <= c <= 1.0) for c in coords):
             report.warnings.append({
-                "sha256": sha, "kind": "coord-out-of-range",
+                "sha256": sha, "kind": "coord-out-of-range", "filename": label_name,
                 "detail": f"coords {coords} outside [0,1]"})
             if drop_invalid:
                 continue
@@ -399,12 +401,12 @@ def _preserve_annotations(src_img: Path, final_img: Path, report: ExportReport,
             shutil.copy2(xml, final_img.with_suffix(".xml"))
             report.annotations_preserved += 1
         except OSError as e:
-            report.errors.append({"sha256": sha, "src": str(xml),
+            report.errors.append({"sha256": sha, "src": str(xml), "code": "annotation-copy",
                                   "reason": f"voc xml copy failed: {e}"})
             return
         if src_img.stem != final_img.stem:
             report.warnings.append({
-                "sha256": sha, "kind": "sidecar-renamed",
+                "sha256": sha, "kind": "sidecar-renamed", "filename": xml.name,
                 "detail": f"{xml.name} → {final_img.stem}.xml"
                           "(XML 內部 <filename> 未改寫,僅供人讀)"})
         return
@@ -415,12 +417,12 @@ def _preserve_annotations(src_img: Path, final_img: Path, report: ExportReport,
             shutil.copy2(lm, final_img.with_suffix(".json"))
             report.annotations_preserved += 1
         except OSError as e:
-            report.errors.append({"sha256": sha, "src": str(lm),
+            report.errors.append({"sha256": sha, "src": str(lm), "code": "annotation-copy",
                                   "reason": f"labelme json copy failed: {e}"})
             return
         if src_img.stem != final_img.stem:
             report.warnings.append({
-                "sha256": sha, "kind": "sidecar-renamed",
+                "sha256": sha, "kind": "sidecar-renamed", "filename": lm.name,
                 "detail": f"{lm.name} → {final_img.stem}.json"
                           "(JSON 內部 imagePath 未改寫,僅供人讀)"})
         return
@@ -450,6 +452,7 @@ def _write_filtered_coco(img_root: Path, coco_srcs: dict,
             data = json.loads(safe_read_text(Path(jp)))
         except (json.JSONDecodeError, OSError) as e:
             report.warnings.append({"kind": "coco-filter",
+                                    "filename": Path(jp).name,
                                     "detail": f"{jp} 解析失敗:{e}"})
             continue
         cat_name = {c.get("id"): str(c.get("name", c.get("id")))
@@ -471,6 +474,7 @@ def _write_filtered_coco(img_root: Path, coco_srcs: dict,
             if nm is None:
                 report.warnings.append({
                     "kind": "coco-filter",
+                    "filename": Path(jp).name,
                     "detail": f"annotation {a.get('id')} 的 category_id "
                               f"{a.get('category_id')} 不在 categories — dropped"})
                 continue
@@ -503,6 +507,7 @@ def _write_filtered_ndjson(img_root: Path, ndjson_srcs: dict,
             text = safe_read_text(Path(jp))
         except OSError as e:
             report.warnings.append({"kind": "ndjson-filter",
+                                    "filename": Path(jp).name,
                                     "detail": f"{jp} 讀取失敗:{e}"})
             continue
         for line in text.splitlines():
@@ -746,14 +751,14 @@ def _export_yolo(merged, dst, mode, on_exists, class_remap, report,
 
         # FULL label, class ids remapped — never subset/rewrite boxes (§6).
         if it.label_path and Path(it.label_path).exists():
-            rows, warns = _parse_label_lines(
-                safe_read_text(it.label_path))
-            for w in warns:
+            label_path = Path(it.label_path)
+            rows, warns = _parse_label_lines(safe_read_text(label_path))
+            for line, warning in warns:
                 report.warnings.append({"sha256": sha, "kind": "label-parse",
-                                        "detail": w})
+                                        "filename": label_path.name, "line": line, "detail": warning})
             remap = class_remap.get(_dataset_key(it), {})
             text = _remap_label_text(rows, remap, report, sha,
-                                     drop_invalid_labels)
+                                     drop_invalid_labels, label_path.name)
             final_lbl = lbl_dir / f"{Path(final_img).stem}.txt"
             final_lbl.parent.mkdir(parents=True, exist_ok=True)
             final_lbl.write_text(text, encoding="utf-8")
@@ -787,9 +792,9 @@ def _export_crop_out(merged, dst, mode, pad, report, manifest_rows,
             continue
         rows, warns = _parse_label_lines(
             safe_read_text(it.label_path))
-        for w in warns:
+        for line, warning in warns:
             report.warnings.append({"sha256": sha, "kind": "label-parse",
-                                    "detail": w})
+                                    "filename": Path(it.label_path).name, "line": line, "detail": warning})
         img = safe_open_image(src_img)
         if img is None:
             # 圖檔損壞/格式錯 → 略過這個匯出項(不寫該圖與其 label),記入

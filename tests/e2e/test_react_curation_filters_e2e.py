@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import csv
+import errno
 import hashlib
 import io
 import json
+import os
 import zipfile
 from pathlib import Path
 
@@ -120,6 +122,72 @@ def test_curation_downloads_follow_the_visible_source_and_inline_zip_uses_unique
             page.get_by_test_id("curation-subset-export-button").click()
             expect(page.get_by_role("status").filter(has_text="已匯出 YOLO 子集")).to_contain_text("共 1 張影像")
             assert [path.read_bytes() for path in subset.rglob(manual.name)] == [manual.read_bytes()]
+
+            warning_subset = tmp_path / "warning-subset"
+            denied_subset = tmp_path / "denied-subset"
+            warning_subset.mkdir()
+            denied_subset.mkdir()
+            label_path = tmp_path / "labels" / f"{manual.stem}.txt"
+            label_path.parent.mkdir()
+            label_bytes = f"{tmp_path / 'private-annotation-value'}\n".encode()
+            label_path.write_bytes(label_bytes)
+            monkeypatch.setenv("NATIVEAPP_APP_ID", "visuallatent")
+            grants = {"hostgrant_warning": warning_subset, "hostgrant_denied": denied_subset}
+            monkeypatch.setattr(
+                "react_web_shell._resolve_nativeapp_folder_grant", lambda grant, _app: grants[grant].resolve(),
+            )
+            page.evaluate("""() => {
+                const grants = [
+                    { grant_id: 'hostgrant_warning', display_name: 'Warning output' },
+                    { grant_id: 'hostgrant_denied', display_name: 'Denied output' },
+                ];
+                window.cimHost = { chooseFile: async () => grants.shift() };
+            }""")
+
+            def export_managed_subset(display_name: str):
+                page.get_by_test_id("curation-subset-choose-folder").click()
+                expect(page.get_by_test_id("curation-subset-destination")).to_have_value(display_name)
+                page.get_by_test_id("curation-subset-preview-button").click()
+                with page.expect_response(lambda response: response.url.endswith("/curation/subset/export") and response.ok) as export:
+                    page.get_by_test_id("curation-subset-export-button").click()
+                assert str(tmp_path) not in export.value.text()
+                return export.value.json()
+
+            warning_report = export_managed_subset("Warning output")
+            assert warning_report["exported"] == 1
+            assert warning_report["issues"] == [{
+                "severity": "warning", "code": "label-parse", "filename": label_path.name, "line": 1,
+            }]
+            details = page.get_by_test_id("curation-subset-issues")
+            warning = details.get_by_text("YOLO 標註列格式有誤，該列已略過。", exact=False)
+            expect(warning).to_be_hidden()
+            details.get_by_text("查看匯出問題（1）", exact=True).click()
+            expect(warning).to_be_visible()
+            expect(warning).to_contain_text(f"{label_path.name} · 第 1 列")
+            expect(details).not_to_contain_text(str(tmp_path))
+
+            # Exercise one scoped OS error through the real exporter regardless of host symlink policy.
+            real_symlink = os.symlink
+
+            def deny_export_link(src, dst, *args, **kwargs):
+                if Path(dst).is_relative_to(denied_subset):
+                    raise PermissionError(errno.EACCES, "Permission denied", str(src), None, str(dst))
+                return real_symlink(src, dst, *args, **kwargs)
+
+            monkeypatch.setattr("export_subset.os.symlink", deny_export_link)
+            page.get_by_label("子集的影像輸出方式").select_option("symlink")
+            denied_report = export_managed_subset("Denied output")
+            assert denied_report["exported"] == 0
+            assert denied_report["issues"] == [{
+                "severity": "error", "code": "symlink-permission", "filename": manual.name,
+            }]
+            details.get_by_text("查看匯出問題（1）", exact=True).click()
+            expect(details.get_by_text("沒有權限建立符號連結。請改用複製影像。", exact=False)).to_be_visible()
+            page.get_by_label("介面語言").select_option("en")
+            expect(details.get_by_text("Permission denied when creating the symlink.", exact=False)).to_be_visible()
+            page.get_by_label("Interface language").select_option("zh-Hant")
+            assert label_path.read_bytes() == label_bytes
+
             rows.get_by_role("button", name=f"從策展清單移除 {manual.name}").click()
             expect(rows).to_have_count(0)
             expect(page.get_by_role("status").filter(has_text="已從策展清單移除")).to_have_text("已從策展清單移除 1 筆。")
