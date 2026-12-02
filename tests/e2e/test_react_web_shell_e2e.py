@@ -6794,39 +6794,15 @@ def test_lv_web_05_ext_01_visible_paired_evaluation_and_training_handoff(
         pytest.skip("build the web workspace with npm run build before running this E2E")
 
     from playwright.sync_api import expect, sync_playwright
-    import fp_external_evaluation
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    from fp_onnx_demo import make_demo_model
 
-    class FixtureRuntime:
-        def __init__(self, config: dict):
-            self.config = config
-            marker = Path(config["model_path"]).read_bytes()
-            self.bias = 0.3 if marker == b"baseline-fixture" else 0.0
-            self.identity = {
-                "contract_id": "a" * 64 if self.bias else "b" * 64,
-                "model_sha256": "c" * 64 if self.bias else "d" * 64,
-            }
-
-        def infer(self, data: bytes) -> dict:
-            pixels = np.asarray(Image.open(BytesIO(data)).convert("RGB"), dtype=np.float32)
-            crack = min(1.0, float(pixels.mean() / 255.0) + self.bias)
-            alarm = crack >= float(self.config["threshold"])
-            return {"prediction": {
-                "task": "classification",
-                "alarm": alarm,
-                "class": "crack" if alarm else "good",
-                "decision": "crack" if alarm else "good",
-                "scores": {"good": 1.0 - crack, "crack": crack},
-                "detections": [],
-            }}
-
-    monkeypatch.setattr(fp_external_evaluation, "Runtime", FixtureRuntime)
     monkeypatch.setenv("LV_CASES_DIR", str(tmp_path / "fp-cases"))
     monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cache"))
 
-    baseline_model = tmp_path / "baseline.onnx"
-    candidate_model = tmp_path / "candidate.onnx"
-    baseline_model.write_bytes(b"baseline-fixture")
-    candidate_model.write_bytes(b"candidate-fixture")
+    baseline_model = make_demo_model(tmp_path / "baseline.onnx", bias=0.3)
+    candidate_model = make_demo_model(tmp_path / "candidate.onnx")
     holdout_normal = tmp_path / "normal.png"
     holdout_defect = tmp_path / "defect.png"
     Image.new("RGB", (80, 60), (80, 80, 80)).save(holdout_normal)
@@ -6903,16 +6879,17 @@ def test_lv_web_05_ext_01_visible_paired_evaluation_and_training_handoff(
             expect(page.get_by_test_id("fp-evaluation-training")).to_be_visible()
             page.get_by_label("評估改善前模型").select_option(baseline_profile["id"])
             page.get_by_label("評估改善後模型").select_option(candidate_profile["id"])
+            page.get_by_role("radio", name="進階 JSON 清單").check()
             page.get_by_label("評估清單 JSON 內容").fill(json.dumps(manifest))
 
             with page.expect_response(
-                lambda response: response.url.endswith("/evaluations")
+                lambda response: response.url.endswith("/result") and "/evaluation-jobs/" in response.url
                 and response.request.method == "POST" and response.ok,
             ) as evaluation_response:
                 page.get_by_test_id("fp-run-paired-evaluation").click()
             evaluated = evaluation_response.value.json()
             expect(page.get_by_test_id("fp-paired-evaluation-result")).to_contain_text(
-                "case_regression_only"
+                "僅報案回歸結果"
             )
             assert evaluated["evaluation"]["baseline"]["false_alarms"] == 1
             assert evaluated["evaluation"]["candidate"]["false_alarms"] == 0

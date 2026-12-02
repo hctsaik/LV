@@ -697,7 +697,7 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
         {notice && <div className="alert alert-info" data-testid="fp-case-notice" role="status">{notice}</div>}
         <details className="fp-card fp-reference-library">
           <summary>調查資料庫</summary>
-          <ReferenceDatasetLibrary onDatasetSaved={datasetsLoaded} />
+          <ReferenceDatasetLibrary datasets={referenceDatasets} onDatasetSaved={datasetsLoaded} />
         </details>
 
         {!selectedCase ? (
@@ -735,7 +735,7 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
             <p className="fp-boundary-note">截圖含有文字、框線或縮放時，會保留為獨立來源，不會當成外部模型的原始輸入。</p>
             <details className="fp-search-settings">
               <summary>批次收案／由資料集建立案件</summary>
-              <ReferenceDatasetIntake datasets={referenceDatasets} onImported={viewImportedCases} />
+              <ReferenceDatasetIntake datasets={referenceDatasets} onImported={viewImportedCases} onDatasetSaved={datasetsLoaded} />
             </details>
           </section>
         ) : (
@@ -751,7 +751,8 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
             <details className="fp-card fp-reference-library">
               <summary>補入多張圖片／匯入紀錄</summary>
               <ReferenceDatasetIntake key={selectedCase.id} caseId={selectedCase.id} caseRevision={selectedCase.revision}
-                datasets={referenceDatasets} onImported={(imported) => viewImportedCases(imported, selectedCase.id)} />
+                datasets={referenceDatasets} onImported={(imported) => viewImportedCases(imported, selectedCase.id)}
+                onDatasetSaved={datasetsLoaded} />
             </details>
 
             <div className="fp-content-grid">
@@ -964,8 +965,9 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
             <FalsePositiveEvaluationTraining
               key={"evaluation-training-" + selectedCase.id}
               caseData={selectedCase}
+              datasets={referenceDatasets}
               onCaseUpdated={(next) => {
-                setSelectedCase(next);
+                setSelectedCase((current) => current?.id === next.id && current.revision <= next.revision ? next : current);
                 void refreshCases();
               }}
             />

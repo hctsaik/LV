@@ -3,9 +3,13 @@ import {
   api,
   type FalsePositiveCase,
   type FalsePositiveEvaluation,
+  type FalsePositiveEvaluationJob,
   type FalsePositiveExternalProfile,
   type FalsePositiveTrainingExport,
 } from "./api";
+import ReferenceDatasetEvaluation, { type PreparedReferenceEvaluation } from "./ReferenceDatasetEvaluation";
+import { caseJobRunning, useCaseJob } from "./useCaseJob";
+import type { ReferenceDatasetSummary } from "./referenceDatasetApi";
 
 function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : "評估或訓練交接操作失敗。";
@@ -13,6 +17,7 @@ function errorMessage(error: unknown) {
 
 type Props = {
   caseData: FalsePositiveCase;
+  datasets: ReferenceDatasetSummary[];
   onCaseUpdated: (next: FalsePositiveCase) => void;
 };
 
@@ -50,15 +55,34 @@ const manifestExample = JSON.stringify({
   ],
 }, null, 2);
 
-export default function FalsePositiveEvaluationTraining({ caseData, onCaseUpdated }: Props) {
+type SavedEvaluation = { case: FalsePositiveCase; evaluation: FalsePositiveEvaluation };
+const evaluationOperations = {
+  list: api.falsePositiveEvaluationJobs,
+  read: api.falsePositiveEvaluationJob,
+  publish: api.saveFalsePositiveEvaluationResult,
+  resultId: (job: FalsePositiveEvaluationJob) => job.evaluation_id,
+  published: (job: FalsePositiveEvaluationJob, result: SavedEvaluation) =>
+    ({ ...job, state: "succeeded" as const, evaluation_id: result.evaluation.id }),
+};
+const gateLabels: Record<string, string> = {
+  passed: "符合本次固定資料集驗收門檻",
+  failed: "未通過改善驗收",
+  insufficient: "支持數不足",
+  case_regression_only: "僅報案回歸結果",
+};
+
+export default function FalsePositiveEvaluationTraining({ caseData, datasets, onCaseUpdated }: Props) {
   const [profiles, setProfiles] = useState<FalsePositiveExternalProfile[]>([]);
   const [profileRefresh, setProfileRefresh] = useState(0);
   const [baselineId, setBaselineId] = useState("");
   const [candidateId, setCandidateId] = useState("");
   const [baselineRevision, setBaselineRevision] = useState("1");
   const [candidateRevision, setCandidateRevision] = useState("1");
+  const [evaluationSource, setEvaluationSource] = useState<"dataset" | "json">("dataset");
+  const [preparedDataset, setPreparedDataset] = useState<PreparedReferenceEvaluation | null>(null);
   const [manifestText, setManifestText] = useState("");
   const [baseDir, setBaseDir] = useState("");
+  const [evaluationId, setEvaluationId] = useState("");
   const [minSupport, setMinSupport] = useState("10");
   const [maxMissIncrease, setMaxMissIncrease] = useState("0");
   const [minFpReduction, setMinFpReduction] = useState("0");
@@ -71,6 +95,15 @@ export default function FalsePositiveEvaluationTraining({ caseData, onCaseUpdate
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const evaluationJobs = useCaseJob<FalsePositiveEvaluationJob, SavedEvaluation, never>(
+    caseData.id, evaluationOperations, ({ case: updated, evaluation }) => {
+      onCaseUpdated(updated);
+      setEvaluationId(evaluation.id);
+      setNotice("評估已保存：" + evaluation.id);
+    },
+  );
+  const currentJob = evaluationJobs.job;
+  const evaluationRunning = Boolean(currentJob && caseJobRunning(currentJob));
 
   const rows = useMemo<TrainingRow[]>(() => {
     const sources = new Map(caseData.sources.map((source) => [source.id, source]));
@@ -161,28 +194,35 @@ export default function FalsePositiveEvaluationTraining({ caseData, onCaseUpdate
 
   async function runEvaluation(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (busy || evaluationRunning) return;
     setBusy(true);
     setError("");
     setNotice("");
     try {
-      const parsed: unknown = JSON.parse(manifestText);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new Error("評估清單必須是 JSON 物件。");
+      let manifest: Record<string, unknown> | undefined;
+      if (evaluationSource === "json") {
+        const parsed: unknown = JSON.parse(manifestText);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("評估清單必須是 JSON 物件。");
+        }
+        manifest = parsed as Record<string, unknown>;
+      } else if (!preparedDataset) {
+        throw new Error("請先逐張確認並建立評估清單。");
       }
-      const response = await api.evaluateFalsePositiveCase(caseData.id, {
+      const response = await api.startFalsePositiveEvaluation(caseData.id, {
         expected_revision: caseData.revision,
         baseline_profile_id: baselineId,
         baseline_profile_revision: Number(baselineRevision),
         candidate_profile_id: candidateId,
         candidate_profile_revision: Number(candidateRevision),
-        manifest: parsed as Record<string, unknown>,
-        base_dir: baseDir.trim() || undefined,
+        manifest,
+        reference_dataset: evaluationSource === "dataset" ? preparedDataset ?? undefined : undefined,
+        base_dir: evaluationSource === "json" ? baseDir.trim() || undefined : undefined,
         min_support: Number(minSupport),
         max_miss_increase: Number(maxMissIncrease) / 100,
         min_fp_reduction: Number(minFpReduction) / 100,
       });
-      onCaseUpdated(response.case);
-      setNotice("評估已保存：" + response.evaluation.gate.status + " · " + response.evaluation.id);
+      evaluationJobs.track(response.job);
     } catch (reasonValue) {
       setError(errorMessage(reasonValue));
     } finally {
@@ -243,7 +283,7 @@ export default function FalsePositiveEvaluationTraining({ caseData, onCaseUpdate
     }
   }
 
-  const latestEvaluation = caseData.evaluations[caseData.evaluations.length - 1];
+  const latestEvaluation = caseData.evaluations.find((result) => result.id === evaluationId) ?? caseData.evaluations.at(-1);
   const baselineProfile = profiles.find((profile) => profile.id === baselineId);
   const candidateProfile = profiles.find((profile) => profile.id === candidateId);
   const baselineRevisions = baselineProfile
@@ -268,6 +308,16 @@ export default function FalsePositiveEvaluationTraining({ caseData, onCaseUpdate
       {error && <div className="alert alert-error" role="alert" data-testid="fp-evaluation-training-error">{error}</div>}
       {notice && <div className="alert alert-info" role="status">{notice}</div>}
 
+      <fieldset className="fp-evaluation-source" disabled={busy || evaluationRunning}>
+        <legend>評估資料來源</legend>
+        <label><input type="radio" name="fp-evaluation-source" checked={evaluationSource === "dataset"}
+          onChange={() => setEvaluationSource("dataset")} />選擇已上傳資料集</label>
+        <label><input type="radio" name="fp-evaluation-source" checked={evaluationSource === "json"}
+          onChange={() => setEvaluationSource("json")} />進階 JSON 清單</label>
+      </fieldset>
+      <div hidden={evaluationSource !== "dataset"}>
+        <ReferenceDatasetEvaluation datasets={datasets} disabled={busy || evaluationRunning} onPrepared={setPreparedDataset} />
+      </div>
       <form className="fp-ext-run-form" onSubmit={(event) => void runEvaluation(event)}>
         <h4>固定資料集：改善前後模型成對評估</h4>
         <label>改善前模型設定
@@ -290,6 +340,7 @@ export default function FalsePositiveEvaluationTraining({ caseData, onCaseUpdate
             {candidateRevisions.map((revision) => <option key={revision} value={revision}>v{revision}</option>)}
           </select>
         </label>
+        {evaluationSource === "json" && <>
         <label className="fp-ext-wide">評估清單 JSON
           <input aria-label="評估 JSON 檔案" type="file" accept=".json,application/json" disabled={busy} onChange={(event) => void loadManifestFile(event.target.files?.[0])} />
           <textarea aria-label="評估清單 JSON 內容" rows={8} value={manifestText} disabled={busy} onChange={(event) => setManifestText(event.target.value)} placeholder={manifestExample} />
@@ -298,6 +349,7 @@ export default function FalsePositiveEvaluationTraining({ caseData, onCaseUpdate
         <label className="fp-ext-wide">相對影像路徑的基準資料夾
           <input aria-label="評估資料基準資料夾" value={baseDir} disabled={busy} onChange={(event) => setBaseDir(event.target.value)} placeholder="本機資料夾路徑；絕對圖片路徑可留空" />
         </label>
+        </>}
         <div className="fp-ext-tolerance-grid">
           <label>正常／瑕疵各自最低支持數
             <input aria-label="評估最低支持數" type="number" min={1} max={5000} value={minSupport} disabled={busy} onChange={(event) => setMinSupport(event.target.value)} />
@@ -308,15 +360,48 @@ export default function FalsePositiveEvaluationTraining({ caseData, onCaseUpdate
           <label>要求誤逮率下降（百分點）
             <input aria-label="要求誤逮率下降" type="number" min={0} max={100} step={0.1} value={minFpReduction} disabled={busy} onChange={(event) => setMinFpReduction(event.target.value)} />
           </label>
-          <button type="submit" className="run-button" data-testid="fp-run-paired-evaluation" disabled={busy || !baselineId || !candidateId || !manifestText.trim()}>
-            {busy ? "正在逐圖執行兩個模型…" : "執行前後模型評估"}
+          <button type="submit" className="run-button" data-testid="fp-run-paired-evaluation" disabled={
+            busy || evaluationRunning || !baselineId || !candidateId || (evaluationSource === "dataset" ? !preparedDataset : !manifestText.trim())
+          }>
+            {busy || evaluationRunning ? "正在逐圖執行兩個模型…" : "執行前後模型評估"}
           </button>
         </div>
       </form>
 
+      {evaluationJobs.jobs.length > 1 && <label className="fp-search-history-select">模型評估工作
+        <select value={currentJob?.id ?? ""} onChange={(event) => evaluationJobs.select(event.currentTarget.value)}>
+          {evaluationJobs.jobs.map((job) => <option key={job.id} value={job.id}>{job.id}</option>)}
+        </select>
+      </label>}
+      {currentJob && <div className="fp-comparison-job" data-testid="fp-evaluation-job">
+        <div role="status">
+          {({ queued: "等待評估", running: "正在執行評估", succeeded: currentJob.evaluation_id ? "模型評估已保存" : "正在保存評估結果",
+               cancelled: "已取消評估", failed: "評估失敗", interrupted: "評估中斷" })[currentJob.state]}
+          {evaluationRunning && currentJob.stage.startsWith("比較") && ` · ${currentJob.stage}`}
+        </div>
+        {evaluationRunning && <progress aria-label="模型評估進度" value={currentJob.progress} max={1} />}
+        {currentJob.error && <div>{currentJob.error}</div>}
+        {evaluationRunning && <button type="button" className="fp-secondary-button"
+          onClick={() => void evaluationJobs.change("cancel")}>取消評估</button>}
+        {["cancelled", "failed", "interrupted"].includes(currentJob.state) && <button type="button" className="fp-secondary-button"
+          onClick={() => void evaluationJobs.change("retry")}>重試評估</button>}
+        {currentJob.evaluation_id && <button type="button" className="fp-secondary-button"
+          onClick={() => setEvaluationId(currentJob.evaluation_id ?? "")}>查看評估結果</button>}
+      </div>}
+      {evaluationJobs.error && <div className="alert alert-error" role="alert">{evaluationJobs.error}
+        <button type="button" className="fp-secondary-button" onClick={evaluationJobs.reload}>重新讀取評估進度</button>
+      </div>}
+
       {latestEvaluation && <section className="fp-ext-results" data-testid="fp-paired-evaluation-result">
+        <label className="fp-search-history-select">評估紀錄
+          <select value={latestEvaluation.id} onChange={(event) => setEvaluationId(event.currentTarget.value)}>
+            {caseData.evaluations.slice().reverse().map((result) => <option key={result.id} value={result.id}>
+              {result.at.slice(0, 19)} · {result.manifest.purpose === "independent" ? "獨立改善驗收" : "報案回歸"} · {result.id}
+            </option>)}
+          </select>
+        </label>
         <div className={"fp-ext-parity " + (latestEvaluation.gate.status === "passed" ? "fp-ext-parity-matched" : "")}>
-          <strong>最近評估：{latestEvaluation.gate.status}</strong>
+          <strong>{gateLabels[latestEvaluation.gate.status] ?? latestEvaluation.gate.status}</strong>
           <span>{latestEvaluation.gate.reasons.join("；")}</span>
           <span>{latestEvaluation.baseline_profile.name} v{latestEvaluation.baseline_profile.revision} → {latestEvaluation.candidate_profile.name} v{latestEvaluation.candidate_profile.revision} · 資料集 {latestEvaluation.dataset_fingerprint.slice(0, 16)}</span>
         </div>

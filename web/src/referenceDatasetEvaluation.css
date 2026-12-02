@@ -1,0 +1,68 @@
+.fp-reference-evaluation {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  margin-bottom: 14px;
+}
+.fp-reference-evaluation p, .fp-reference-evaluation figure {
+  margin: 0;
+}
+.fp-reference-evaluation figure img {
+  display: block;
+  width: auto;
+  max-width: min(100%, 600px);
+  max-height: 460px;
+  object-fit: contain;
+}
+.fp-reference-evaluation figcaption {
+  margin-top: 4px;
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+.fp-reference-evaluation-modes,
+.fp-reference-review-fields {
+  min-width: 0;
+  border: 1px solid #dce4ee;
+  border-radius: 7px;
+  padding: 10px;
+}
+.fp-reference-evaluation legend {
+  padding: 0 4px;
+  font-weight: 700;
+}
+.fp-reference-evaluation-modes,
+.fp-reference-evaluation-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+.fp-reference-review-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 10px;
+}
+.fp-reference-review-fields label {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+}
+.fp-reference-evaluation-modes label,
+.fp-reference-review-fields label:has(input[type="checkbox"]) {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+}
+.fp-reference-review-fields .fp-reference-evaluation-actions {
+  grid-column: 1 / -1;
+}
+.fp-reference-evaluation .fp-ext-table th[scope="row"] {
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.fp-reference-evaluation .fp-ext-table input:not([type="checkbox"]) {
+  min-width: 7rem;
+}
+.fp-reference-evaluation > button {
+  justify-self: start;
+}

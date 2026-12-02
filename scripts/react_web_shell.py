@@ -66,7 +66,9 @@ import react_detector_attribution as detector_attribution
 import react_detector_batch as detector_batch
 import react_detector_heatmap_region as detector_heatmap_region
 import react_case_comparison as case_comparison
+import react_case_evaluation as case_evaluation
 from fp_reference_datasets import ReferenceDatasetRegistry, reference_dataset_router
+from fp_reference_evaluation import ReferenceEvaluationSelection, reference_evaluation_router
 from fp_reference_intake import reference_dataset_intake_router
 from explanation_summary import (
     QUESTION_NEEDS, QUESTION_TYPES, build_explanation_summary, preservation_review,
@@ -74,7 +76,6 @@ from explanation_summary import (
     verified_item_review,
 )
 from fp_external_evaluation import export_training as export_fp_training
-from fp_external_evaluation import paired_evaluation as run_fp_paired_evaluation
 from fp_case_search import add_candidate as add_fp_search_candidate
 from fp_case_search import record_search as record_fp_case_search
 from fp_case_search import search_case as run_fp_case_search
@@ -854,8 +855,10 @@ class RunFalsePositiveEvaluationRequest(BaseModel):
     baseline_profile_revision: int = Field(default=1, ge=1)
     candidate_profile_id: str = Field(min_length=1, max_length=64)
     candidate_profile_revision: int = Field(default=1, ge=1)
-    manifest: dict
+    manifest: dict | None = None
+    reference_dataset: ReferenceEvaluationSelection | None = None
     base_dir: str = Field(default="", max_length=4096)
+    background: bool = False
     min_support: int = Field(default=10, ge=1, le=5000)
     max_miss_increase: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     min_fp_reduction: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
@@ -1486,6 +1489,7 @@ def create_app(
     app.state.fp_case_store = FalsePositiveCaseStore()
     app.state.reference_dataset_registry = ReferenceDatasetRegistry(app.state.fp_case_store)
     app.include_router(reference_dataset_router(app.state.reference_dataset_registry))
+    app.include_router(reference_evaluation_router(app.state.reference_dataset_registry))
     app.state.external_model_registry = ExternalModelRegistry(app.state.fp_case_store.root)
     app.state.case_search_model_provider = case_search_model_provider
     app.state.fp_case_lock = threading.RLock()
@@ -2273,9 +2277,10 @@ def create_app(
             app.state.fp_case_store.root,
             {detector_attribution.TASK: "react_detector_attribution:work",
              detector_batch.TASK: "react_detector_batch:schedule",
-             case_comparison.TASK: "react_case_comparison:work"},
+             case_comparison.TASK: "react_case_comparison:work",
+             case_evaluation.TASK: "react_case_evaluation:work"},
             runtime_selector=lambda task, payload, root: (
-                None if task == case_comparison.TASK else detector_batch.runtime_for_task(task, payload, root)
+                None if task in {case_comparison.TASK, case_evaluation.TASK} else detector_batch.runtime_for_task(task, payload, root)
             ),
         )
         app.state.detector_job_manager = manager
@@ -2678,47 +2683,26 @@ def create_app(
 
     @app.post("/api/v1/fp-cases/{case_id}/evaluations", status_code=201)
     def evaluate_fp_case_models(
-        case_id: str, request: RunFalsePositiveEvaluationRequest
+        case_id: str, request: RunFalsePositiveEvaluationRequest, response: Response
     ) -> dict:
         with app.state.fp_case_lock:
             case = get_fp_case(case_id)
             check_fp_revision(case, request.expected_revision)
             case_snapshot = copy.deepcopy(case)
-        registry = app.state.external_model_registry
+        store = app.state.fp_case_store
+        models = app.state.external_model_registry
+        references = app.state.reference_dataset_registry
         try:
-            baseline_profile = registry.get(
-                request.baseline_profile_id, request.baseline_profile_revision
-            )
-            candidate_profile = registry.get(
-                request.candidate_profile_id, request.candidate_profile_revision
-            )
-            result = run_fp_paired_evaluation(
-                case_snapshot,
-                app.state.fp_case_store,
-                registry.runtime_config(
-                    request.baseline_profile_id, request.baseline_profile_revision
-                ),
-                registry.runtime_config(
-                    request.candidate_profile_id, request.candidate_profile_revision
-                ),
-                request.manifest,
-                base_dir=request.base_dir or None,
-                min_support=request.min_support,
-                max_miss_increase=request.max_miss_increase,
-                min_fp_reduction=request.min_fp_reduction,
-                baseline_profile={
-                    "id": baseline_profile["id"],
-                    "revision": baseline_profile["revision"],
-                    "name": baseline_profile["name"],
-                    "asset_sha256": baseline_profile["asset"]["sha256"],
-                },
-                candidate_profile={
-                    "id": candidate_profile["id"],
-                    "revision": candidate_profile["revision"],
-                    "name": candidate_profile["name"],
-                    "asset_sha256": candidate_profile["asset"]["sha256"],
-                },
-            )
+            payload = case_evaluation.prepare_case_evaluation(store, models, references, case_id, request)
+            if request.background:
+                manager = detector_manager()
+                compute_key = hashlib.sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
+                job = manager.submit(case_evaluation.TASK, payload, compute_key, context={"case_id": case_id})
+                response.status_code = 202
+                return {"job": evaluation_job_view(job)}
+            result = case_evaluation.evaluate(store, models, references, case_snapshot, payload)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="找不到指定的資料集或模型設定版本。") from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except Exception as exc:
@@ -2734,11 +2718,86 @@ def create_app(
         with app.state.fp_case_lock:
             latest = get_fp_case(case_id)
             check_fp_revision(latest, request.expected_revision)
-            saved = save_fp_case(case_snapshot)
+            evidence = next(row for row in case_snapshot["evidence"] if row["id"] == result["evidence_id"])
+            try:
+                case_evaluation.attach_result(store, latest, payload, {"evaluation": result, "evidence": evidence})
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            saved = save_fp_case(latest)
         saved_result = next(
             row for row in saved["evaluations"] if row["id"] == result["id"]
         )
         return {"case": saved, "evaluation": saved_result}
+
+    evaluation_job_path = "/api/v1/fp-cases/{case_id}/evaluation-jobs"
+
+    def evaluation_job_view(job):
+        value = {key: job[key] for key in ("id", "state", "stage", "progress")}
+        value["dataset_fingerprint"] = job["payload"]["dataset_fingerprint"]
+        if job["publication"]["state"] == "published":
+            value["evaluation_id"] = job["publication"]["evidence_id"]
+        if job["state"] in {"failed", "interrupted"}:
+            value["error"] = ("評估已中斷，可以重試。" if job["state"] == "interrupted"
+                              else "評估未完成，請檢查模型執行環境、影像或清單後再重試。")
+        return value
+
+    def get_case_evaluation_job(case_id, job_id):
+        store = detector_manager().store
+        try:
+            job = store.get(job_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail="找不到這筆模型評估工作。") from exc
+        if job["task"] != case_evaluation.TASK or job["context"].get("case_id") != case_id:
+            raise HTTPException(status_code=404, detail="找不到這筆模型評估工作。")
+        return store, job
+
+    @app.get(evaluation_job_path)
+    def list_case_evaluation_jobs(case_id: str) -> dict:
+        get_fp_case(case_id)
+        store = detector_manager().store
+        return {"items": [evaluation_job_view(job) for job in store.list(case_id=case_id)
+                          if job["task"] == case_evaluation.TASK]}
+
+    @app.get(evaluation_job_path + "/{job_id}")
+    def read_case_evaluation_job(case_id: str, job_id: str) -> dict:
+        _, job = get_case_evaluation_job(case_id, job_id)
+        return evaluation_job_view(job)
+
+    @app.post(evaluation_job_path + "/{job_id}/cancel")
+    def cancel_case_evaluation_job(case_id: str, job_id: str) -> dict:
+        store, _ = get_case_evaluation_job(case_id, job_id)
+        return evaluation_job_view(store.cancel(job_id))
+
+    @app.post(evaluation_job_path + "/{job_id}/retry", status_code=202)
+    def retry_case_evaluation_job(case_id: str, job_id: str) -> dict:
+        store, job = get_case_evaluation_job(case_id, job_id)
+        try:
+            case_evaluation.check_evaluation_input(
+                app.state.fp_case_store, app.state.reference_dataset_registry, job["payload"],
+            )
+            return evaluation_job_view(store.retry(job_id))
+        except (KeyError, OSError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail="無法重新執行原評估，請重新核對固定資料集。") from exc
+
+    @app.post(evaluation_job_path + "/{job_id}/result")
+    def publish_case_evaluation_job(case_id: str, job_id: str) -> dict:
+        store, job = get_case_evaluation_job(case_id, job_id)
+        if job["state"] != "succeeded":
+            raise HTTPException(status_code=409, detail="此模型評估尚未完成。")
+        try:
+            result = store.result(job_id)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail="評估結果缺失，請重新評估。") from exc
+        with app.state.fp_case_lock:
+            case = get_fp_case(case_id)
+            try:
+                changed = case_evaluation.attach_result(app.state.fp_case_store, case, job["payload"], result)
+            except (KeyError, ValueError) as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            saved = save_fp_case(case) if changed else public_case(case)
+        evaluation = next(row for row in saved["evaluations"] if row["id"] == result["evaluation"]["id"])
+        store.mark_published(job_id, case_id=case_id, evidence_id=evaluation["id"])
+        return {"case": saved, "evaluation": evaluation}
 
     @app.post("/api/v1/fp-cases/{case_id}/training-exports", status_code=201)
     def create_fp_training_export(

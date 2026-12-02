@@ -230,3 +230,61 @@ def test_bulk_case_write_rolls_back_new_case_on_later_revision_conflict(tmp_path
     assert store.list() == [refreshed]
     with store._connect() as con:
         assert con.execute("SELECT COUNT(*) FROM history").fetchone()[0] == 2
+
+
+def test_direct_intake_disallows_duplicate_names_and_confirms_uploaded_preview(tmp_path):
+    import uuid
+    from threading import RLock
+
+    from fp_reference_intake import reference_dataset_intake_router
+
+    client, registry = client_at(tmp_path)
+    client.app.include_router(reference_dataset_intake_router(registry, RLock()))
+    duplicates = post_preview(client, [("箔面.png", png()), ("箔面.png", png("blue"))], case_intake=True)
+    assert duplicates.status_code == 400 and "重複檔名" in duplicates.json()["detail"]
+    assert not list(registry.previews.iterdir())
+    unsupported = post_preview(client, [("batch.zip", make_zip([("a.png", png())]))], case_intake=True)
+    assert unsupported.status_code == 400
+
+    proposal = post_preview(client, [
+        ("箔面.png", png()), ("箔面.txt", b"0 .5 .5 .5 .5"),
+        ("正常.png", png("green")), ("正常.txt", b""), ("待覆核.png", png("blue")),
+    ], case_intake=True, annotation_role="ground_truth", class_map={"0": "刮痕"})
+    assert proposal.status_code == 200, proposal.text
+    preview = proposal.json()
+    assert [row["annotation"]["status"] for row in preview["images"]] == ["provided", "empty", "missing"]
+    preview_path = f"{PREFIX}/previews/{preview['preview_id']}"
+    assert client.get(f"{preview_path}/images/{preview['images'][0]['id']}").content == png()
+    assert client.get(PREFIX).json()["items"] == [] and not registry.store.list()
+    assert not list(registry.store.assets.iterdir())
+    assert client.post(preview_path, json={"name": "incorrect save path"}).status_code == 400
+    payload = {"operation_id": str(uuid.uuid4()), "source_kind": "screenshot", "mode": "split", "title": "批次中文"}
+    response = client.post(f"{preview_path}/intake", json=payload)
+    assert response.status_code == 200, response.text
+    imported = response.json()
+    cases = imported["cases"]
+    assert [case["title"] for case in cases] == ["批次中文 · 箔面.png", "批次中文 · 正常.png", "批次中文 · 待覆核.png"]
+    assert [case["sources"][0]["name"] for case in cases] == ["箔面.png", "正常.png", "待覆核.png"]
+    assert all(case["sources"][0]["kind"] == "screenshot" for case in cases)
+    assert len(cases[0]["items"]) == 1 and not cases[1]["items"] and not cases[2]["items"]
+    region = cases[0]["items"][0]
+    assert (region["origin"], region["review"]["verdict"], region["label"]) == ("imported_ground_truth", "pending", "刮痕")
+    assert client.post(f"{preview_path}/intake", json=payload).json() == imported
+    assert client.get(PREFIX).json()["items"] == [imported["dataset"]]
+    assert registry.load(imported["dataset"]["id"])["images"][0]["source"]["kind"] == "screenshot"
+    assert client.get(f"{preview_path}/images/{preview['images'][0]['id']}").status_code == 404
+
+    incoming = post_preview(client, [("補入.png", png("yellow"))], case_intake=True)
+    incoming_path = f"{PREFIX}/previews/{incoming.json()['preview_id']}/intake"
+    assert client.post(incoming_path, json=payload).status_code == 409
+    assert len(client.get(PREFIX).json()["items"]) == 1
+    advanced = registry.store.save(registry.store.load(cases[0]["id"]))
+    append_payload = {"operation_id": str(uuid.uuid4()), "mode": "append", "source_kind": "original", "case_id": advanced["id"]}
+    conflict = client.post(incoming_path, json={**append_payload, "expected_revision": 1})
+    assert conflict.status_code == 409
+    assert len(client.get(PREFIX).json()["items"]) == 1
+    appended = client.post(incoming_path, json={**append_payload, "expected_revision": advanced["revision"]})
+    assert appended.status_code == 200, appended.text
+    updated = appended.json()["cases"][0]
+    assert [source["kind"] for source in updated["sources"]] == ["screenshot", "original"]
+    assert appended.json()["dataset"]["name"] == advanced["title"]

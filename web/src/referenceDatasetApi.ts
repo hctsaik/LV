@@ -4,6 +4,7 @@ const path = "/api/v1/fp-reference-datasets";
 
 export type AnnotationRole = "prediction" | "ground_truth";
 export type ReferenceImportOptions = {
+  case_intake?: boolean;
   annotation_role: AnnotationRole;
   annotation_format: "yolo" | "csv" | "json";
   coordinates: "normalized" | "pixels";

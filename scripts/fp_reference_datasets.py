@@ -8,7 +8,7 @@ import re
 import shutil
 import time
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from threading import Lock
 from typing import Literal
 
@@ -19,7 +19,7 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
 from fp_case_store import FalsePositiveCaseStore, digest, utc_now
-from fp_reference_import import MAX_BYTES, MAX_FILES, prepare_import
+from fp_reference_import import IMAGE_SUFFIXES, MAX_BYTES, MAX_FILES, prepare_import
 
 
 PREFIX = "/api/v1/fp-reference-datasets"
@@ -31,6 +31,7 @@ IMAGE_ID = re.compile(r"image_[0-9a-f]{16}")
 
 
 class ImportOptions(BaseModel):
+    case_intake: bool = False
     annotation_role: Literal["prediction", "ground_truth"] = "prediction"
     annotation_format: Literal["yolo", "csv", "json"] = "yolo"
     coordinates: Literal["normalized", "pixels"] = "normalized"
@@ -68,12 +69,12 @@ def _public_images(images):
     return results
 
 
-def _summary(dataset: dict) -> dict:
+def reference_dataset_summary(dataset: dict) -> dict:
     return {**{key: dataset[key] for key in ("id", "name", "created_at")}, "image_count": len(dataset["images"])}
 
 
 def _public_dataset(dataset: dict) -> dict:
-    return {**_summary(dataset), "images": _public_images(dataset["images"]),
+    return {**reference_dataset_summary(dataset), "images": _public_images(dataset["images"]),
             "errors": dataset.get("errors", []), "unpaired": dataset.get("unpaired", [])}
 
 
@@ -90,7 +91,7 @@ class ReferenceDatasetRegistry:
         result = []
         for path in self.root.glob("dataset_*.json"):
             try:
-                result.append(_summary(self.load(path.stem)))
+                result.append(reference_dataset_summary(self.load(path.stem)))
             except (ValueError, OSError, KeyError, TypeError):
                 continue
         return sorted(result, key=lambda row: (row["created_at"], row["id"]), reverse=True)
@@ -126,7 +127,17 @@ class ReferenceDatasetRegistry:
         raise KeyError("找不到匯入預覽，請重新預覽")
 
     def make_preview(self, files: list[UploadFile], options: ImportOptions) -> dict:
-        preview = prepare_import(((upload.filename, upload.file.read()) for upload in files), **options.model_dump())
+        if options.case_intake:
+            names = [upload.filename for upload in files]
+            if len(set(names)) != len(names):
+                raise ValueError("本批有重複檔名，請改名，或到資料庫上傳保留目錄結構的 ZIP")
+            if options.annotation_format != "yolo" or any(
+                "/" in name or "\\" in name or PurePosixPath(name).suffix.lower() not in IMAGE_SUFFIXES | {".txt"}
+                for name in names
+            ):
+                raise ValueError("直接收案支援圖片與同名 YOLO TXT，有資料夾或其他格式請使用調查資料庫")
+        preview = prepare_import(((upload.filename, upload.file.read()) for upload in files),
+                                 **options.model_dump(exclude={"case_intake"}))
         preview_id = "preview_" + uuid.uuid4().hex
         directory = self._preview_path(preview_id)
         with self._lock:
@@ -138,28 +149,38 @@ class ReferenceDatasetRegistry:
             try:
                 for row in preview["images"]:
                     (directory / row["id"]).write_bytes(row.pop("data"))
-                _write_json(directory / "preview.json", preview)
+                _write_json(directory / "preview.json", {**preview, "case_intake": options.case_intake})
             except BaseException:
                 shutil.rmtree(directory, ignore_errors=True)
                 raise
         return {**preview, "preview_id": preview_id, "images": _public_images(preview["images"])}
 
-    def save(self, preview_id: str, name: str) -> dict:
+    def dataset_id_for_preview(self, preview_id: str) -> str:
+        self._preview_path(preview_id)
+        return "dataset_" + preview_id.removeprefix("preview_")
+
+    def save(self, preview_id: str, name: str, *, case_intake: bool = False, kind: str = "reference") -> dict:
         directory = self._preview_path(preview_id)
         if not name.strip():
             raise ValueError("請輸入資料集名稱")
-        dataset_id = "dataset_" + preview_id.removeprefix("preview_")
+        dataset_id = self.dataset_id_for_preview(preview_id)
         with self._lock:
             try:
-                return self.load(dataset_id)
+                dataset = self.load(dataset_id)
             except KeyError:
-                pass
+                dataset = None
+            if dataset is not None:
+                if bool(dataset.get("case_intake")) != case_intake:
+                    raise ValueError("匯入來源已變更，請重新預覽")
+                return dataset
             preview = self._read_preview(directory)
+            if bool(preview.get("case_intake")) != case_intake:
+                raise ValueError("匯入來源已變更，請重新預覽")
             if not preview["images"]:
                 raise ValueError("資料集至少需要一張有效圖片")
             for row in preview["images"]:
                 data = self._preview_bytes(directory, row)
-                row["source"] = self.store.ingest(data, row["name"], kind="reference")
+                row["source"] = self.store.ingest(data, row["name"], kind=kind)
             result = {**preview, "id": dataset_id, "name": name.strip(), "created_at": utc_now()}
             _write_json(self.root / (dataset_id + ".json"), result)
             shutil.rmtree(directory, ignore_errors=True)

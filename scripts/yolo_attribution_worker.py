@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 
@@ -195,13 +196,18 @@ def run_yolo_worker(
             (private / "image").write_bytes(image)
         env.update(YOLO_CONFIG_DIR=str(private / "settings"), MPLCONFIGDIR=str(private / "matplotlib"))
         try:
-            process = subprocess.run(
-                [str(interpreter), "-Bs", str(Path(__file__).resolve()), str(private)],
-                cwd=private, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=1800 if operation == "gradcam" else 120,
+            with subprocess.Popen(
+                [str(interpreter), "-Bs", str(Path(__file__).resolve()), str(private), "--monitor-parent"],
+                cwd=private, env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            )
-            response = json.loads(result.read_text(encoding="utf-8")) if process.returncode == 0 else {}
+            ) as process:
+                try:
+                    returncode = process.wait(timeout=1800 if operation == "gradcam" else 120)
+                except BaseException:
+                    process.kill()
+                    process.wait()
+                    raise
+            response = json.loads(result.read_text(encoding="utf-8")) if returncode == 0 else {}
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             raise ValueError("YOLO 執行程序中斷；請檢查本機固定版本環境再試。") from exc
         if "value" not in response:
@@ -257,5 +263,19 @@ def _worker(private):
     (private / "result.json").write_text(json.dumps(response, ensure_ascii=False, allow_nan=False), encoding="utf-8")
 
 
-if __name__ == "__main__" and len(sys.argv) == 2:
-    _worker(Path(sys.argv[1]))
+def _monitor_parent_pipe():
+    # Only the parent holds the write endpoint. Its exit or cancellation
+    # closes the pipe on Windows and POSIX even if it cannot run cleanup code.
+    try:
+        os.read(sys.stdin.fileno(), 1)
+    except OSError:
+        pass
+    os._exit(1)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[2] == "--monitor-parent":
+        threading.Thread(target=_monitor_parent_pipe, name="lv-yolo-parent-pipe", daemon=True).start()
+        _worker(Path(sys.argv[1]))
+    elif len(sys.argv) == 2:
+        _worker(Path(sys.argv[1]))

@@ -1,4 +1,4 @@
-"""Atomic case intake from a saved investigation dataset."""
+"""Atomic case intake from an investigation dataset or confirmed upload."""
 from __future__ import annotations
 
 import copy
@@ -13,7 +13,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from fp_case_store import checked_roi, digest, public_case, utc_now
-from fp_reference_datasets import PREFIX, ReferenceDatasetRegistry
+from fp_reference_datasets import PREFIX, ReferenceDatasetRegistry, reference_dataset_summary
 
 
 class DatasetIntakeRequest(BaseModel):
@@ -114,14 +114,21 @@ def _summary(cases, operation_id):
             "added_regions": sum(row["regions"] for row in receipts)}
 
 
-def intake_reference_dataset(registry: ReferenceDatasetRegistry, dataset_id: str, request: DatasetIntakeRequest):
-    store = registry.store
+def _check_intake_request(request: DatasetIntakeRequest) -> None:
     if request.mode == "append":
         if not request.case_id or request.expected_revision is None:
             raise ValueError("補入案件需要指定案件及其目前版本")
     elif request.case_id is not None or request.expected_revision is not None:
         raise ValueError("建立案件時請選擇合併或逐張建立")
 
+
+def _new_case_id(operation_id: str, index: int) -> str:
+    return "case_" + digest(f"{operation_id}/{index}".encode())[:16]
+
+
+def intake_reference_dataset(registry: ReferenceDatasetRegistry, dataset_id: str, request: DatasetIntakeRequest):
+    _check_intake_request(request)
+    store = registry.store
     operation_id = request.operation_id.hex
     signature = digest(json.dumps([dataset_id, request.model_dump(mode="json")], sort_keys=True).encode())
     rows = registry.load(dataset_id)["images"]
@@ -131,7 +138,7 @@ def intake_reference_dataset(registry: ReferenceDatasetRegistry, dataset_id: str
     if request.mode == "append":
         case_ids = [request.case_id]
     else:
-        case_ids = ["case_" + digest(f"{operation_id}/{index}".encode())[:16] for index in range(len(groups))]
+        case_ids = [_new_case_id(operation_id, index) for index in range(len(groups))]
     existing = []
     for case_id in case_ids:
         try:
@@ -176,16 +183,38 @@ def intake_reference_dataset(registry: ReferenceDatasetRegistry, dataset_id: str
         raise CaseIntakeConflict("案件已更新，請重新載入後再匯入") from exc
 
 
+def intake_uploaded_dataset(registry: ReferenceDatasetRegistry, preview_id: str, request: DatasetIntakeRequest):
+    _check_intake_request(request)
+    dataset_id = registry.dataset_id_for_preview(preview_id)
+    name = request.title.strip()
+    try:
+        dataset = registry.load(dataset_id)
+    except KeyError:
+        if request.mode == "append":
+            case = registry.store.load(request.case_id)
+            if case["revision"] != request.expected_revision:
+                raise CaseIntakeConflict("案件已更新，請重新載入後再匯入")
+            name = name or case["title"]
+        else:
+            try:
+                registry.store.load(_new_case_id(request.operation_id.hex, 0))
+            except KeyError:
+                pass
+            else:
+                raise CaseIntakeConflict("此匯入已使用不同設定，請重新確認匯入")
+        dataset = registry.save(preview_id, name or "報案圖片", case_intake=True, kind=request.source_kind)
+    if not dataset.get("case_intake"):
+        raise ValueError("匯入來源已變更，請重新預覽")
+    return {**intake_reference_dataset(registry, dataset_id, request), "dataset": reference_dataset_summary(dataset)}
+
+
 def reference_dataset_intake_router(registry: ReferenceDatasetRegistry, case_lock) -> APIRouter:
     router = APIRouter(prefix=PREFIX)
 
-    @router.post("/{dataset_id}/intake")
-    def intake(dataset_id: str, body: DatasetIntakeRequest):
-        if body.mode == "append" and not body.case_id:
-            raise HTTPException(422, detail="請先選擇要補入的誤逮案件")
+    def submit(operation, identity: str, body: DatasetIntakeRequest):
         with case_lock:
             try:
-                return intake_reference_dataset(registry, dataset_id, body)
+                return operation(registry, identity, body)
             except KeyError as exc:
                 raise HTTPException(404, detail="找不到資料集、案件或其影像紀錄") from exc
             except CaseIntakeConflict as exc:
@@ -194,5 +223,13 @@ def reference_dataset_intake_router(registry: ReferenceDatasetRegistry, case_loc
                 raise HTTPException(422, detail=str(exc)) from exc
             except OSError as exc:
                 raise HTTPException(422, detail="無法讀取資料集影像，請修復原始影像來源") from exc
+
+    @router.post("/{dataset_id}/intake")
+    def intake(dataset_id: str, body: DatasetIntakeRequest):
+        return submit(intake_reference_dataset, dataset_id, body)
+
+    @router.post("/previews/{preview_id}/intake")
+    def intake_upload(preview_id: str, body: DatasetIntakeRequest):
+        return submit(intake_uploaded_dataset, preview_id, body)
 
     return router

@@ -261,6 +261,55 @@ def improvement_gate(
     }
 
 
+def evaluation_runtime_config(registry, profile_id: str, revision: int | None = None) -> dict:
+    """Resolve one immutable deployment profile and verify its locally stored asset."""
+    profile = registry.get(profile_id, revision)
+    config = registry.runtime_config(profile["id"], profile["revision"])
+    if profile["asset"]["format"] == "pt":
+        # Only a registry-verified, inspected deployment checkpoint is eligible.
+        config["_evaluation_checkpoint_sha256"] = profile["asset"]["sha256"]
+    return config
+
+
+class _PinnedYoloEvaluationRuntime:
+    def __init__(self, config: dict, checkpoint_sha256: str):
+        self.config = config
+        self.checkpoint_sha256 = checkpoint_sha256
+        self.identity: dict | None = None
+
+    def infer(self, data: bytes) -> dict:
+        from yolo_attribution_worker import run_yolo_worker
+
+        run = run_yolo_worker(
+            "infer",
+            runtime_id=self.config["runtime_id"],
+            checkpoint=self.config["model_path"],
+            checkpoint_sha256=self.checkpoint_sha256,
+            trusted=True,
+            config=self.config,
+            image=data,
+        )
+        identity = {key: run[key] for key in ("contract", "contract_id", "runtime")}
+        if (
+            identity["contract"].get("model_sha256") != self.checkpoint_sha256
+            or run.get("image_sha256") != digest(data)
+            or (self.identity is not None and identity != self.identity)
+        ):
+            raise ValueError("評估推論的固定模型或圖片指紋不符")
+        self.identity = identity
+        return run
+
+
+def external_evaluation_runtime(config: dict):
+    if Path(config.get("model_path", "")).suffix.lower() != ".pt":
+        return Runtime(config)
+    worker_config = dict(config)
+    checkpoint_sha256 = worker_config.pop("_evaluation_checkpoint_sha256", None)
+    if not checkpoint_sha256:
+        raise ValueError("YOLO 評估需要已核對且固定版本的模型設定")
+    return _PinnedYoloEvaluationRuntime(worker_config, checkpoint_sha256)
+
+
 def paired_evaluation(
     case: dict,
     store,
@@ -274,9 +323,12 @@ def paired_evaluation(
     min_fp_reduction: float = 0.0,
     baseline_profile: dict | None = None,
     candidate_profile: dict | None = None,
+    runtime_factory=None,
+    progress=None,
 ) -> dict:
     snapshot, fingerprint = validate_evaluation_manifest(manifest, store, base_dir)
-    baseline, candidate = Runtime(baseline_config), Runtime(candidate_config)
+    factory = runtime_factory or external_evaluation_runtime
+    baseline, candidate = factory(baseline_config), factory(candidate_config)
     if (
         baseline.config["class_names"] != candidate.config["class_names"]
         or baseline.config["normal_classes"] != candidate.config["normal_classes"]
@@ -304,7 +356,7 @@ def paired_evaluation(
 
     output_rows: list[list[dict]] = [[], []]
     details = []
-    for row in snapshot["items"]:
+    for index, row in enumerate(snapshot["items"], 1):
         data = Path(row["path"]).read_bytes()
         if digest(data) != row["sha256"]:
             raise ValueError("評估圖片在執行期間變更；本次結果不發布")
@@ -327,8 +379,16 @@ def paired_evaluation(
                     for key, value in runs[1]["prediction"].items()
                     if key != "candidates"
                 },
+                **{
+                    f"{name}_provenance": {
+                        key: run[key] for key in ("contract_id", "input_sha256", "output_sha256") if key in run
+                    }
+                    for name, run in zip(("baseline", "candidate"), runs)
+                },
             }
         )
+        if progress is not None:
+            progress(index, len(snapshot["items"]))
     if any(digest(Path(row["path"]).read_bytes()) != row["sha256"] for row in snapshot["items"]):
         raise ValueError("評估資料在執行期間變更，請重新評估")
     scores = [

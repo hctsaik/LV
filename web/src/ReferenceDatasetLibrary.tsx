@@ -15,7 +15,7 @@ const emptyPair: Pairing = { image: "", annotation: "", role: "" };
 const defaultFields = { image: "", class: "class", x: "x", y: "y", w: "w", h: "h", score: "score" };
 const pageSize = 50;
 
-function DatasetContents({ contents, imageUrl }: {
+export function DatasetContents({ contents, imageUrl }: {
   contents: ReferenceDataset | ReferenceDatasetPreview;
   imageUrl: (imageId: string) => string;
 }) {
@@ -67,7 +67,8 @@ function DatasetContents({ contents, imageUrl }: {
   </>;
 }
 
-export function ReferenceDatasetLibrary({ onDatasetSaved }: {
+export function ReferenceDatasetLibrary({ datasets: savedDatasets, onDatasetSaved }: {
+  datasets?: ReferenceDatasetSummary[];
   onDatasetSaved?: (dataset: ReferenceDatasetSummary) => void;
 }) {
   const { t } = useUiLanguage();
@@ -84,9 +85,10 @@ export function ReferenceDatasetLibrary({ onDatasetSaved }: {
   const [pairs, setPairs] = useState<Pairing[]>([emptyPair]);
   const [draft, setDraft] = useState<{ data: ReferenceDatasetPreview; files: File[]; settings: string }>();
   const [activity, setActivity] = useState<"list" | "open" | "preview" | "save" | "discard">("list");
-  const [busy, setBusy] = useState(true);
+  const [busy, setBusy] = useState(!savedDatasets);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const available = savedDatasets ?? datasets;
   const classMap = Object.fromEntries(classRows.filter((row) => row.source.trim() && row.label.trim()).map((row) => [row.source.trim(), row.label.trim()]));
   const options: ReferenceImportOptions = {
     annotation_role: role,
@@ -111,12 +113,13 @@ export function ReferenceDatasetLibrary({ onDatasetSaved }: {
   };
 
   useEffect(() => {
+    if (savedDatasets) return;
     let current = true;
     void referenceDatasetApi.list().then(({ items }) => { if (current) setDatasets(items); })
       .catch((reason: Error) => { if (current) setError(reason.message); })
       .finally(() => { if (current) setBusy(false); });
     return () => { current = false; };
-  }, []);
+  }, [savedDatasets]);
 
   async function run(action: typeof activity, operation: () => Promise<void>) {
     setActivity(action);
@@ -236,14 +239,14 @@ export function ReferenceDatasetLibrary({ onDatasetSaved }: {
       })}>{t("Discard preview", "捨棄預覽")}</button>
     </div>}
     <h3>{t("Saved datasets", "已保存的資料集")}</h3>
-    {datasets.length > 0 ? <label>{t("Browse dataset", "瀏覽資料集")}
+    {available.length > 0 ? <label>{t("Browse dataset", "瀏覽資料集")}
       <select value={dataset?.id ?? ""} disabled={busy} data-testid="saved-reference-dataset" onChange={(event) => {
         const id = event.target.value;
         if (!id) return setDataset(undefined);
         void run("open", async () => setDataset(await referenceDatasetApi.get(id)));
       }}>
         <option value="">{t("Select a dataset", "選擇資料集")}</option>
-        {datasets.map((item) => <option key={item.id} value={item.id}>
+        {available.map((item) => <option key={item.id} value={item.id}>
           {item.name} · {item.image_count} {t("images", "張圖片")} · {item.created_at.slice(0, 10)}
         </option>)}
       </select>

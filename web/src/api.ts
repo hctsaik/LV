@@ -1697,6 +1697,16 @@ export type FalsePositiveEvaluation = {
   evidence_id: string;
 };
 
+export type FalsePositiveEvaluationJob = {
+  id: string;
+  state: "queued" | "running" | "succeeded" | "failed" | "cancelled" | "interrupted";
+  progress: number;
+  stage: string;
+  dataset_fingerprint: string;
+  evaluation_id?: string;
+  error?: string;
+};
+
 export type FalsePositiveTrainingExport = {
   id: string;
   at: string;
@@ -2830,23 +2840,44 @@ export const api = {
     "/api/v1/fp-cases/" + encodeURIComponent(caseId) + "/external-runs/"
       + encodeURIComponent(runId) + "/evidence.zip",
   ),
-  evaluateFalsePositiveCase: (caseId: string, input: {
+  startFalsePositiveEvaluation: (caseId: string, input: {
     expected_revision: number;
     baseline_profile_id: string;
     baseline_profile_revision: number;
     candidate_profile_id: string;
     candidate_profile_revision: number;
-    manifest: Record<string, unknown>;
+    manifest?: Record<string, unknown>;
+    reference_dataset?: {
+      dataset_id: string;
+      dataset_fingerprint: string;
+      purpose: "case_regression" | "independent";
+      independent_declared: boolean;
+      split_basis: string;
+      confirmations: Record<string, unknown>;
+    };
     base_dir?: string;
     min_support: number;
     max_miss_increase: number;
     min_fp_reduction: number;
-  }) => request<{ case: FalsePositiveCase; evaluation: FalsePositiveEvaluation }>(
+  }) => request<{ job: FalsePositiveEvaluationJob }>(
     "/api/v1/fp-cases/" + encodeURIComponent(caseId) + "/evaluations", {
       method: "POST",
-      body: JSON.stringify(input),
+      body: JSON.stringify({ ...input, background: true }),
     },
   ),
+  falsePositiveEvaluationJobs: (caseId: string) => request<{ items: FalsePositiveEvaluationJob[] }>(
+    "/api/v1/fp-cases/" + encodeURIComponent(caseId) + "/evaluation-jobs",
+  ),
+  falsePositiveEvaluationJob: (caseId: string, jobId: string, action?: "cancel" | "retry") =>
+    request<FalsePositiveEvaluationJob>(
+      "/api/v1/fp-cases/" + encodeURIComponent(caseId) + "/evaluation-jobs/" + encodeURIComponent(jobId) + (action ? "/" + action : ""),
+      action ? { method: "POST" } : undefined,
+    ),
+  saveFalsePositiveEvaluationResult: (caseId: string, jobId: string) =>
+    request<{ case: FalsePositiveCase; evaluation: FalsePositiveEvaluation }>(
+      "/api/v1/fp-cases/" + encodeURIComponent(caseId) + "/evaluation-jobs/" + encodeURIComponent(jobId) + "/result",
+      { method: "POST" },
+    ),
   exportFalsePositiveTraining: (caseId: string, input: {
     expected_revision: number;
     complete_images: string[];
