@@ -23,6 +23,34 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
+@pytest.fixture(autouse=True)
+def react_ui_locale(request, monkeypatch):
+    # Keep existing React journeys running against the English labels. Tests
+    # for the default language start with empty browser storage.
+    if not request.node.path.name.startswith("test_react_") or request.node.get_closest_marker("react_default_locale"):
+        return
+    playwright = pytest.importorskip("playwright.sync_api")
+
+    def keep_english(method):
+        def new_page(self, *args, **kwargs):
+            result = method(self, *args, **kwargs)
+            result.add_init_script("""(() => {
+                try {
+                    if (!localStorage.getItem('lv.interfaceLanguage')) {
+                        localStorage.setItem('lv.interfaceLanguage', 'en');
+                    }
+                    if (!localStorage.getItem('lv.visualize.setup')) {
+                        localStorage.setItem('lv.visualize.setup', '{"mode":"classifier","unit":"image"}');
+                    }
+                } catch {}
+            })()""")
+            return result
+        return new_page
+
+    monkeypatch.setattr(playwright.Browser, "new_page", keep_english(playwright.Browser.new_page))
+    monkeypatch.setattr(playwright.BrowserContext, "new_page", keep_english(playwright.BrowserContext.new_page))
+
+
 def _process_group_options() -> dict:
     if os.name == "nt":
         return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}

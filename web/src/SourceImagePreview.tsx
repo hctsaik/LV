@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "react";
+import { useUiLanguage } from "./UiLanguage";
 
 export default function SourceImagePreview({ src, filename, box }: {
   src: string;
   filename: string;
   box?: [number, number, number, number] | null;
 }) {
+  const { t } = useUiLanguage();
   const dialog = useRef<HTMLDialogElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const viewport = useRef<HTMLDivElement>(null);
@@ -24,7 +26,7 @@ export default function SourceImagePreview({ src, filename, box }: {
         setLoadError(false);
         setSize(undefined);
         setOpen(true);
-      }}>Open full-size image</button>
+      }}>{t("Open full-size image", "開啟原圖")}</button>
       <dialog ref={dialog} className="source-preview-dialog" aria-labelledby="source-preview-title" onClose={() => {
         setOpen(false);
         trigger.current?.focus();
@@ -34,24 +36,24 @@ export default function SourceImagePreview({ src, filename, box }: {
             <div><h2 id="source-preview-title" title={filename}>{filename}</h2>
               {size && <p>{size.width.toLocaleString()} × {size.height.toLocaleString()} px</p>}</div>
             <div className="source-preview-controls">
-              <div role="group" aria-label="Image zoom">
+              <div role="group" aria-label={t("Image zoom", "影像縮放")}>
                 <button type="button" className="workspace-secondary" aria-pressed={!actualSize} disabled={!size}
-                  onClick={() => setActualSize(false)}>Fit</button>
+                  onClick={() => setActualSize(false)}>{t("Fit", "符合視窗")}</button>
                 <button type="button" className="workspace-secondary" aria-pressed={actualSize} disabled={!size}
                   onClick={() => { setActualSize(true); viewport.current?.focus(); }}>100%</button>
               </div>
-              <button type="button" className="workspace-secondary" autoFocus onClick={() => dialog.current?.close()}>Close</button>
+              <button type="button" className="workspace-secondary" autoFocus onClick={() => dialog.current?.close()}>{t("Close", "關閉")}</button>
             </div>
           </header>
           <div className={`source-preview-viewport${actualSize ? " source-preview-actual" : ""}`} ref={viewport}
-            tabIndex={actualSize ? 0 : -1} role="region" aria-label="Full-size image viewport">
-            {loadError ? <p role="alert">The source image could not be loaded. Check that it is still available on this device.</p> : (
+            tabIndex={actualSize ? 0 : -1} role="region" aria-label={t("Full-size image viewport", "原圖檢視區")}>
+            {loadError ? <p role="alert">{t("The source image could not be loaded. Check that it is still available on this device.", "無法載入來源影像。請確認本機檔案仍可讀取。")}</p> : (
               <div className="source-preview-art">
                 <img src={src} alt={filename} onError={() => setLoadError(true)} onLoad={(event) => {
                   const { naturalWidth: width, naturalHeight: height } = event.currentTarget;
                   setSize({ width, height });
                 }} />
-                {box && <svg aria-label="Selected object bounding box" viewBox="0 0 1 1" preserveAspectRatio="none">
+                {box && <svg aria-label={t("Selected object bounding box", "所選物件框")} viewBox="0 0 1 1" preserveAspectRatio="none">
                   <rect x={box[0] - box[2] / 2} y={box[1] - box[3] / 2} width={box[2]} height={box[3]} />
                 </svg>}
               </div>

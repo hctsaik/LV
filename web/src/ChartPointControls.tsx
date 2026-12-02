@@ -1,5 +1,6 @@
 import { useId, useRef, useState, type KeyboardEvent } from "react";
 import type { CoverageCandidatePoint, EmbeddingPoint } from "./api";
+import { useUiLanguage } from "./UiLanguage";
 import "./chartControls.css";
 
 type ChartPointControlsProps = {
@@ -47,6 +48,7 @@ export default function ChartPointControls({
 }
 
 export function ChartPointList({ entries }: { entries: ChartPointEntry[] }) {
+  const { t } = useUiLanguage();
   const helpId = useId();
   const [activeKey, setActiveKey] = useState("");
   const buttons = useRef(new Map<string, HTMLButtonElement>());
@@ -70,20 +72,20 @@ export function ChartPointList({ entries }: { entries: ChartPointEntry[] }) {
 
   if (!entries.length) return null;
   return (
-    <div className="chart-point-controls" role="group" aria-label="Keyboard point selection" aria-describedby={helpId}>
-      <p id={helpId}>Use arrow keys to browse points. Press Enter or Space to select.</p>
+    <div className="chart-point-controls" role="group" aria-label={t("Keyboard point selection", "以鍵盤選取資料點")} aria-describedby={helpId}>
+      <p id={helpId}>{t("Use arrow keys to browse points. Press Enter or Space to select.", "以方向鍵瀏覽資料點，按 Enter 或空白鍵選取。")}</p>
       {entries.map(({ key, filename, selected, metadata, testId, toggle }, position) => {
         const active = activePosition === position;
         return (
           <button type="button" className="chart-point-target" key={key}
             ref={(button) => { if (button) buttons.current.set(key, button); else buttons.current.delete(key); }}
             data-testid={testId} tabIndex={active ? 0 : -1} aria-pressed={selected}
-            aria-label={`Select ${filename}, ${metadata}, point ${position + 1} of ${entries.length}`}
+            aria-label={t(`Select ${filename}, ${metadata}, point ${position + 1} of ${entries.length}`, `選取 ${filename}，${metadata}，第 ${position + 1}／${entries.length} 點`)}
             onFocus={() => setActiveKey(key)} onKeyDown={(event) => moveFocus(event, position)}
             onClick={toggle}>
             {active && <>
               <span className="chart-point-name"><strong title={filename}>{filename}</strong><small>{metadata}</small></span>
-              <span className="chart-point-state" aria-hidden="true">{selected ? "Selected · " : ""}{position + 1}/{entries.length}</span>
+              <span className="chart-point-state" aria-hidden="true">{selected ? t("Selected · ", "已選取 · ") : ""}{position + 1}/{entries.length}</span>
             </>}
           </button>
         );

@@ -58,6 +58,17 @@ def record_readback(round_id: str, summary: dict) -> None:
     _append(row)
 
 
+def start_recovered_readback(summary: dict, n_sent: int) -> str:
+    """Create a recovered round in one durable event, including the batch and its read-back."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    round_id = f"r{stamp}-{uuid.uuid4().hex[:6]}"
+    _append({
+        "kind": "start", "round_id": round_id, "strategy": "readback-recovered",
+        "params": {}, "tool": "readback", "initial_readback": summary, "initial_n_sent": int(n_sent),
+    })
+    return round_id
+
+
 def attach_metric(round_id: str, name: str, value: float,
                   source: str, note: str = "") -> None:
     _append({"kind": "metric", "round_id": round_id, "name": name,
@@ -95,12 +106,19 @@ def load_rounds() -> list[dict]:
     for row in _iter_valid_events():
         rid = row["round_id"]
         if row["kind"] == "start":
+            initial = row.get("initial_readback")
+            if not isinstance(initial, dict) or not initial.get("batch_id"):
+                initial = None
+            initial_sent = int(row.get("initial_n_sent") or 0) if initial else 0
             rounds.setdefault(rid, {
                 "round_id": rid, "ts": row.get("ts", ""),
                 "strategy": row.get("strategy", ""), "params": row.get("params", {}),
                 "tool": row.get("tool", ""), "note": row.get("note", ""),
-                "batches": [], "n_sent": 0,
-                "readbacks": [], "n_labeled": 0, "n_changed": 0,
+                "batches": ([{"batch_id": initial["batch_id"], "n_sent": initial_sent}] if initial else []),
+                "n_sent": initial_sent,
+                "readbacks": [initial] if initial else [],
+                "n_labeled": int(initial.get("n_labeled") or 0) if initial else 0,
+                "n_changed": int(initial.get("n_changed") or 0) if initial else 0,
                 "metrics": [], "evaluations": [],
             })
         else:

@@ -1,0 +1,23 @@
+.anomaly-sampling-content { display: grid; gap: 14px; margin-top: 12px; }
+.anomaly-workflow-steps { display: flex; flex-wrap: wrap; gap: 8px; }
+.anomaly-workspace :is(h2, h3)[tabindex] { scroll-margin-top: 90px; }
+.anomaly-sampling-content > label { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.anomaly-sampling-modes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.anomaly-sampling-modes button { display: grid; gap: 6px; padding: 12px; text-align: left; background: var(--lv-surface, #fff); color: inherit; border: 1px solid var(--lv-border, #d7deea); border-radius: 8px; }
+.anomaly-sampling-modes button[aria-pressed="true"] { background: #edf4ff; border-color: #447bd0; color: #1e477f; }
+.anomaly-sampling-modes button:disabled { opacity: .58; }
+.anomaly-sampling-wall { display: grid; grid-template-columns: repeat(var(--sampling-columns, 3), minmax(0, 1fr)); gap: 8px; }
+.anomaly-sampling-wall:empty { display: none; }
+.anomaly-sampling-wall figure { display: grid; align-content: start; gap: 6px; margin: 0; min-width: 0; }
+.anomaly-sampling-wall img { width: 100%; object-fit: contain; background: #f4f7fb; border-radius: 6px; }
+.anomaly-sampling-wall figcaption { display: grid; font-size: 11px; overflow-wrap: anywhere; }
+.anomaly-sampling-actions, .anomaly-reference-pages { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.anomaly-reference-picker { min-width: 0; border: 1px solid var(--lv-border, #e3e9f1); border-radius: 8px; }
+.anomaly-reference-picker .anomaly-persist-controls { grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr)); }
+.anomaly-reference-picker input { width: 100%; padding: 8px; }
+.anomaly-reference-pages { margin-top: 8px; }
+.anomaly-reference-image { width: 160px; max-width: 100%; max-height: 160px; object-fit: contain; margin-top: 8px; }
+.anomaly-inline-explanation { grid-column: 1 / -1; padding: 8px; border: 1px solid var(--lv-border, #e3e9f1); border-radius: 8px; }
+.anomaly-inline-explanation fieldset { min-width: 0; padding: 0; border: 0; }
+.anomaly-inline-explanation .anomaly-sampling-wall img { height: auto; max-height: 240px; }
+@media (max-width: 600px) { .anomaly-sampling-wall { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

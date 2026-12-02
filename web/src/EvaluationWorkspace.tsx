@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { api, type ActiveLearningRound, type DetectionEvaluation } from "./api";
+import { useUiLanguage } from "./UiLanguage";
 
 export default function EvaluationWorkspace() {
+  const { t } = useUiLanguage();
   const [folders, setFolders] = useState<string[]>([]);
   const [folderDraft, setFolderDraft] = useState("");
   const [predictionFile, setPredictionFile] = useState<File | null>(null);
@@ -32,10 +34,9 @@ export default function EvaluationWorkspace() {
     return () => { active = false; };
   }, []);
 
-  function addFolder(path: string, grantId?: string) {
+  function addFolder(path: string) {
     const normalized = path.trim();
     if (!normalized) return;
-    if (grantId) api.rememberFolderGrant(normalized, grantId);
     setResult(null);
     setAttachedRoundId("");
     setFolders((current) => current.includes(normalized) ? current : [...current, normalized]);
@@ -46,20 +47,13 @@ export default function EvaluationWorkspace() {
     setError("");
     setNotice("");
     if (!window.cimHost?.chooseFile) {
-      setNotice("Native folder picker is unavailable in browser mode. Enter the local dataset path below.");
+      setNotice(t("Native folder picker is unavailable in browser mode. Enter the local dataset path below.", "請在下方輸入本機資料集的路徑。"));
       return;
     }
     try {
-      const selected = await window.cimHost.chooseFile();
-      if (selected.canceled) return;
-      const paths = selected.paths?.length ? selected.paths : selected.path ? [selected.path] : [];
-      if (!paths.length) throw new Error("The native host did not return a folder path.");
-      if (selected.grant_id && paths.length !== 1) {
-        throw new Error("Choose one folder at a time so NativeApp can scope its permission.");
-      }
-      paths.forEach((path) => addFolder(path, selected.grant_id));
+      api.acceptFolderSelection(await window.cimHost.chooseFile()).forEach(addFolder);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not choose the dataset folder.");
+      setError(reason instanceof Error ? reason.message : t("Could not choose the dataset folder.", "無法選取資料集的資料夾。"));
     }
   }
 
@@ -67,11 +61,11 @@ export default function EvaluationWorkspace() {
     setError("");
     setNotice("");
     if (!folders.length) {
-      setError("Select at least one dataset folder.");
+      setError(t("Select at least one dataset folder.", "請至少選擇一個資料集的資料夾。"));
       return;
     }
     if (!predictionFile) {
-      setError("Choose predictions.csv before running the evaluation.");
+      setError(t("Choose predictions.csv before running the evaluation.", "請先選擇 predictions.csv，再執行評估。"));
       return;
     }
     setBusy(true);
@@ -137,7 +131,7 @@ export default function EvaluationWorkspace() {
     <main className="evaluation-page" aria-labelledby="evaluation-title" data-testid="evaluation-workspace">
       <header className="evaluation-header">
         <div>
-          <div className="eyebrow">DETECTION EVALUATION</div>
+          <div className="eyebrow">{t("DETECTION EVALUATION", "預測評估")}</div>
           <h1 id="evaluation-title">在共識子集上評估偵測結果</h1>
           <p>匯入 YOLO ground truth、模型 predictions 與可選的 consensus set，依 IoU 計算逐類 recall、漏抓與混淆。</p>
         </div>
@@ -146,7 +140,7 @@ export default function EvaluationWorkspace() {
         </button>
       </header>
 
-      <section className="evaluation-inputs" aria-label="Evaluation inputs">
+      <section className="evaluation-inputs" aria-label={t("Evaluation inputs", "評估資料與設定")}>
         <div className="evaluation-card">
           <div className="section-heading"><span className="step-number">01</span><h2>資料集資料夾</h2></div>
           <p className="field-note">每個資料夾需包含 images/ 和 labels/；多個資料夾的影像檔名必須唯一。</p>
@@ -158,7 +152,7 @@ export default function EvaluationWorkspace() {
           <div className="folder-input-row">
             <input
               id="evaluation-folder-path"
-              aria-label="Dataset folder path"
+              aria-label={t("Dataset folder path", "資料集資料夾路徑")}
               value={folderDraft}
               onChange={(event) => setFolderDraft(event.target.value)}
               onKeyDown={(event) => {
@@ -169,14 +163,14 @@ export default function EvaluationWorkspace() {
               }}
               placeholder="D:\\dataset"
             />
-            <button type="button" className="add-folder" aria-label="Add dataset folder" onClick={() => addFolder(folderDraft)}>+</button>
+            <button type="button" className="add-folder" aria-label={t("Add dataset folder", "加入資料集資料夾")} onClick={() => addFolder(folderDraft)}>+</button>
           </div>
-          <ul className="folder-list" aria-label="Selected evaluation folders" data-testid="evaluation-folder-list">
+          <ul className="folder-list" aria-label={t("Selected evaluation folders", "選取的評估資料夾")} data-testid="evaluation-folder-list">
             {folders.map((path) => (
-              <li key={path} title={path}>
+              <li key={path} title={api.folderTitle(path)}>
                 <span className="folder-chip-dot" />
-                <span className="folder-chip-name">{path}</span>
-                <button type="button" aria-label={`Remove ${path}`} onClick={() => { setResult(null); setFolders((current) => current.filter((item) => item !== path)); }}>×</button>
+                <span className="folder-chip-name" title={api.folderTitle(path)}>{api.folderName(path)}</span>
+                <button type="button" aria-label={t(`Remove ${api.folderTitle(path)}`, `移除 ${api.folderTitle(path)}`)} onClick={() => { setResult(null); setFolders((current) => current.filter((item) => item !== path)); }}>×</button>
               </li>
             ))}
           </ul>
@@ -232,7 +226,7 @@ export default function EvaluationWorkspace() {
       {result && <section className="evaluation-results" aria-label="Evaluation results" data-testid="evaluation-results">
         <div className="evaluation-result-heading">
           <div>
-            <div className="eyebrow">RESULTS</div>
+            <div className="eyebrow">{t("RESULTS", "評估結果")}</div>
             <h2>偵測評估結果</h2>
             <p>共分析 {result.image_count} 張含 GT 的影像；prediction CSV 對應 {result.prediction_image_count} 個檔名。</p>
           </div>

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import json
+from tempfile import TemporaryDirectory
 from collections import Counter
 from pathlib import Path
 
@@ -217,9 +218,6 @@ def pca2d(gmean_good, gmean_bad) -> dict:
 
 def export_report(result: dict, out_dir) -> dict:
     """熱圖 PNG + regions.csv + 對照圖 + summary.json → out_dir。絕不寫來源。"""
-    from anomaly_heatmap import render_heatmap
-    from safe_io import safe_open_image
-
     out = Path(out_dir).resolve()
     sources = result.get("good_dirs", [result["good_dir"]]) + result.get(
         "bad_dirs", [result["bad_dir"]])
@@ -228,8 +226,17 @@ def export_report(result: dict, out_dir) -> dict:
         if out == src or src in out.parents:
             raise ValueError(f"匯出目錄不得在來源資料夾內:{out}(來源 {src})")
     out.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".lv-groupdiff-", dir=out) as directory:
+        staged = _write_report_files(result, Path(directory))
+        files = [str(source.replace(out / source.name)) for source in staged]
+    return {"out_dir": str(out), "files": files}
 
-    files: list[str] = []
+
+def _write_report_files(result: dict, out: Path) -> list[Path]:
+    from anomaly_heatmap import render_heatmap
+    from safe_io import safe_open_image
+
+    files = []
     suffix = "" if result["verdict"] else "_未達顯著"
     vmax = float(max(float(np.max(result["z_map"])), result["threshold_z"], 1e-9))
     for tag, key in (("good", "base_good"), ("bad", "base_bad")):
@@ -239,7 +246,7 @@ def export_report(result: dict, out_dir) -> dict:
         img = render_heatmap(result["z_map"], base, alpha=0.55, vmin=0.0, vmax=vmax)
         f = out / f"heatmap_{tag}{suffix}.png"
         img.save(f)
-        files.append(str(f))
+        files.append(f)
 
     fcsv = out / "regions.csv"
     with open(fcsv, "w", newline="", encoding="utf-8-sig") as fh:
@@ -251,7 +258,7 @@ def export_report(result: dict, out_dir) -> dict:
             w.writerow([r["rank"], f"{r['peak_z']:.4f}", f"{r['mean_z']:.4f}",
                         r["pct"], r["text"],
                         f"{x0:.6f}", f"{y0:.6f}", f"{x1:.6f}", f"{y1:.6f}"])
-    files.append(str(fcsv))
+    files.append(fcsv)
 
     for r in result["regions"]:
         imgs = region_compare_images(result, r, n_each=3)
@@ -271,7 +278,7 @@ def export_report(result: dict, out_dir) -> dict:
             x += t.size[0] + gap
         f = out / f"region_{r['rank']:02d}.png"
         canvas.save(f)
-        files.append(str(f))
+        files.append(f)
 
     fsum = out / "summary.json"
     fsum.write_text(json.dumps(
@@ -282,5 +289,5 @@ def export_report(result: dict, out_dir) -> dict:
          "alignment_warning": result["alignment_warning"],
          "warn_msgs": result["warn_msgs"], "meta": result["meta"]},
         ensure_ascii=False, indent=2), encoding="utf-8")
-    files.append(str(fsum))
-    return {"out_dir": str(out), "files": files}
+    files.append(fsum)
+    return files

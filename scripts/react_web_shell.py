@@ -10,6 +10,7 @@ import logging
 import math
 import mimetypes
 import os
+import re
 import tempfile
 import threading
 import uuid
@@ -17,7 +18,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from io import BytesIO, StringIO
@@ -30,7 +31,6 @@ from pydantic import BaseModel, Field
 import numpy as np
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
-from sklearn.neighbors import NearestNeighbors
 from starlette.responses import JSONResponse, Response
 from starlette.staticfiles import StaticFiles
 from PIL import Image
@@ -91,7 +91,13 @@ from react_compare import (
     run_comparison,
 )
 from react_coverage import (
+    COVERAGE_SPARSE_PERCENTILE,
+    coverage_block_projection,
+    coverage_has_annotations,
+    coverage_object_blocks,
     coverage_projection,
+    coverage_radius,
+    coverage_root_causes,
     coverage_sparsity,
     sparse_threshold,
 )
@@ -122,7 +128,9 @@ from class_similarity_threshold import (
     validate_heldout as validate_class_similarity_heldout,
     workload_curve as class_similarity_workload_curve,
 )
-from react_visualize import JobCancelled, VisualizationInputError, run_image_visualization
+from react_visualize import (
+    JobCancelled, VisualizationInputError, legacy_object_crop_jpeg, legacy_object_crop_name, run_image_visualization,
+)
 from safe_io import safe_open_image
 
 API_VERSION = "1"
@@ -154,6 +162,7 @@ class CreateVisualizationJob(BaseModel):
     mode: Literal["classifier", "detector"] = "classifier"
     unit: Literal["image", "object"] = "image"
     class_names: list[str] = Field(default_factory=list, max_length=256)
+    prefer_class_names: bool = False
     object_policy: ComparisonObjectPolicy | None = None
     model_id: str | None = Field(default=None, min_length=1, max_length=128)
     method: str = "pca"
@@ -163,10 +172,53 @@ class CreateVisualizationJob(BaseModel):
     umap_rebuild: bool = False
 
 
+class VisualizePredictionFolder(BaseModel):
+    prediction_folder: str | None = Field(default=None, max_length=4096)
+    prediction_folder_grant_id: str | None = Field(default=None, max_length=256)
+
+
+class VisualizePredictionMining(VisualizePredictionFolder):
+    iou: float = Field(default=0.5, ge=0.1, le=0.9)
+    low_conf: float = Field(default=0.5, ge=0.05, le=0.95)
+
+
+class VisualizeSampling(VisualizePredictionFolder):
+    model_id: str = Field(min_length=1, max_length=128)
+    count: int = Field(ge=1, le=200)
+    strategy: Literal["fps", "hybrid"] = "fps"
+    uncertainty: Literal["outlier", "disagreement", "low_conf"] = "outlier"
+    seed_from_curation: bool = False
+    oversample: int = Field(default=3, ge=2, le=10)
+    weak_quota: bool = False
+    skip_handled: bool = True
+
+
+class VisualizeSampleExport(BaseModel):
+    indices: list[int] = Field(min_length=1, max_length=200)
+
+
+class VisualizeReviewHandoff(VisualizePredictionMining):
+    kind: Literal["sampling", "prediction", "selection"]
+    indices: list[int] = Field(min_length=1, max_length=10000)
+    queue: Literal["fn", "fp", "confused", "low_conf"] = "fn"
+    sampling_strategy: Literal["fps", "hybrid"] = "fps"
+    uncertainty: Literal["outlier", "disagreement", "low_conf"] = "outlier"
+    oversample: int = Field(default=3, ge=2, le=10)
+    count: int = Field(default=12, ge=1, le=200)
+    include_handled: bool = False
+    selection_source: Literal["selection", "viewer"] = "selection"
+    selection_task: Literal["fresh", "verify", "relabel", "adjudicate"] = "relabel"
+    model_id: str | None = Field(default=None, min_length=1, max_length=128)
+    seed_source: Literal["gt", "pred"] | None = None
+    new_round: bool = True
+    round_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+
 class CreateObjectPolicyAutotuneJob(BaseModel):
     folders: list[str] = Field(min_length=1, max_length=32)
     folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
     class_names: list[str] = Field(default_factory=list, max_length=256)
+    prefer_class_names: bool = False
     model_id: str = Field(min_length=1, max_length=128)
 
 
@@ -178,6 +230,7 @@ class ObjectPolicyProfileMatchRequest(BaseModel):
     folders: list[str] = Field(min_length=1, max_length=32)
     folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
     class_names: list[str] = Field(default_factory=list, max_length=256)
+    prefer_class_names: bool = False
 
 
 class CreateClassSimilarityJob(BaseModel):
@@ -245,10 +298,13 @@ def _resolve_nativeapp_folder_grant(grant_id: str, app_id: str) -> Path:
             "NATIVEAPP_HOST_UNAVAILABLE",
             "The NativeApp host connection is unavailable. Reopen the app from NativeApp and choose the folder again.",
         )
-    body = json.dumps({"app_id": app_id, "grant_id": grant_id}).encode("utf-8")
+    body = {"app_id": app_id, "grant_id": grant_id}
+    instance_id = os.environ.get("NATIVEAPP_INSTANCE_ID", "").strip()
+    if instance_id:
+        body["instance_id"] = instance_id
     request = urllib.request.Request(
         base + "/host/grants/resolve",
-        data=body,
+        data=json.dumps(body).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
@@ -274,8 +330,11 @@ def _resolve_nativeapp_folder_grant(grant_id: str, app_id: str) -> Path:
             "NativeApp returned a folder permission for a different app.",
         )
     try:
-        selected = Path(str(payload.get("path") or "")).expanduser().resolve(strict=True)
-    except (OSError, RuntimeError) as exc:
+        selected_path = payload.get("path")
+        if not isinstance(selected_path, str) or not Path(selected_path).is_absolute():
+            raise ValueError("invalid absolute path in grant response")
+        selected = Path(selected_path).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as exc:
         raise _folder_permission_error(
             403,
             "FOLDER_GRANT_REJECTED",
@@ -324,6 +383,15 @@ def _resolve_nativeapp_folder_list(
                 "FOLDER_GRANT_REQUIRED",
                 "Choose each image folder with the NativeApp folder picker before running the analysis.",
             )
+        if submitted_path.startswith("@nativeapp-folder:"):
+            if submitted_path != f"@nativeapp-folder:{grant_id}":
+                raise _folder_permission_error(
+                    403,
+                    "FOLDER_GRANT_MISMATCH",
+                    "The selected folder no longer matches its NativeApp permission. Choose it again.",
+                )
+            resolved.append(str(_resolve_nativeapp_folder_grant(grant_id, app_id)))
+            continue
         granted_path = _resolve_nativeapp_folder_grant(grant_id, app_id)
         try:
             displayed_path = Path(submitted_path).expanduser().resolve(strict=True)
@@ -485,13 +553,15 @@ class CreateAnomalyModelJobRequest(BaseModel):
     folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
     model_id: str = Field(min_length=1, max_length=128)
     score_mode: Literal["patch", "object"] = "patch"
-    target_res: Literal[224, 336, 448] = 224
+    target_res: Literal[224, 336, 448, 560] = 224
+    mode: Literal["one_stage", "two_stage"] = "two_stage"
     sample_n: int = Field(default=64, ge=1, le=10000)
     label_semantic: Literal["object", "defect"] = "object"
     n_min: int = Field(default=8, ge=2, le=10000)
     object_source: Literal["yolo", "whole_image"] = "yolo"
     class_names: list[str] = Field(default_factory=list, max_length=256)
-    confirmed: dict[str, Literal["good", "bad"]] = Field(default_factory=dict)
+    confirmed: dict[str, Literal["good", "bad"]] = Field(default_factory=dict, max_length=10000)
+    training_model_id: str | None = Field(default=None, pattern=r"^am_[0-9a-f]{16}$")
 
 
 class CreateFewshotSampleBankJobRequest(BaseModel):
@@ -532,7 +602,9 @@ class ExportFewshotCandidatesRequest(BaseModel):
 class CreateFewshotMonitorWorkspaceRequest(BaseModel):
     sample_bank_id: str = Field(min_length=36, max_length=36)
     target_folders: list[str] = Field(min_length=1, max_length=32)
+    folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
     workspace_dir: str = Field(min_length=1, max_length=4096)
+    workspace_folder_grant_id: str | None = Field(default=None, min_length=1, max_length=256)
     k: int = Field(default=100, ge=10, le=500, multiple_of=10)
 
 
@@ -559,6 +631,81 @@ class ReapplyAnomalyRunRequest(BaseModel):
     confirmed: dict[str, Literal["good", "bad", ""]] = Field(default_factory=dict, max_length=10000)
 
 
+class AnomalyMethodRunRequest(BaseModel):
+    run_id: str = Field(min_length=1, max_length=128)
+    expected_revision: int = Field(ge=1)
+    group_by_folder: bool = False
+    metadata_field: str | None = Field(default=None, min_length=1, max_length=256)
+
+
+class AnomalyMethodMetadataRequest(BaseModel):
+    expected_revision: int = Field(ge=1)
+    csv_text: str = Field(min_length=1, max_length=5_000_000)
+
+
+class AnomalyReferenceRequest(BaseModel):
+    reference_run_id: str | None = Field(default=None, max_length=128)
+    reference_model_id: str | None = Field(default=None, pattern=r"^am_[0-9a-f]{16}$")
+    reference_index: int | None = Field(default=None, ge=0)
+
+
+class AnomalySimilarRequest(AnomalyReferenceRequest):
+    expected_revision: int = Field(ge=1)
+    k: int = Field(default=12, ge=1, le=48)
+
+
+class AnomalyPatchPredictionsRequest(BaseModel):
+    expected_revision: int = Field(ge=1)
+    quantile: float = Field(default=0.98, ge=0.90, le=0.999, allow_inf_nan=False)
+    min_area_frac: float = Field(default=0.001, ge=0.0001, le=0.02, allow_inf_nan=False)
+
+
+class ExplainAnomalyRecordRequest(BaseModel):
+    expected_revision: int = Field(ge=1)
+    method: Literal["attention", "gradcam"]
+    scope: Literal["object_crop", "whole_image"] = "object_crop"
+    attention_method: Literal["last_layer_head_mean", "single_head", "rollout"] = "last_layer_head_mean"
+    head_index: int | None = Field(default=None, ge=0, le=63)
+    target_class: str | None = Field(default=None, max_length=256)
+    display_mode: Literal["signed", "positive"] = "signed"
+    opacity: float = Field(default=0.45, ge=0.0, le=1.0, allow_inf_nan=False)
+    grid: bool = False
+
+
+class AnomalyQueueTransferRequest(BaseModel):
+    expected_revision: int = Field(ge=1)
+    indices: list[int] = Field(min_length=1, max_length=48)
+    strategy: Literal["novelty", "confusion", "balanced", "pure", "similar"]
+    include_handled: bool = False
+    new_round: bool = True
+
+
+class AnomalySelectionRequest(AnomalyReferenceRequest):
+    target_folders: list[str] = Field(min_length=1, max_length=32)
+    folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
+    objective: Literal["novelty", "uncertain", "confusion", "similar"] = "novelty"
+    k: int = Field(default=100, ge=10, le=500, multiple_of=10)
+
+
+class AnomalyBatchRequest(AnomalySelectionRequest):
+    resume: bool = True
+
+
+class AnomalyMonitorRequest(AnomalySelectionRequest):
+    workspace_dir: str = Field(min_length=1, max_length=4096)
+    workspace_grant_id: str | None = Field(default=None, max_length=256)
+
+
+class AnomalySelectionCurationRequest(BaseModel):
+    indices: list[int] = Field(min_length=1, max_length=500)
+
+
+class AnomalyMonitorLabelRequest(BaseModel):
+    item_id: str = Field(min_length=1, max_length=256)
+    decision: Literal["good", "defect", "skip"]
+
+
+
 class AnomalyPrelabelRequest(BaseModel):
     expected_revision: int = Field(ge=1)
     min_conf: float = Field(default=0.5, ge=0.0, le=1.0, allow_inf_nan=False)
@@ -577,6 +724,11 @@ class AnomalyPrelabelExportRequest(AnomalyPrelabelRequest):
 
 class LoadAnomalyModelRequest(BaseModel):
     model_id: str = Field(min_length=1, max_length=64)
+
+
+class ImportLegacyBankRequest(BaseModel):
+    folder: str = Field(min_length=1, max_length=4096)
+    folder_grant_id: str | None = Field(default=None, min_length=1, max_length=256)
 
 
 class ReviseExternalModelProfileRequest(BaseModel):
@@ -628,22 +780,33 @@ class CreateComparisonJob(BaseModel):
     unit: Literal["whole", "object"] = "object"
     class_names: list[str] = Field(default_factory=list, max_length=256)
     object_policy: ComparisonObjectPolicy | None = None
+    tune_only: bool = False
 
 
 class CreateCoverageJob(BaseModel):
     folders: list[str] = Field(min_length=1, max_length=32)
     folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
     model_id: str = Field(min_length=1, max_length=128)
-    unit: Literal["image", "object"] = "image"
+    unit: Literal["image", "object", "auto"] = "image"
     method: Literal["pca", "tsne", "umap", "lda", "sumap"] = "sumap"
     dimension: Literal[2, 3] = 2
     k: int = Field(default=10, ge=1, le=1000)
     object_policy: ComparisonObjectPolicy | None = None
+    class_names: list[str] = Field(default_factory=list, max_length=256)
+
+
+class CreateCoverageDemoJob(BaseModel):
+    model_id: str = Field(min_length=1, max_length=128)
+    method: Literal["pca", "tsne", "umap", "lda", "sumap"] = "sumap"
+    dimension: Literal[2, 3] = 2
+    k: int = Field(default=10, ge=1, le=1000)
 
 
 class CreateGroupDiffJob(BaseModel):
     good_dirs: list[str] = Field(min_length=1, max_length=32)
     bad_dirs: list[str] = Field(min_length=1, max_length=32)
+    good_folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
+    bad_folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
     model_id: str = Field(min_length=1, max_length=128)
     n_perm: Literal[100, 200, 500] = 200
     alpha: Literal[0.01, 0.05, 0.1] = 0.05
@@ -653,6 +816,7 @@ class CreateGroupDiffJob(BaseModel):
 
 class GroupDiffExportRequest(BaseModel):
     output_dir: str = Field(min_length=1, max_length=4096)
+    output_folder_grant_id: str | None = Field(default=None, min_length=1, max_length=256)
 
 
 class CoverageProjectionRequest(BaseModel):
@@ -700,6 +864,10 @@ class CoverageObjectViewRequest(BaseModel):
     block_k: int = Field(default=8, ge=3, le=20)
 
 
+class CoverageRootCauseRequest(CoverageObjectViewRequest):
+    s1_consistency: float = Field(default=0.9, ge=0, le=1)
+
+
 class CreateCoverageCandidateJob(BaseModel):
     folders: list[str] = Field(min_length=1, max_length=32)
     folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
@@ -716,13 +884,27 @@ class CoverageCandidateViewRequest(BaseModel):
     dimension: Literal[2, 3] = 2
     k: int = Field(default=10, ge=1, le=1000)
     limit: int = Field(default=12, ge=1, le=60)
+    block_id: int | None = Field(default=None, ge=0, lt=20)
+    block_k: int = Field(default=8, ge=3, le=20)
 
 
 class AddCoverageCandidateCurationRequest(BaseModel):
     indices: list[int] = Field(min_length=1, max_length=10000)
-    source: Literal["reference", "reference_class", "gap_filler"]
+    source: Literal["reference", "reference_class", "gap_filler", "objcov_backfill"]
     scores: dict[int, float] = Field(default_factory=dict)
     reason: str = Field(default="", max_length=2000)
+    block_view_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+
+
+class CoverageRankedCandidatesRequest(BaseModel):
+    view_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    count: int = Field(ge=1)
+
+
+class CoverageCandidateLabelingRequest(CoverageRankedCandidatesRequest):
+    include_handled: bool = False
+    new_round: bool = True
+    round_id: str | None = Field(default=None, max_length=128)
 
 
 class ComparisonCurationSelection(BaseModel):
@@ -820,6 +1002,11 @@ class CurationHandoffRequest(BaseModel):
     include_handled: bool = False
 
 
+class SaveCurationJournalRequest(BaseModel):
+    indices: list[int] = Field(min_length=1, max_length=10000)
+    reason: str = Field(min_length=1, max_length=2000)
+
+
 class SendCurationHandoffRequest(CurationHandoffRequest):
     new_round: bool = True
     round_id: str | None = Field(default=None, min_length=1, max_length=128)
@@ -903,6 +1090,7 @@ class _ComparisonJob:
     total: int = 0
     message: str = "Waiting to start"
     run_id: str | None = None
+    tuning_result: dict | None = None
     error: dict | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
 
@@ -961,6 +1149,18 @@ class _AnomalyModelJob:
     result: dict | None = None
     error: dict | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
+
+
+@dataclass
+class _AnomalySelectionJob:
+    job_id: str
+    state: str = "queued"
+    phase: str = "queued"
+    done: int = 0
+    total: int = 0
+    message: str = "等待開始"
+    result: dict | None = None
+    error: dict | None = None
 
 
 @dataclass
@@ -1059,7 +1259,7 @@ def _anomaly_job_view(job: _AnomalyModelJob) -> dict:
 
 
 def _fewshot_sample_bank_job_view(
-    job: _FewshotSampleBankJob | _FewshotScanJob | _FewshotMonitorScanJob,
+    job: _FewshotSampleBankJob | _FewshotScanJob | _FewshotMonitorScanJob | _AnomalySelectionJob,
 ) -> dict:
     return {
         "job_id": job.job_id,
@@ -1126,6 +1326,8 @@ def create_app(
     app.state.diagnostic_heads = {}
     app.state.raw_embeddings = {}
     app.state.ranking_scores = {}
+    app.state.visualize_calibration_lock = threading.Lock()
+    app.state.visualize_health_radii = {}
     app.state.text_encoders = {}
     app.state.text_vectors = {}
     app.state.block_cache = {}
@@ -1145,6 +1347,9 @@ def create_app(
     app.state.groupdiff_runs = {}
     app.state.anomaly_jobs = {}
     app.state.anomaly_score_jobs = {}
+    app.state.anomaly_selection_jobs = {}
+    app.state.anomaly_batches = {}
+    app.state.anomaly_monitor_workspaces = {}
     app.state.fewshot_sample_bank_jobs = {}
     app.state.fewshot_scan_jobs = {}
     app.state.fewshot_monitor_scan_jobs = {}
@@ -1152,6 +1357,8 @@ def create_app(
     app.state.fewshot_monitor_workspaces = {}
     app.state.fewshot_lock = threading.RLock()
     app.state.anomaly_runs = {}
+    app.state.anomaly_method_slots = {}
+    app.state.anomaly_method_metadata = None
     app.state.current_anomaly_run_id = None
     app.state.anomaly_models = {}
     app.state.current_anomaly_model_id = None
@@ -1176,6 +1383,7 @@ def create_app(
             + list(app.state.coverage_candidate_jobs.values())
             + list(app.state.anomaly_jobs.values())
             + list(app.state.anomaly_score_jobs.values())
+            + list(app.state.anomaly_selection_jobs.values())
             + list(app.state.fewshot_sample_bank_jobs.values())
             + list(app.state.fewshot_scan_jobs.values())
             + list(app.state.fewshot_monitor_scan_jobs.values())
@@ -1995,6 +2203,7 @@ def create_app(
 
     def fewshot_sample_bank_view(sample_bank_id: str, bank: dict) -> dict:
         from collections import Counter
+        from sample_bank import training_head_ready
 
         labels = [str(label) for label in np.asarray(bank["labels"]).tolist()]
         vectors = np.asarray(bank["vectors"])
@@ -2006,7 +2215,34 @@ def create_app(
             "sample_count": len(labels),
             "class_counts": dict(sorted(Counter(labels).items())),
             "feature_dimension": int(vectors.shape[1]) if vectors.ndim == 2 else 0,
+            "training_head_ready": training_head_ready(labels)["ready"],
         }
+
+    @app.post("/api/v1/fewshot/sample-banks/import", status_code=201)
+    def import_fewshot_sample_bank(request: ImportLegacyBankRequest) -> dict:
+        from sample_bank import load_sample_bank, save_sample_bank
+
+        [path] = _resolve_nativeapp_folder_list([request.folder], [request.folder_grant_id])
+        try:
+            source = Path(path).expanduser().resolve(strict=True)
+            if any((source / name).is_symlink() for name in ("meta.json", "emb.npz")):
+                raise ValueError("sample bank asset is a symbolic link")
+            bank = load_sample_bank(source)
+            vectors, labels = bank["vectors"], bank["labels"]
+            if (not bank["model"] or bank["target_res"] <= 0 or bank["object_source"] not in {"yolo", "whole_image"}
+                    or vectors.ndim != 2 or not vectors.size or not np.isfinite(vectors).all()
+                    or labels.ndim != 1 or len(vectors) != len(labels)):
+                raise ValueError("invalid sample bank metadata")
+            sample_bank_id = "fsb_" + uuid.uuid4().hex
+            destination = fewshot_sample_bank_path(sample_bank_id)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".import-", dir=destination.parent) as temp:
+                staging = Path(temp) / "bank"
+                save_sample_bank(staging, bank)
+                os.replace(staging, destination)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail="舊版樣本集不完整、損毀或不相容") from exc
+        return {"sample_bank": fewshot_sample_bank_view(sample_bank_id, bank)}
 
     def execute_fewshot_sample_bank_job(job: _FewshotSampleBankJob) -> None:
         try:
@@ -2606,8 +2842,10 @@ def create_app(
             bank = sample_bank.load_sample_bank(bank_dir)
         except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
             raise HTTPException(status_code=404, detail="找不到此樣本集或樣本集格式不相容") from exc
+        target_folders = _resolve_nativeapp_folder_list(request.target_folders, request.folder_grant_ids)
+        [destination] = _resolve_nativeapp_folder_list([request.workspace_dir], [request.workspace_folder_grant_id])
         roots: list[Path] = []
-        for value in request.target_folders:
+        for value in target_folders:
             try:
                 root = Path(value).expanduser().resolve(strict=True)
             except (OSError, RuntimeError) as exc:
@@ -2616,7 +2854,7 @@ def create_app(
                 raise HTTPException(status_code=422, detail="目標資料夾不存在或無法讀取")
             roots.append(root)
         try:
-            workspace_path = Path(request.workspace_dir).expanduser().resolve()
+            workspace_path = Path(destination).expanduser().resolve()
             bank_path = Path(bank_dir).resolve()
             if (workspace_path == bank_path or workspace_path in bank_path.parents
                     or bank_path in workspace_path.parents):
@@ -2831,13 +3069,18 @@ def create_app(
                     job.message = f"Extracting embeddings ({done}/{total})"
 
             label_overrides = {}
-            if job.request.mode == "classifier" and job.request.unit == "image":
-                try:
-                    import readback_store as _readback_store
-
+            object_label_overrides: dict[str, str] = {}
+            try:
+                import readback_store as _readback_store
+                if job.request.unit == "object":
+                    for correction in _readback_store.load_changelog():
+                        crop_name = str(correction.get("filename", ""))
+                        if re.search(r"__obj\d+\.jpg$", crop_name):
+                            object_label_overrides[correction["sha256"]] = correction["new_label"]
+                else:
                     label_overrides = _readback_store.load_overlay()
-                except OSError:
-                    logger.exception("LV read-back overlay could not be loaded")
+            except OSError:
+                logger.exception("LV read-back overlay could not be loaded")
 
             result = run_image_visualization(
                 job.request.folders,
@@ -2846,7 +3089,9 @@ def create_app(
                 mode=job.request.mode,
                 unit=job.request.unit,
                 class_names=job.request.class_names,
+                prefer_class_names=job.request.prefer_class_names,
                 label_overrides=label_overrides,
+                object_label_overrides=object_label_overrides,
                 object_policy=(
                     job.request.object_policy.model_dump()
                     if job.request.object_policy is not None else None
@@ -2872,7 +3117,9 @@ def create_app(
                 # old run summaries stay readable without pinning model arrays.
                 app.state.raw_embeddings.clear()
                 app.state.ranking_scores.clear()
+                app.state.visualize_health_radii.clear()
                 app.state.block_cache.clear()
+                app.state.diagnostic_heads.clear()
                 app.state.runs[run_id] = run
                 app.state.current_run_id = run_id
                 app.state.raw_embeddings[run_id] = raw_embeddings
@@ -3023,13 +3270,7 @@ def create_app(
         crop.convert("RGB").save(buffer, format="JPEG", quality=88)
         return Response(content=buffer.getvalue(), media_type="image/jpeg")
 
-    @app.post("/api/v1/visualize/jobs", status_code=202)
-    def create_visualization_job(request: CreateVisualizationJob) -> dict:
-        resolved_folders = _resolve_request_folders(request)
-        request = request.model_copy(update={
-            "folders": resolved_folders,
-            "folder_grant_ids": [],
-        })
+    def queue_visualization(request: CreateVisualizationJob) -> dict:
         job_id = uuid.uuid4().hex
         job = _Job(job_id=job_id, request=request)
         with app.state.lock:
@@ -3040,10 +3281,32 @@ def create_app(
                     "request_id": job_id,
                 })
             app.state.jobs[job_id] = job
-            app.state.current_run_id = None
-            app.state.diagnostic_heads.clear()
         threading.Thread(target=execute, args=(job,), daemon=True, name=f"lv-web-{job_id[:8]}").start()
         return {"job_id": job_id, "state": job.state}
+
+    @app.post("/api/v1/visualize/jobs", status_code=202)
+    def create_visualization_job(request: CreateVisualizationJob) -> dict:
+        return queue_visualization(request.model_copy(update={
+            "folders": _resolve_request_folders(request),
+            "folder_grant_ids": [],
+        }))
+
+    @app.post("/api/v1/visualize/demo", status_code=202)
+    def create_visualization_demo() -> dict:
+        from sample_data import ensure_detection_sample
+
+        models = list(catalog())
+        if not models:
+            raise HTTPException(status_code=409, detail="請先安裝一個本機特徵模型。")
+        model = "dinov2_vits14" if "dinov2_vits14" in models else models[0]
+        coco_dir = Path(__file__).resolve().parent.parent / "demo" / "coco8"
+        folders = [str(path) for path in (coco_dir / "train", coco_dir / "val") if path.is_dir()]
+        if not folders:
+            root = app.state.curation_store.path.parent / "_samples"
+            folders = [str(ensure_detection_sample(root / "visualize-detector"))]
+        return queue_visualization(CreateVisualizationJob(
+            folders=folders, mode="detector", unit="image", model_ids=[model], methods=["pca"],
+        ))
 
     def load_object_policy_profiles(oe) -> dict[str, dict]:
         profile_path = app.state.curation_store.path.parent / "object_policy_profiles.json"
@@ -3120,7 +3383,8 @@ def create_app(
                 status_code=422,
                 detail="The selected folder contains no readable image files.",
             )
-        class_names = oe.classes_for(folders[0]) or request.class_names or None
+        explicit_names = request.class_names if request.prefer_class_names else []
+        class_names = explicit_names or oe.classes_for(folders[0]) or request.class_names or None
         try:
             fingerprint = oe.dataset_fingerprint(images, class_names)
         except (ValueError, FileNotFoundError) as exc:
@@ -3148,7 +3412,8 @@ def create_app(
                         "request_id": job.job_id,
                     }
                 return
-            class_names = oe.classes_for(folders[0]) or job.request.class_names or None
+            explicit_names = job.request.class_names if job.request.prefer_class_names else []
+            class_names = explicit_names or oe.classes_for(folders[0]) or job.request.class_names or None
             candidate_count = len(oe.DEFAULT_CANDIDATES)
 
             with app.state.lock:
@@ -3278,7 +3543,7 @@ def create_app(
             ) from exc
         return {"name": name, "policy": result["best_policy"]}
 
-    def execute_anomaly_model_job(job: _AnomalyModelJob) -> None:
+    def execute_anomaly_model_job(job: _AnomalyModelJob, confirmed_objects: dict | None) -> None:
         try:
             with app.state.lock:
                 job.state, job.phase, job.message = "running", "building", "Preparing anomaly model"
@@ -3291,13 +3556,14 @@ def create_app(
                     job.total = max(1, int(total))
                     job.message = str(message)[:240]
 
+            request_data = job.request.model_dump(exclude={"folder_grant_ids", "training_model_id"})
             if app.state.anomaly_model_builder is not None:
-                request_data = job.request.model_dump(exclude={"folder_grant_ids"})
                 bundle = app.state.anomaly_model_builder(request_data, progress=update_progress)
             else:
                 from react_anomaly import build_model
-                request_data = job.request.model_dump(exclude={"folder_grant_ids"})
-                bundle = build_model(request_data, progress=update_progress)
+                if confirmed_objects:
+                    request_data["confirmed"] = {}
+                bundle = build_model(request_data, progress=update_progress, confirmed_objects=confirmed_objects)
             if job.cancel_event.is_set():
                 raise JobCancelled()
             model_id = "am_" + uuid.uuid4().hex[:16]
@@ -3355,6 +3621,7 @@ def create_app(
             raise HTTPException(status_code=422, detail="選取的模型未安裝")
         job_id = uuid.uuid4().hex
         job = _AnomalyModelJob(job_id=job_id, request=request)
+        confirmed_objects = None
         with app.state.lock:
             if has_active_job():
                 raise HTTPException(status_code=409, detail={
@@ -3362,10 +3629,26 @@ def create_app(
                     "message": "請等目前分析完成後再建立瑕疵偵測模型。",
                     "request_id": job_id,
                 })
+            if request.training_model_id:
+                from anomaly_tool import anomaly_record_identity
+
+                training = anomaly_training_run(request.training_model_id)
+                records = training["records"]
+                try:
+                    confirmed_objects = {
+                        anomaly_record_identity(records[int(index)]): verdict
+                        for index, verdict in request.confirmed.items() if int(index) >= 0
+                    }
+                except (ValueError, IndexError) as exc:
+                    raise HTTPException(status_code=422, detail="無效的訓練物件索引") from exc
+                if len(confirmed_objects) != len(request.confirmed):
+                    raise HTTPException(status_code=422, detail="無效或重複的訓練物件索引")
+            elif any(not index.isascii() or not index.isdecimal() for index in request.confirmed):
+                raise HTTPException(status_code=422, detail="無效的訓練物件索引")
             app.state.anomaly_jobs[job_id] = job
         threading.Thread(
             target=execute_anomaly_model_job,
-            args=(job,),
+            args=(job, confirmed_objects),
             daemon=True,
             name=f"lv-anomaly-{job_id[:8]}",
         ).start()
@@ -3523,6 +3806,21 @@ def create_app(
             raise HTTPException(status_code=409, detail="偵測結果已更新，請重新整理圖表")
         return run
 
+    def anomaly_training_run(model_id: str) -> dict:
+        bundle = app.state.anomaly_models.get(model_id) if model_id == app.state.current_anomaly_model_id else None
+        training = (bundle or {}).get("_training")
+        if not training:
+            raise HTTPException(status_code=404, detail="找不到目前模型的訓練資料")
+        return {**training, "run_id": model_id, "revision": 1, "model_meta": bundle["meta"]}
+
+    @app.get("/api/v1/anomaly/models/{model_id}/training/projection")
+    def get_anomaly_training_projection(model_id: str) -> dict:
+        from react_anomaly import anomaly_projection_view
+
+        with app.state.lock:
+            training = anomaly_training_run(model_id)
+            return anomaly_projection_view(training, verdict=None, class_label=None, score_min=None, score_max=None)
+
     @app.get("/api/v1/anomaly/runs/{run_id}/projection")
     def get_anomaly_run_projection(
         run_id: str, expected_revision: int, verdict: Literal["good", "bad"] | None = None,
@@ -3537,6 +3835,12 @@ def create_app(
                 run, verdict=verdict, class_label=class_label, score_min=score_min, score_max=score_max,
             )
 
+    @app.get("/api/v1/anomaly/runs/{run_id}/review-seeds")
+    def get_anomaly_review_seeds(run_id: str, expected_revision: int) -> dict:
+        with app.state.lock:
+            run = anomaly_chart_run(run_id, expected_revision)
+            return {"lowest": list(run["ranking"][-12:]), "confirmed": [int(index) for index in run["confirmed"]]}
+
     @app.get("/api/v1/anomaly/runs/{run_id}/cost-curve")
     def get_anomaly_run_cost_curve(run_id: str, expected_revision: int, cost_ratio: int = 50) -> dict:
         from react_anomaly import anomaly_cost_curve_view
@@ -3549,6 +3853,506 @@ def create_app(
             snapshot = {key: run[key] for key in ("run_id", "revision", "scores", "threshold")}
             snapshot["confirmed"] = dict(run.get("confirmed") or {})
         return anomaly_cost_curve_view(snapshot, cost_ratio)
+
+    def anomaly_method_slots() -> dict:
+        return {
+            slot: {key: snapshot[key] for key in ("model_id", "score_mode", "threshold", "n_objects")}
+            for slot, snapshot in app.state.anomaly_method_slots.items()
+        }
+
+    @app.get("/api/v1/anomaly/method-comparison")
+    def get_anomaly_method_slots() -> dict:
+        with app.state.lock:
+            return {"slots": anomaly_method_slots()}
+
+    @app.put("/api/v1/anomaly/method-comparison/{slot}")
+    def pin_anomaly_method(slot: Literal["A", "B"], request: AnomalyMethodRunRequest) -> dict:
+        from react_anomaly import anomaly_method_snapshot
+
+        with app.state.lock:
+            run = anomaly_chart_run(request.run_id, request.expected_revision)
+            app.state.anomaly_method_slots[slot] = anomaly_method_snapshot(run)
+            return {"slots": anomaly_method_slots()}
+
+    @app.get("/api/v1/anomaly/runs/{run_id}/method-comparison/metadata")
+    def get_anomaly_method_metadata(run_id: str, expected_revision: int) -> dict:
+        with app.state.lock:
+            run = anomaly_chart_run(run_id, expected_revision)
+            metadata = app.state.anomaly_method_metadata
+            return {"metadata": metadata["summary"] if metadata and metadata["targets"] == set(run["target_folders"]) else None}
+
+    @app.post("/api/v1/anomaly/runs/{run_id}/method-comparison/metadata")
+    def join_anomaly_method_metadata(run_id: str, request: AnomalyMethodMetadataRequest) -> dict:
+        from meta_join import join_metadata, parse_metadata_csv
+
+        with app.state.lock:
+            run = anomaly_chart_run(run_id, request.expected_revision)
+            paths = list(dict.fromkeys(row["image_path"] for row in run["records"]))
+            targets = set(run["target_folders"])
+        try:
+            rows = parse_metadata_csv(StringIO(request.csv_text.lstrip("\ufeff")))
+            sha_of = None
+            if rows and {"sha", "sha256"}.intersection(field.lower() for field in rows[0]):
+                sha_of = {}
+                roots = [Path(target).resolve() for target in targets]
+                for index, source in enumerate(paths):
+                    path = Path(source).resolve(strict=True)
+                    if not any(path.is_relative_to(root) for root in roots):
+                        raise ValueError("來源影像已移出選取資料夾。")
+                    sha_of[index] = _sha256_file(path)
+            joined = join_metadata(rows, paths, sha_of=sha_of)
+        except (OSError, csv.Error, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="無法套用 metadata CSV。需要 sha256 或影像檔名欄，以及至少一個分組欄。") from exc
+        if not joined["fields"]:
+            raise HTTPException(status_code=422, detail="metadata CSV 需要至少一個分組欄。")
+        summary = {key: joined[key] for key in ("fields", "n_rows", "n_matched_images", "n_unmatched_images")}
+        summary.update({"n_unmatched_rows": len(joined["unmatched_row_idx"]), "warnings": joined["warnings"][:20]})
+        with app.state.lock:
+            anomaly_chart_run(run_id, request.expected_revision)
+            app.state.anomaly_method_metadata = {"targets": targets, "summary": summary,
+                                                 "values": {str(paths[index]): values for index, values in joined["per_image"].items()}}
+        return {"metadata": summary}
+
+    @app.post("/api/v1/anomaly/method-comparison")
+    def evaluate_anomaly_methods(request: AnomalyMethodRunRequest) -> dict:
+        from react_anomaly import compare_anomaly_methods
+
+        with app.state.lock:
+            run = anomaly_chart_run(request.run_id, request.expected_revision)
+            slots = app.state.anomaly_method_slots
+            if "A" not in slots or "B" not in slots:
+                raise HTTPException(status_code=409, detail="請先將兩次偵測結果存入 A 與 B。")
+            a, b = slots["A"], slots["B"]
+            # Keep the revision's verdicts and confirmations together without copying feature arrays.
+            paired_input = {key: run[key] for key in ("model_id", "score_mode", "threshold", "records", "labels", "target_folders", "confirmed")}
+            metadata = app.state.anomaly_method_metadata
+            if request.metadata_field and (not metadata or metadata["targets"] != set(run["target_folders"])
+                    or request.metadata_field not in metadata["summary"]["fields"]):
+                raise HTTPException(status_code=422, detail="請匯入目前目標資料的 metadata CSV，再選擇分組欄。")
+        try:
+            return compare_anomaly_methods(a, b, paired_input, group_by_folder=request.group_by_folder,
+                                           metadata=(metadata or {}).get("values"), metadata_field=request.metadata_field)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="A、B 和目前人工確認結果必須來自相同的目標資料夾。") from exc
+
+    def anomaly_selection_targets(request: AnomalySelectionRequest) -> list[Path]:
+        folders = _resolve_nativeapp_folder_list(request.target_folders, request.folder_grant_ids)
+        targets = list(dict.fromkeys(Path(folder).expanduser().resolve() for folder in folders))
+        if any(not path.is_dir() for path in targets):
+            raise HTTPException(status_code=422, detail="目標資料夾不存在或無法讀取。")
+        return targets
+
+    def anomaly_reference(request: AnomalyReferenceRequest, model_id: str) -> np.ndarray:
+        if request.reference_model_id and request.reference_run_id:
+            raise HTTPException(status_code=422, detail="請選擇一個參考來源。")
+        if request.reference_model_id == model_id:
+            run = anomaly_training_run(model_id)
+        else:
+            run = app.state.anomaly_runs.get(request.reference_run_id)
+            if run and run.get("model_bundle_id") != model_id:
+                run = None
+        embeddings = run.get("obj_emb") if run else None
+        index = request.reference_index
+        if embeddings is None or index is None or index >= len(embeddings):
+            raise HTTPException(status_code=422, detail="請先從目前模型的訓練或偵測結果挑選參考物件。")
+        return np.asarray(embeddings[index], dtype=np.float32).copy()
+
+    @app.get("/api/v1/anomaly/runs/{run_id}/sampling")
+    def get_anomaly_sampling(run_id: str, expected_revision: int, k: int = 12, per_cluster: int = 2) -> dict:
+        from react_anomaly import anomaly_sampling_options
+
+        if not 1 <= k <= 48 or not 1 <= per_cluster <= 5:
+            raise HTTPException(status_code=422, detail="請設定 1–48 個物件，每群上限 1–5 個。")
+        with app.state.lock:
+            run = dict(anomaly_chart_run(run_id, expected_revision))
+            bundle = app.state.anomaly_models.get(run["model_bundle_id"]) or {}
+        return {"revision": run["revision"], "options": anomaly_sampling_options(run, bundle.get("head"), k=k, per_cluster=per_cluster)}
+
+    @app.post("/api/v1/anomaly/runs/{run_id}/similar")
+    def get_anomaly_similar(run_id: str, request: AnomalySimilarRequest) -> dict:
+        from react_anomaly import anomaly_sampling_item
+        from similarity import similarity_priority
+
+        with app.state.lock:
+            run = dict(anomaly_chart_run(run_id, request.expected_revision))
+            reference = anomaly_reference(request, run["model_bundle_id"])
+        embeddings = run.get("obj_emb")
+        if embeddings is None or len(embeddings) < 2:
+            raise HTTPException(status_code=422, detail="請先對至少兩個物件評分。")
+        try:
+            priority = similarity_priority(embeddings, reference)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        exclude = request.reference_index if request.reference_run_id == run_id else None
+        order = [int(index) for index in np.argsort(-priority) if int(index) != exclude][:request.k]
+        return {"revision": run["revision"], "items": [anomaly_sampling_item(run, index, float(priority[index]), "") for index in order]}
+
+    @app.get("/api/v1/anomaly/references/{source_id}")
+    def get_anomaly_reference_options(source_id: str, offset: int = 0, query: str = "") -> dict:
+        if offset < 0 or len(query) > 256:
+            raise HTTPException(status_code=422, detail="無效的參考物件查詢。")
+        with app.state.lock:
+            run = anomaly_training_run(source_id) if source_id.startswith("am_") else app.state.anomaly_runs.get(source_id)
+            if run is None or run.get("obj_emb") is None:
+                return {"items": [], "total": 0}
+            records = run["records"]
+        items = []
+        matching = 0
+        query = query.strip().casefold()
+        for index, record in enumerate(records):
+            filename = Path(record["image_path"]).name
+            label = str(record.get("label") or "")
+            if query not in f"{filename} {label}".casefold():
+                continue
+            if offset <= matching < offset + 100:
+                items.append({"index": index, "filename": filename, "label": label, "obj_index": int(record["obj_index"])})
+            matching += 1
+        return {"items": items, "total": matching}
+
+    def anomaly_queue_sources(run_id: str, request: AnomalyQueueTransferRequest) -> list[dict]:
+        run = anomaly_chart_run(run_id, request.expected_revision)
+        records = run["records"]
+        roots = [Path(root).resolve() for root in run["target_folders"]]
+        items = []
+        for index in dict.fromkeys(request.indices):
+            if not 0 <= index < len(records):
+                raise HTTPException(status_code=422, detail="取樣索引不屬於目前的評分結果。")
+            record = records[index]
+            try:
+                path = Path(record["image_path"]).resolve(strict=True)
+                if not path.is_file() or not any(path.is_relative_to(root) for root in roots):
+                    raise ValueError("path outside target folders")
+                digest = _sha256_file(path)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise HTTPException(status_code=409, detail="選樣原圖已無法讀取，請重新掃描。") from exc
+            items.append({
+                "index": index, "path": str(path), "image_path": str(path), "filename": path.name,
+                "sha256": digest, "label": str(record.get("label") or ""), "split": str(record.get("split") or ""),
+                "source": "anomaly", "score": float(run["scores"][index]),
+                "reason": f"anomaly:{request.strategy}", "level": "object",
+                "obj_index": int(record["obj_index"]), "bbox": list(record["bbox"]),
+            })
+        return items
+
+    @app.post("/api/v1/anomaly/runs/{run_id}/sampling/curation", status_code=201)
+    def add_anomaly_queue_to_curation(run_id: str, request: AnomalyQueueTransferRequest) -> dict:
+        with app.state.lock:
+            items = anomaly_queue_sources(run_id, request)
+            try:
+                added, skipped = app.state.curation_store.add(items)
+                return {"added": added, "skipped": skipped, "total": len(app.state.curation_store.list_items())}
+            except CurationStoreError as exc:
+                raise curation_store_error() from exc
+
+    @app.post("/api/v1/anomaly/runs/{run_id}/sampling/labeling", status_code=201)
+    def send_anomaly_queue_to_labeling(run_id: str, request: AnomalyQueueTransferRequest) -> dict:
+        import labeling_handoff
+        import pool_registry
+        import round_ledger
+
+        with app.state.lock:
+            items = anomaly_queue_sources(run_id, request)
+            incoming = list(dict.fromkeys(item["sha256"] for item in items))
+            new, handled = pool_registry.partition_new(incoming)
+            included = set(incoming if request.include_handled else new)
+            indices = [index for index, item in enumerate(items) if item["sha256"] in included]
+            if not indices:
+                raise HTTPException(status_code=422, detail="這批影像皆已送標；若需再次覆核，請勾選包含已處理影像。")
+            labels = list(dict.fromkeys(item["label"] for item in items if item["label"])) or ["object"]
+            manifest = {item["path"]: {"sha256": item["sha256"]} for item in items}
+            try:
+                destination = labeling_handoff.send_to_labeling(
+                    items, indices, source="anomaly", task=labeling_handoff.TASK_VERIFY,
+                    class_options=labels, manifest=manifest,
+                )
+                if destination is None:
+                    raise ValueError("no source images materialized")
+                spec = labeling_handoff.load_spec(destination)
+                identifier = str(spec.get("handoff_id") or destination.name)
+                sent = [item["sha256"] for item in spec.get("items", [])]
+                if not sent:
+                    raise ValueError("handoff contains no images")
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                logger.exception("LV anomaly handoff could not be materialized")
+                raise HTTPException(status_code=422, detail="無法建立標註批次；請確認來源影像仍可讀取。") from exc
+            pool_registry.mark_sent(sent, identifier, tool="anomaly")
+            rounds = round_ledger.load_rounds()
+            round_id = (round_ledger.start_round(f"anomaly:{request.strategy}", {}, "anomaly")
+                        if request.new_round or not rounds else rounds[-1]["round_id"])
+            round_ledger.attach_batch(round_id, identifier, len(sent))
+        return {"handoff_id": identifier, "sent": len(sent), "round_id": round_id,
+                "skipped_handled": 0 if request.include_handled else len(handled)}
+
+    def anomaly_selection_setup(request: AnomalySelectionRequest, targets: list[Path]) -> tuple[Path, np.ndarray | None]:
+        from react_anomaly import save_bundle, saved_anomaly_model_dir
+
+        model_id = app.state.current_anomaly_model_id
+        bundle = app.state.anomaly_models.get(model_id)
+        if bundle is None:
+            raise HTTPException(status_code=409, detail="請先建立或載入瑕疵偵測模型。")
+        if request.objective in {"uncertain", "confusion"} and bundle.get("head") is None:
+            raise HTTPException(status_code=422, detail="這個選樣目標需要含瑕疵分類頭的模型。")
+        reference = anomaly_reference(request, model_id) if request.objective == "similar" else None
+        model_dir = saved_anomaly_model_dir(model_id)
+        try:
+            if not model_dir.is_dir():
+                save_bundle(model_id, bundle, [*bundle.get("_selected_folders", []), *targets])
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="無法自動儲存模型，請確認本機快取可寫入。") from exc
+        return model_dir, reference
+
+    def public_anomaly_selection(records: list[dict]) -> list[dict]:
+        return [{
+            "index": index, "item_id": str(row.get("item_id") or row.get("id") or ""),
+            "filename": Path(str(row.get("image_path") or "")).name,
+            "label": str(row.get("label") or ""), "score": float(row.get("score") or 0.0),
+            "reason": str(row.get("reason") or ""),
+        } for index, row in enumerate(records)]
+
+    def run_anomaly_selection_job(job: _AnomalySelectionJob, operation: Callable) -> None:
+        def progress(data: dict) -> None:
+            with app.state.lock:
+                job.done = int(data.get("images_processed") or 0)
+                job.total = int(data.get("images_total") or 0)
+                job.message = f"已掃描 {job.done}/{job.total} 張影像"
+
+        try:
+            with app.state.lock:
+                job.state, job.phase, job.message = "running", "scanning", "準備掃描影像"
+            result = operation(progress)
+            with app.state.lock:
+                job.result = result
+                job.done = job.total = max(job.total, 1)
+                job.state, job.phase, job.message = "completed", "completed", "掃描完成"
+        except Exception:
+            logger.exception("LV anomaly selection failed (job=%s)", job.job_id)
+            with app.state.lock:
+                job.state, job.phase, job.message = "failed", "failed", "掃描失敗"
+                job.error = {"code": "ANOMALY_SELECTION_FAILED", "message": "掃描未完成，請檢查模型、來源及本機工作區。", "request_id": job.job_id}
+
+    def start_anomaly_selection(operation: Callable, job: _AnomalySelectionJob) -> dict:
+        threading.Thread(target=run_anomaly_selection_job, args=(job, operation), daemon=True,
+                         name=f"lv-anomaly-selection-{job.job_id[:8]}").start()
+        return {"job_id": job.job_id, "state": job.state}
+
+    def reserve_anomaly_selection() -> _AnomalySelectionJob:
+        if has_active_job():
+            raise HTTPException(status_code=409, detail="請先完成目前的分析工作。")
+        job = _AnomalySelectionJob(job_id=uuid.uuid4().hex)
+        app.state.anomaly_selection_jobs.clear()
+        app.state.anomaly_selection_jobs[job.job_id] = job
+        return job
+
+    @app.post("/api/v1/anomaly/runs/{run_id}/patch-predictions/jobs", status_code=202)
+    def create_anomaly_patch_predictions_job(run_id: str, request: AnomalyPatchPredictionsRequest) -> dict:
+        from react_anomaly import write_anomaly_patch_predictions
+
+        with app.state.lock:
+            run = dict(anomaly_chart_run(run_id, request.expected_revision))
+            if run.get("bank") is None or run["score_mode"] != "patch":
+                raise HTTPException(status_code=422, detail="此結果需要 patch Normal Bank 才能產生預標。")
+            job = reserve_anomaly_selection()
+
+        def operation(progress: Callable) -> dict:
+            return write_anomaly_patch_predictions(run, job.job_id, quantile=request.quantile,
+                                                   min_area_frac=request.min_area_frac, progress=progress)
+
+        threading.Thread(target=run_anomaly_selection_job, args=(job, operation), daemon=True,
+                         name=f"lv-anomaly-predictions-{job.job_id[:8]}").start()
+        return {"job_id": job.job_id}
+
+    @app.get("/api/v1/anomaly/selection/jobs/{job_id}")
+    def get_anomaly_selection_job(job_id: str) -> dict:
+        with app.state.lock:
+            job = app.state.anomaly_selection_jobs.get(job_id)
+            if job is None:
+                raise HTTPException(status_code=404, detail="找不到此掃描工作。")
+            return _fewshot_sample_bank_job_view(job)
+
+    @app.post("/api/v1/anomaly/batch/jobs", status_code=202)
+    def create_anomaly_batch_job(request: AnomalyBatchRequest) -> dict:
+        from react_anomaly import scan_anomaly_candidates
+
+        targets = anomaly_selection_targets(request)
+        with app.state.lock:
+            if has_active_job():
+                raise HTTPException(status_code=409, detail="請先完成目前的分析工作。")
+            model_dir, reference = anomaly_selection_setup(request, targets)
+            job = reserve_anomaly_selection()
+
+        def operation(progress: Callable) -> dict:
+            result = scan_anomaly_candidates(model_dir, targets, request.objective, request.k, reference,
+                                             resume=request.resume, progress=progress)
+            records = result.get("topk_records") or []
+            with app.state.lock:
+                app.state.anomaly_batches.clear()
+                app.state.anomaly_batches[job.job_id] = {"targets": targets, "records": records}
+            return {
+                "batch_id": job.job_id, "objective": result["objective"], "done": bool(result["done"]),
+                "images_processed": result["images_processed"], "images_total": result["images_total"],
+                "objects_scored": result["objects_scored"], "candidates": public_anomaly_selection(records),
+                "skipped_count": len(result.get("skipped") or []),
+            }
+
+        return start_anomaly_selection(operation, job)
+
+    def anomaly_selection_source(record: dict, targets: list[Path]) -> tuple[Path, str]:
+        try:
+            path = Path(record["image_path"]).resolve(strict=True)
+            if not path.is_file() or not any(path.is_relative_to(target) for target in targets):
+                raise ValueError("source is outside the selected targets")
+            sha256 = _sha256_file(path)
+            if str(record.get("item_id") or record.get("id") or "").split(":", 1)[0] != sha256[:16]:
+                raise ValueError("source has changed")
+            return path, sha256
+        except (OSError, ValueError, KeyError) as exc:
+            raise HTTPException(status_code=409, detail="候選原始影像已變更或無法讀取，請重新掃描。") from exc
+
+    def anomaly_selection_thumbnail(records: list[dict], targets: list[Path], index: int) -> Response:
+        if index < 0 or index >= len(records):
+            raise HTTPException(status_code=404, detail="找不到此候選。")
+        row = records[index]
+        path, _ = anomaly_selection_source(row, targets)
+        image = safe_open_image(path)
+        if image is None:
+            raise HTTPException(status_code=404, detail="候選原始影像無法解碼。")
+        crop = crop_bbox(image, *row["bbox"], pad=0.1)
+        crop.thumbnail((768, 768))
+        output = BytesIO()
+        crop.convert("RGB").save(output, format="JPEG", quality=86, optimize=True)
+        return Response(content=output.getvalue(), media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    def anomaly_batch(batch_id: str) -> dict:
+        batch = app.state.anomaly_batches.get(batch_id)
+        if batch is None:
+            raise HTTPException(status_code=404, detail="找不到目前的分批掃描結果。")
+        return batch
+
+    @app.get("/api/v1/anomaly/batch/{batch_id}/items/{index}/preview.jpg")
+    def get_anomaly_batch_thumbnail(batch_id: str, index: int) -> Response:
+        batch = anomaly_batch(batch_id)
+        return anomaly_selection_thumbnail(batch["records"], batch["targets"], index)
+
+    @app.post("/api/v1/anomaly/batch/{batch_id}/curation", status_code=201)
+    def add_anomaly_batch_curation(batch_id: str, request: AnomalySelectionCurationRequest) -> dict:
+        batch = anomaly_batch(batch_id)
+        records = batch["records"]
+        if any(index < 0 or index >= len(records) for index in request.indices):
+            raise HTTPException(status_code=422, detail="候選索引不屬於目前的掃描結果。")
+        items = []
+        for index in dict.fromkeys(request.indices):
+            row = records[index]
+            path, digest = anomaly_selection_source(row, batch["targets"])
+            items.append({
+                "index": index, "filename": path.name, "path": str(path), "image_path": str(path),
+                "sha256": digest, "source": "anomaly", "source_run_id": batch_id,
+                "label": row.get("label") or "", "split": "", "score": float(row.get("score") or 0.0),
+                "reason": str(row.get("reason") or "分批掃描候選，待人工覆核"), "level": "object",
+                "bbox": [float(value) for value in row["bbox"]], "obj_index": int(row["obj_index"]),
+            })
+        try:
+            added, skipped = app.state.curation_store.add(items)
+            return {"added": added, "skipped": skipped, "total": len(app.state.curation_store.list_items())}
+        except CurationStoreError as exc:
+            raise curation_store_error() from exc
+
+    def anomaly_monitor(workspace_id: str) -> dict:
+        workspace = app.state.anomaly_monitor_workspaces.get(workspace_id)
+        if workspace is None:
+            raise HTTPException(status_code=404, detail="找不到已開啟的監看工作區。")
+        return workspace
+
+    def anomaly_monitor_status(workspace: dict) -> dict:
+        import al_workspace
+
+        records = al_workspace.read_queue(workspace["path"])
+        labels = {str(label.get("id")): label for label in al_workspace.read_labels(workspace["path"])}
+        items = [{**item, "human_decision": labels.get(item["item_id"], {}).get("decision")}
+                 for item in public_anomaly_selection(records)]
+        return {"workspace_id": workspace["id"], "objective": workspace["objective"], "items": items}
+
+    @app.post("/api/v1/anomaly/monitors", status_code=201)
+    def initialize_anomaly_monitor(request: AnomalyMonitorRequest) -> dict:
+        import al_service
+        import al_workspace
+
+        targets = anomaly_selection_targets(request)
+        [location] = _resolve_nativeapp_folder_list([request.workspace_dir], [request.workspace_grant_id])
+        path = Path(location).expanduser().resolve()
+        with app.state.lock:
+            if has_active_job():
+                raise HTTPException(status_code=409, detail="請先完成目前的分析工作。")
+            model_dir, reference = anomaly_selection_setup(request, targets)
+            try:
+                al_workspace.assert_safe_workspace(path, [*targets, model_dir])
+                al_service.init_workspace(path, name=targets[0].name, watch_folders=targets, model_dir=model_dir,
+                                          objective=request.objective, k=request.k, reference_vector=reference)
+            except (OSError, ValueError) as exc:
+                raise HTTPException(status_code=422, detail="無法初始化監看工作區，請選擇來源以外的可寫入位置。") from exc
+            workspace_id = next((key for key, item in app.state.anomaly_monitor_workspaces.items() if item["path"] == path), uuid.uuid4().hex)
+            workspace = {"id": workspace_id, "path": path, "targets": targets, "objective": request.objective, "model_dir": model_dir}
+            app.state.anomaly_monitor_workspaces[workspace_id] = workspace
+        return anomaly_monitor_status(workspace)
+
+    @app.get("/api/v1/anomaly/monitors/{workspace_id}")
+    def get_anomaly_monitor(workspace_id: str) -> dict:
+        return anomaly_monitor_status(anomaly_monitor(workspace_id))
+
+    @app.post("/api/v1/anomaly/monitors/{workspace_id}/scan", status_code=202)
+    def scan_anomaly_monitor(workspace_id: str) -> dict:
+        import al_service
+        import al_workspace
+
+        workspace = anomaly_monitor(workspace_id)
+        with app.state.lock:
+            job = reserve_anomaly_selection()
+
+        def operation(progress: Callable) -> dict:
+            if (workspace["path"] / "profile.yaml").is_symlink():
+                raise ValueError("monitor profile must be stored inside the selected workspace")
+            profile = al_workspace.load_profile(workspace["path"])
+            if ([Path(path).resolve() for path in profile["watch_folders"]] != workspace["targets"]
+                    or Path(profile["model_dir"]).resolve() != workspace["model_dir"].resolve()
+                    or profile.get("objective") != workspace["objective"]):
+                raise ValueError("monitor profile paths differ from the selected workspace")
+            if profile.get("objective") == "similar" and (profile.get("reference_vector_file") != "reference.npy"
+                    or (workspace["path"] / "reference.npy").is_symlink()):
+                raise ValueError("reference vector must be stored inside the selected workspace")
+            result = al_service.run_once(workspace["path"], progress=progress)
+            if result.get("status") != "ok":
+                raise ValueError("monitor scan did not complete")
+            return anomaly_monitor_status(workspace)
+
+        return start_anomaly_selection(operation, job)
+
+    @app.get("/api/v1/anomaly/monitors/{workspace_id}/items/{index}/preview.jpg")
+    def get_anomaly_monitor_thumbnail(workspace_id: str, index: int) -> Response:
+        import al_workspace
+
+        workspace = anomaly_monitor(workspace_id)
+        return anomaly_selection_thumbnail(al_workspace.read_queue(workspace["path"]), workspace["targets"], index)
+
+    @app.post("/api/v1/anomaly/monitors/{workspace_id}/labels")
+    def label_anomaly_monitor_item(workspace_id: str, request: AnomalyMonitorLabelRequest) -> dict:
+        import al_workspace
+
+        workspace = anomaly_monitor(workspace_id)
+        row = next((row for row in al_workspace.read_queue(workspace["path"]) if row.get("id") == request.item_id), None)
+        if row is None:
+            raise HTTPException(status_code=404, detail="找不到目前的待標候選。")
+        anomaly_selection_source(row, workspace["targets"])
+        al_workspace.append_label(workspace["path"], {"id": request.item_id, "label": row.get("label") or "",
+                                                      "decision": request.decision, "decided_at": datetime.now(timezone.utc).timestamp()})
+        return anomaly_monitor_status(workspace)
+
+    @app.get("/api/v1/anomaly/monitors/{workspace_id}/profile.yaml")
+    def download_anomaly_monitor_profile(workspace_id: str) -> Response:
+        profile = anomaly_monitor(workspace_id)["path"] / "profile.yaml"
+        if not profile.is_file() or profile.is_symlink():
+            raise HTTPException(status_code=404, detail="找不到監看設定。")
+        return Response(content=profile.read_bytes(), media_type="application/yaml", headers={
+            "Content-Disposition": 'attachment; filename="anomaly-monitor-profile.yaml"', "Cache-Control": "no-store",
+        })
 
     def anomaly_prelabel_state(run_id: str, expected_revision: int) -> dict:
         with app.state.lock:
@@ -3832,14 +4636,10 @@ def create_app(
             "total": len(items),
         }
 
-    def anomaly_object_crop(run_id: str, index: int):
-        with app.state.lock:
-            run = app.state.anomaly_runs.get(run_id)
-            if run is None:
-                raise HTTPException(status_code=404, detail="找不到目前 worker 的瑕疵偵測結果")
-            if index < 0 or index >= len(run["records"]):
-                raise HTTPException(status_code=404, detail="找不到指定物件")
-            record = run["records"][index]
+    def crop_anomaly_record(run: dict, index: int):
+        if index < 0 or index >= len(run["records"]):
+            raise HTTPException(status_code=404, detail="找不到指定物件")
+        record = run["records"][index]
         image = safe_open_image(record["image_path"])
         if image is None:
             raise HTTPException(status_code=404, detail="目標影像已無法讀取")
@@ -3848,13 +4648,57 @@ def create_app(
         bbox = tuple(float(value) for value in record["bbox"])
         return run, record, crop_bbox(image, *bbox, pad_px=_adaptive_pad_px(bbox, *image.size, pad))
 
-    @app.get("/api/v1/anomaly/runs/{run_id}/objects/{index}/preview.jpg")
-    def get_anomaly_object_preview(run_id: str, index: int) -> Response:
-        _run, _record, crop = anomaly_object_crop(run_id, index)
+    def anomaly_object_crop(run_id: str, index: int):
+        with app.state.lock:
+            run = app.state.anomaly_runs.get(run_id)
+            if run is None:
+                raise HTTPException(status_code=404, detail="找不到目前 worker 的瑕疵偵測結果")
+        return crop_anomaly_record(run, index)
+
+    def anomaly_crop_preview(crop) -> Response:
         crop.thumbnail((768, 768))
         output = BytesIO()
         crop.convert("RGB").save(output, format="JPEG", quality=86, optimize=True)
         return Response(content=output.getvalue(), media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/v1/anomaly/models/{model_id}/training/objects/{index}/preview.jpg")
+    def get_anomaly_training_preview(model_id: str, index: int) -> Response:
+        with app.state.lock:
+            training = anomaly_training_run(model_id)
+        _run, _record, crop = crop_anomaly_record(training, index)
+        return anomaly_crop_preview(crop)
+
+    @app.get("/api/v1/anomaly/runs/{run_id}/objects/{index}/preview.jpg")
+    def get_anomaly_object_preview(run_id: str, index: int) -> Response:
+        _run, _record, crop = anomaly_object_crop(run_id, index)
+        return anomaly_crop_preview(crop)
+
+    @app.post("/api/v1/anomaly/runs/{run_id}/objects/{index}/explanation")
+    def get_anomaly_object_explanation(run_id: str, index: int, request: ExplainAnomalyRecordRequest) -> Response:
+        from react_anomaly import explain_anomaly_record
+
+        with app.state.lock:
+            run = anomaly_chart_run(run_id, request.expected_revision)
+            if not 0 <= index < len(run["records"]):
+                raise HTTPException(status_code=404, detail="找不到指定物件。")
+            record = run["records"][index]
+            meta = run["model_meta"]
+            head = (app.state.anomaly_models.get(run["model_bundle_id"]) or {}).get("head")
+        try:
+            path = Path(record["image_path"]).resolve(strict=True)
+            if not any(path.is_relative_to(Path(folder).resolve()) for folder in run["target_folders"]):
+                raise OSError("source outside available targets")
+            result = explain_anomaly_record({**record, "image_path": str(path)}, meta, head, request.model_dump())
+        except ValueError as exc:
+            message = str(exc)
+            for folder in run["target_folders"]:
+                message = message.replace(folder, "選取資料夾")
+            raise HTTPException(status_code=422, detail=message[:500]) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=422, detail="無法讀取選取物件或載入本機權重。") from exc
+        with app.state.lock:
+            anomaly_chart_run(run_id, request.expected_revision)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/v1/anomaly/runs/{run_id}/objects/{index}/heatmap.png")
     def get_anomaly_object_heatmap(run_id: str, index: int) -> Response:
@@ -3879,15 +4723,17 @@ def create_app(
 
     @app.get("/api/v1/anomaly/models")
     def list_anomaly_models() -> dict:
-        from react_anomaly import list_saved
+        from react_anomaly import _view, list_saved
         items = list_saved()
         known = {row["model_id"] for row in items}
         with app.state.lock:
             current_id = app.state.current_anomaly_model_id
             current = app.state.anomaly_models.get(current_id) if current_id else None
             if current_id and current and current_id not in known:
-                from react_anomaly import _view
                 items.insert(0, _view(current_id, current, source="built"))
+            elif current and current.get("_training"):
+                items = [_view(current_id, current, source="saved", saved_at=row["saved_at"])
+                         if row["model_id"] == current_id else row for row in items]
         for item in items:
             item["active"] = item["model_id"] == current_id
         return {"items": items}
@@ -3909,6 +4755,31 @@ def create_app(
             raise HTTPException(status_code=500, detail="模型保存失敗；請檢查 LV_CACHE_DIR 可用空間與權限") from exc
         return {"model": saved}
 
+    @app.post("/api/v1/anomaly/models/{model_id}/export", status_code=201)
+    def export_anomaly_model(model_id: str, request: ImportLegacyBankRequest) -> dict:
+        from anomaly_bank_store import assert_safe_bank_dir
+        from react_anomaly import save_bundle, saved_anomaly_model_dir
+
+        [folder] = _resolve_nativeapp_folder_list([request.folder], [request.folder_grant_id])
+        parent = Path(folder).expanduser().resolve()
+        if not parent.is_dir():
+            raise HTTPException(status_code=422, detail="請選擇存在且可寫入的模型輸出資料夾。")
+        with app.state.lock:
+            bundle = app.state.anomaly_models.get(model_id)
+            if bundle is None:
+                raise HTTPException(status_code=404, detail="找不到目前模型，請先建立或載入。")
+            run = app.state.anomaly_runs.get(app.state.current_anomaly_run_id) or {}
+            sources = [*bundle.get("_selected_folders", []), *run.get("target_folders", [])]
+            destination = parent / saved_anomaly_model_dir(model_id).name
+            if destination.exists() or destination.is_symlink():
+                raise HTTPException(status_code=409, detail="此資料夾已有相同的模型套件；請選另一個輸出位置。")
+            try:
+                assert_safe_bank_dir(parent, sources)
+                save_bundle(model_id, bundle, sources, destination=destination)
+            except (OSError, ValueError) as exc:
+                raise HTTPException(status_code=422, detail="無法匯出模型；請選擇來源資料集之外的可寫入位置。") from exc
+        return {"folder_name": destination.name}
+
     @app.post("/api/v1/anomaly/models/load")
     def load_anomaly_model(request: LoadAnomalyModelRequest) -> dict:
         from react_anomaly import load_bundle
@@ -3928,6 +4799,29 @@ def create_app(
             app.state.current_anomaly_run_id = None
         return {"model": view}
 
+    @app.post("/api/v1/anomaly/models/import", status_code=201)
+    def import_anomaly_model(request: ImportLegacyBankRequest) -> dict:
+        from react_anomaly import _view, load_legacy_bundle, save_bundle
+
+        [path] = _resolve_nativeapp_folder_list([request.folder], [request.folder_grant_id])
+        try:
+            folder = Path(path).expanduser().resolve(strict=True)
+            bundle = load_legacy_bundle(folder)
+            bundle["_selected_folders"] = [str(folder)]
+            model_id = "am_" + uuid.uuid4().hex[:16]
+            with app.state.lock:
+                if has_active_job():
+                    raise HTTPException(status_code=409, detail="請等目前工作完成後再切換模型")
+                saved = save_bundle(model_id, bundle, [folder])
+                app.state.anomaly_models.clear()
+                app.state.anomaly_models[model_id] = bundle
+                app.state.current_anomaly_model_id = model_id
+                app.state.anomaly_runs.clear()
+                app.state.current_anomaly_run_id = None
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail="舊版模型檔不完整、損毀或不相容") from exc
+        return {"model": _view(model_id, bundle, source="loaded", saved_at=saved["saved_at"])}
+
     def coverage_points(records: list[dict], coordinates: np.ndarray) -> list[dict]:
         return [
             {
@@ -3943,7 +4837,7 @@ def create_app(
     def public_coverage_run(run: dict) -> dict:
         return {
             key: value for key, value in run.items()
-            if key != "image_paths"
+            if key not in {"image_paths", "explicit_class_names"}
         }
 
     def coverage_attribute_axes(
@@ -4006,22 +4900,36 @@ def create_app(
                     job.total = total
                     job.message = f"Extracting embeddings ({done}/{total})"
 
-            result = run_image_visualization(
-                job.request.folders,
-                model_names=[job.request.model_id],
-                methods=["pca"],
-                mode="detector" if job.request.unit == "object" else "classifier",
-                unit=job.request.unit,
-                object_policy=(
-                    job.request.object_policy.model_dump()
-                    if job.request.object_policy is not None else None
-                ),
-                model_loader=loader,
-                object_model_loader=object_loader,
-                include_raw_embeddings=True,
-                progress=update_progress,
-                cancelled=job.cancel_event.is_set,
-            )
+            def embed_coverage(unit: str) -> dict:
+                return run_image_visualization(
+                    job.request.folders,
+                    model_names=[job.request.model_id],
+                    methods=["pca"],
+                    mode="detector" if unit == "object" else "classifier",
+                    unit=unit,
+                    class_names=job.request.class_names,
+                    prefer_class_names=bool(job.request.class_names),
+                    coverage_discovery=True,
+                    object_policy=(job.request.object_policy.model_dump() if job.request.object_policy is not None else None),
+                    model_loader=loader,
+                    object_model_loader=object_loader,
+                    include_raw_embeddings=True,
+                    progress=update_progress,
+                    cancelled=job.cancel_event.is_set,
+                )
+
+            unit = job.request.unit
+            fallback_warnings: list[str] = []
+            if unit == "auto":
+                unit = "object" if coverage_has_annotations(job.request.folders) else "image"
+            try:
+                result = embed_coverage(unit)
+            except VisualizationInputError as exc:
+                if job.request.unit != "auto" or unit != "object" or exc.code not in {"NO_OBJECTS", "INVALID_DETECTOR_DATASET"}:
+                    raise
+                unit = "image"
+                result = embed_coverage(unit)
+                fallback_warnings.append("找不到可用的偵測框。已切回整張影像。")
             if job.cancel_event.is_set():
                 raise JobCancelled()
 
@@ -4040,13 +4948,14 @@ def create_app(
             scores = coverage_sparsity(vectors, k)
             threshold, sparse_count = sparse_threshold(scores)
             run_id = uuid.uuid4().hex
-            warnings = list(result.get("warnings", [])) + projection_warnings
+            warnings = fallback_warnings + list(result.get("warnings", [])) + projection_warnings
             run = {
                 "run_id": run_id,
                 "model_id": job.request.model_id,
-                "unit": job.request.unit,
+                "unit": unit,
                 "object_policy": result.get("object_policy"),
                 "class_names": result.get("class_names", []),
+                "explicit_class_names": job.request.class_names,
                 "method": used_method,
                 "requested_method": job.request.method,
                 "dimension": job.request.dimension,
@@ -4058,7 +4967,7 @@ def create_app(
                 "sparsity": np.asarray(scores, dtype=float).tolist(),
                 "sparse_threshold": threshold,
                 "sparse_count": sparse_count,
-                "sparse_percentile": 90,
+                "sparse_percentile": COVERAGE_SPARSE_PERCENTILE,
                 "warnings": warnings,
             }
             with app.state.lock:
@@ -4107,6 +5016,20 @@ def create_app(
             "folders": resolved_folders,
             "folder_grant_ids": [],
         })
+        return start_coverage_job(request)
+
+    @app.post("/api/v1/coverage/demo/jobs", status_code=202)
+    def create_coverage_demo_job(request: CreateCoverageDemoJob) -> dict:
+        from sample_data import ensure_classifier_sample
+
+        sample_root = Path(os.environ.get("LV_CACHE_DIR") or (Path(tempfile.gettempdir()) / "visuallatent")) / "_samples"
+        demo = Path(__file__).resolve().parent.parent / "demo" / "imagenette" / "train"
+        with app.state.lock:
+            if not demo.is_dir():
+                demo = ensure_classifier_sample(sample_root / "classify")
+        return start_coverage_job(CreateCoverageJob(folders=[str(demo)], **request.model_dump()))
+
+    def start_coverage_job(request: CreateCoverageJob) -> dict:
         job_id = uuid.uuid4().hex
         job = _CoverageJob(job_id=job_id, request=request)
         with app.state.lock:
@@ -4156,10 +5079,14 @@ def create_app(
             records: list[dict] = []
             image_paths: list[Path] = []
             embedding_batches: list[np.ndarray] = []
+            class_names_by_index: list[list[str]] = []
+            image_hashes: list[str] = []
+            folder_indices: list[int] = []
             warnings: list[str] = []
             mode = "detector" if run["unit"] == "object" else "classifier"
-            fallback_names = job.request.class_names or run.get("class_names", [])
-            for folder_value in job.request.folders:
+            explicit_names = job.request.class_names or run.get("explicit_class_names", [])
+            fallback_names = explicit_names or run.get("class_names", [])
+            for folder_index, folder_value in enumerate(job.request.folders):
                 if job.cancel_event.is_set():
                     raise JobCancelled()
                 base_done = job.done
@@ -4179,6 +5106,8 @@ def create_app(
                         mode=mode,
                         unit=run["unit"],
                         class_names=fallback_names,
+                        prefer_class_names=bool(explicit_names),
+                        coverage_discovery=True,
                         object_policy=run.get("object_policy"),
                         model_loader=loader,
                         object_model_loader=object_loader,
@@ -4196,11 +5125,17 @@ def create_app(
                     raise VisualizationInputError(
                         "INVALID_EMBEDDINGS", "Candidate embeddings could not be aligned to their records.",
                     )
+                hashes = result["_source_sha256"]
+                if len(hashes) != len(result["records"]):
+                    raise VisualizationInputError("INVALID_EMBEDDINGS", "Candidate source identities could not be aligned.")
                 offset = len(records)
                 records.extend({**record, "index": offset + index}
                                for index, record in enumerate(result["records"])
                 )
                 image_paths.extend(Path(path) for path in result["image_paths"])
+                class_names_by_index.extend([result.get("class_names", [])] * len(result["records"]))
+                image_hashes.extend(hashes)
+                folder_indices.extend([folder_index] * len(result["records"]))
                 embedding_batches.append(np.asarray(vectors, dtype=np.float32))
                 warnings.extend(result.get("warnings", []))
 
@@ -4218,6 +5153,12 @@ def create_app(
                 "model_id": run["model_id"],
                 "records": records,
                 "image_paths": image_paths,
+                "class_names_by_index": class_names_by_index,
+                "image_hashes": image_hashes,
+                "folder_indices": folder_indices,
+                "folders": [str(Path(folder).expanduser().resolve()) for folder in job.request.folders],
+                "folder_grant_ids": list(job.request.folder_grant_ids),
+                "worklist_views": {},
                 "embeddings": vectors,
                 "embedding_shape": [int(vectors.shape[0]), int(vectors.shape[1])],
                 "warnings": warnings,
@@ -4256,10 +5197,7 @@ def create_app(
     @app.post("/api/v1/coverage/runs/{run_id}/candidates/jobs", status_code=202)
     def create_coverage_candidate_job(run_id: str, request: CreateCoverageCandidateJob) -> dict:
         resolved_folders = _resolve_request_folders(request)
-        request = request.model_copy(update={
-            "folders": resolved_folders,
-            "folder_grant_ids": [],
-        })
+        request = request.model_copy(update={"folders": resolved_folders})
         job_id = uuid.uuid4().hex
         with app.state.lock:
             if app.state.coverage_runs.get(run_id) is None:
@@ -4375,7 +5313,7 @@ def create_app(
             "scores": scores,
             "threshold": threshold,
             "sparse_count": sparse_count,
-            "sparse_percentile": 90,
+            "sparse_percentile": COVERAGE_SPARSE_PERCENTILE,
         }
 
     @app.post("/api/v1/coverage/runs/{run_id}/completeness")
@@ -4570,6 +5508,30 @@ def create_app(
             headers={"Content-Disposition": 'attachment; filename="cell_candidates.csv"'},
         )
 
+    def coverage_object_matches(record: dict, request: CoverageObjectViewRequest | CoverageCandidateViewRequest) -> bool:
+        short_px = int(record.get("short_px", 0) or 0)
+        score = record.get("score")
+        return short_px >= request.min_short_px and (
+            score is None or request.confidence_min <= float(score) <= request.confidence_max
+        )
+
+    @app.post("/api/v1/coverage/runs/{run_id}/root-causes")
+    def get_coverage_root_causes(run_id: str, request: CoverageRootCauseRequest) -> dict:
+        if request.confidence_min > request.confidence_max:
+            raise HTTPException(status_code=422, detail="最低信心不得高於最高信心。")
+        with app.state.lock:
+            run = app.state.coverage_runs.get(run_id)
+            vectors = app.state.coverage_embeddings.get(run_id)
+            if run is None or vectors is None:
+                raise HTTPException(status_code=404, detail="找不到覆蓋分析。請重新執行。")
+        indices = [index for index, record in enumerate(run["records"])
+                   if run["unit"] != "object" or (coverage_object_matches(record, request) and (
+                       request.class_label is None or record.get("label") == request.class_label))]
+        return coverage_root_causes(
+            vectors[indices], [run["records"][index] for index in indices],
+            [run["image_paths"][index] for index in indices], k=request.k, s1_consistency=request.s1_consistency,
+        )
+
     @app.post("/api/v1/coverage/runs/{run_id}/object-view")
     def get_coverage_object_view(run_id: str, request: CoverageObjectViewRequest) -> dict:
         if request.confidence_min > request.confidence_max:
@@ -4584,15 +5546,7 @@ def create_app(
             records = run["records"]
             vectors = np.asarray(vectors)
 
-        kept = []
-        for index, record in enumerate(records):
-            short_px = int(record.get("short_px", 0) or 0)
-            score = record.get("score")
-            if short_px < request.min_short_px:
-                continue
-            if score is not None and not request.confidence_min <= float(score) <= request.confidence_max:
-                continue
-            kept.append(index)
+        kept = [index for index, record in enumerate(records) if coverage_object_matches(record, request)]
 
         labels_after_object_filters = [str(records[index].get("label", "")) for index in kept]
         class_summary = []
@@ -4601,8 +5555,7 @@ def create_app(
             class_vectors = vectors[class_indices]
             if len(class_indices) >= 2:
                 class_scores = coverage_sparsity(class_vectors, min(request.k, len(class_indices) - 1))
-                threshold = float(np.percentile(class_scores, 80))
-                sparse_count = int(np.sum(np.asarray(class_scores) >= threshold))
+                _, sparse_count = sparse_threshold(class_scores)
                 max_sparsity = float(np.max(class_scores))
             else:
                 sparse_count = 0
@@ -4643,20 +5596,15 @@ def create_app(
 
         k = min(request.k, max(1, len(selected_vectors) - 1))
         scores = coverage_sparsity(selected_vectors, k)
-        threshold, sparse_count = sparse_threshold(np.asarray(scores, dtype=np.float64), 80.0)
+        threshold, sparse_count = sparse_threshold(scores)
         block_summaries: list[dict] = []
         if request.class_label is not None and len(selected_vectors) >= 2:
             if len(selected_vectors) < 4:
                 warnings.append(
                     f"{request.class_label} has only {len(selected_vectors)} objects; block coverage may be unstable."
                 )
-            normalized = selected_vectors / np.clip(
-                np.linalg.norm(selected_vectors, axis=1, keepdims=True), 1e-12, None,
-            )
-            block_count = min(request.block_k, len(selected_vectors))
-            fitted = KMeans(n_clusters=block_count, n_init=4, random_state=42).fit(normalized)
             points = coverage_points(selected_records, coordinates)
-            labels_by_block = fitted.labels_.astype(int)
+            labels_by_block = coverage_object_blocks(selected_vectors, request.block_k)
             for point, block_id in zip(points, labels_by_block):
                 point["block_id"] = int(block_id)
             for block_id in sorted(set(labels_by_block.tolist())):
@@ -4684,6 +5632,7 @@ def create_app(
             "sparsity": np.asarray(scores, dtype=float).tolist(),
             "sparse_threshold": threshold,
             "sparse_count": sparse_count,
+            "sparse_percentile": COVERAGE_SPARSE_PERCENTILE,
             "class_summary": class_summary,
             "block_k": min(request.block_k, len(selected_vectors)) if len(selected_vectors) >= 2 else 0,
             "blocks": block_summaries,
@@ -4708,25 +5657,19 @@ def create_app(
             main_vectors = np.asarray(main_vectors)
             candidate_vectors = np.asarray(candidate_set["embeddings"])
 
-        def keep_record(record: dict) -> bool:
-            if run["unit"] != "object":
-                return True
-            short_px = int(record.get("short_px", 0) or 0)
-            if short_px < request.min_short_px:
-                return False
-            score = record.get("score")
-            if score is not None and not request.confidence_min <= float(score) <= request.confidence_max:
-                return False
-            return True
+        object_mode = run["unit"] == "object"
+        blockwise = request.block_id is not None
+        if blockwise and (not object_mode or request.role != "pool" or request.class_label is None):
+            raise HTTPException(status_code=422, detail="區塊補洞需要物件級分析、類別與採礦池。")
 
         main_indices = [
             index for index, record in enumerate(main_records)
-            if keep_record(record)
+            if (not object_mode or coverage_object_matches(record, request))
             and (request.class_label is None or str(record.get("label", "")) == request.class_label)
         ]
         candidate_indices = [
             index for index, record in enumerate(candidate_records)
-            if keep_record(record)
+            if (blockwise or not object_mode or coverage_object_matches(record, request))
             and (request.class_label is None or str(record.get("label", "")) == request.class_label)
         ]
         selected_main_records = [main_records[index] for index in main_indices]
@@ -4747,11 +5690,17 @@ def create_app(
 
         bounded_k = min(request.k, max(1, len(selected_main_vectors) - 1))
         main_sparsity = coverage_sparsity(selected_main_vectors, bounded_k)
-        radius = 0.0
-        if len(selected_main_vectors) >= 2:
-            nn = NearestNeighbors(metric="cosine", n_neighbors=2).fit(selected_main_vectors)
-            distances, _ = nn.kneighbors(selected_main_vectors)
-            radius = float(np.percentile(distances[:, 1], 75))
+        radius = coverage_radius(selected_main_vectors)
+        block_labels = None
+        block_centroid = None
+        if blockwise:
+            if len(selected_main_vectors) < 2:
+                raise HTTPException(status_code=422, detail="所選類別的物件不足，無法分塊。")
+            block_labels = coverage_object_blocks(selected_main_vectors, request.block_k)
+            members = selected_main_vectors[block_labels == request.block_id]
+            if not len(members):
+                raise HTTPException(status_code=422, detail="所選區塊已不存在，請重新選擇。")
+            block_centroid = members.mean(axis=0)
 
         provisional_labels = nearest_labels(
             selected_candidate_vectors, selected_main_vectors, main_labels,
@@ -4768,6 +5717,16 @@ def create_app(
             recall = None
             if request.role == "reference":
                 warnings.append("Reference coverage is unavailable because no candidate rows remain after filtering.")
+        elif block_centroid is not None:
+            ranked_local, ranked_scores = mine_candidates(
+                selected_candidate_vectors, block_centroid, k=24,
+                max_distance=radius * 1.5 if radius else None,
+            )
+            candidate_scores_by_local = dict(zip(ranked_local, ranked_scores))
+            work_local = ranked_local
+            recall = None
+            if not ranked_local:
+                warnings.append("候選池沒有與所選區塊足夠接近的物件。")
         elif request.role == "pool":
             ranked_local, ranked_scores = rank_gap_fillers(
                 selected_candidate_vectors, selected_main_vectors, k=bounded_k,
@@ -4791,12 +5750,14 @@ def create_app(
         combined_labels = main_labels + provisional_labels
         if len(combined_vectors):
             try:
-                coordinates, used_method, projection_warnings = coverage_projection(
-                    combined_vectors,
-                    combined_labels,
-                    request.method,
-                    request.dimension,
-                )
+                if blockwise:
+                    coordinates, used_method, projection_warnings = coverage_block_projection(
+                        selected_main_vectors, selected_candidate_vectors, request.method, request.dimension,
+                    )
+                else:
+                    coordinates, used_method, projection_warnings = coverage_projection(
+                        combined_vectors, combined_labels, request.method, request.dimension,
+                    )
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             warnings.extend(projection_warnings)
@@ -4807,6 +5768,9 @@ def create_app(
             main_coordinates = np.zeros((0, request.dimension), dtype=np.float64)
             candidate_coordinates = np.zeros((0, request.dimension), dtype=np.float64)
         main_points = coverage_points(selected_main_records, main_coordinates)
+        if block_labels is not None:
+            for point, label in zip(main_points, block_labels):
+                point["block_id"] = int(label)
         candidate_points = []
         score_by_global_index: dict[int, float] = {}
         work_indices = []
@@ -4865,20 +5829,33 @@ def create_app(
                     "state": state,
                 })
 
+        labels_by_index = {point["index"]: point["provisional_label"] for point in candidate_points}
         selected_work = [
             {
                 **candidate_records[index],
                 "score": work_scores.get(index, 0.0),
-                "provisional_label": next((
-                    point["provisional_label"] for point in candidate_points
-                    if point["index"] == index
-                ), ""),
+                "provisional_label": labels_by_index.get(index, ""),
             }
             for index in work_indices[:request.limit]
         ]
-        main_threshold, main_sparse_count = sparse_threshold(
-            np.asarray(main_sparsity, dtype=np.float64), 80.0,
-        )
+        worklist_view_id = None
+        if work_indices:
+            with app.state.lock:
+                if app.state.coverage_candidates.get(run_id) is not candidate_set:
+                    raise HTTPException(status_code=409, detail="候選資料已變更，請重新投影。")
+                views = candidate_set["worklist_views"]
+                if len(views) >= 4:
+                    del views[next(iter(views))]
+                worklist_view_id = uuid.uuid4().hex
+                views[worklist_view_id] = {
+                    "indices": work_indices,
+                    "scores": work_scores,
+                    "labels": {index: labels_by_index.get(index, "") for index in work_indices},
+                    "source": "gap_filler" if request.role == "pool" else "reference",
+                    "class_label": request.class_label,
+                    "block_id": request.block_id,
+                }
+        main_threshold, main_sparse_count = sparse_threshold(main_sparsity)
         return {
             "role": request.role,
             "class_label": request.class_label,
@@ -4892,6 +5869,8 @@ def create_app(
             "main_sparsity": np.asarray(main_sparsity, dtype=float).tolist(),
             "main_sparse_threshold": main_threshold,
             "main_sparse_count": main_sparse_count,
+            "main_sparse_percentile": COVERAGE_SPARSE_PERCENTILE,
+            "block_id": request.block_id,
             "k": bounded_k,
             "radius": radius if len(selected_main_vectors) >= 2 else None,
             "recall": recall,
@@ -4899,12 +5878,14 @@ def create_app(
             "work_indices": work_indices,
             "work_scores": work_scores,
             "work_records": selected_work,
+            "labeling_view_id": None if blockwise else worklist_view_id,
+            "block_view_id": worklist_view_id if blockwise else None,
             "class_gaps": class_gaps,
             "warnings": warnings,
         }
 
     @app.get("/api/v1/coverage/runs/{run_id}/images/{index}/thumbnail")
-    def get_coverage_thumbnail(run_id: str, index: int) -> Response:
+    def get_coverage_thumbnail(run_id: str, index: int, full_context: bool = False) -> Response:
         with app.state.lock:
             run = app.state.coverage_runs.get(run_id)
             if run is None:
@@ -4913,28 +5894,146 @@ def create_app(
             if index < 0 or index >= len(paths):
                 raise HTTPException(status_code=404, detail="Image not found")
             path = paths[index]
-        thumbnail = safe_open_image(path)
-        if thumbnail is None:
-            raise HTTPException(status_code=404, detail="Image is no longer available")
-        if run.get("unit") == "object":
-            record = run["records"][index]
-            bbox = record.get("bbox")
-            if bbox is not None:
-                width, height = thumbnail.size
-                long_side = max(float(bbox[2]) * width, float(bbox[3]) * height)
-                pad_px = int(min(64, max(8, round(0.12 * long_side))))
-                thumbnail = crop_bbox(thumbnail, *bbox, pad_px=pad_px)
-        thumbnail.thumbnail((256, 256))
-        output = BytesIO()
-        thumbnail.save(output, format="JPEG", quality=84, optimize=True)
-        return Response(
-            content=output.getvalue(),
-            media_type="image/jpeg",
-            headers={"Cache-Control": "no-store"},
+        return coverage_thumbnail(
+            path, run["records"][index], run["unit"], full_context, run.get("class_names", []),
         )
 
+    def coverage_scatter_worklist(run_id: str, request: CoverageRankedCandidatesRequest) -> tuple[dict, dict, dict, list[int]]:
+        with app.state.lock:
+            run = app.state.coverage_runs.get(run_id)
+            candidates = app.state.coverage_candidates.get(run_id)
+            view = candidates["worklist_views"].get(request.view_id) if candidates else None
+            if run is None or candidates is None or view is None or view["block_id"] is not None:
+                raise HTTPException(status_code=409, detail="這份候選清單已更新，請重新整理後再試。")
+            if request.count > len(view["indices"]):
+                raise HTTPException(status_code=422, detail="批次筆數超過目前的候選清單。")
+            return run, candidates, view, view["indices"][:request.count]
+
+    def coverage_ranked_folder_roots(candidates: dict, indices: list[int]) -> dict[int, Path]:
+        folder_indices = list(dict.fromkeys(candidates["folder_indices"][index] for index in indices))
+        saved_grants = candidates["folder_grant_ids"]
+        folders = _resolve_nativeapp_folder_list(
+            [candidates["folders"][index] for index in folder_indices],
+            [saved_grants[index] for index in folder_indices] if saved_grants else [],
+        )
+        return {index: Path(folder).expanduser().resolve() for index, folder in zip(folder_indices, folders, strict=True)}
+
+    def coverage_ranked_source_path(candidates: dict, index: int, roots: dict[int, Path]) -> Path:
+        path = Path(candidates["image_paths"][index]).resolve(strict=True)
+        if not path.is_file() or not path.is_relative_to(roots[candidates["folder_indices"][index]]):
+            raise ValueError("source is outside its selected folder")
+        return path
+
+    @app.post("/api/v1/coverage/runs/{run_id}/candidates/worklist.csv")
+    def export_coverage_ranked_candidates(run_id: str, request: CoverageRankedCandidatesRequest) -> Response:
+        _, candidates, view, indices = coverage_scatter_worklist(run_id, request)
+        roots = coverage_ranked_folder_roots(candidates, indices)
+        body = StringIO()
+        rows = csv.writer(body)
+        rows.writerow(["rank", "path", "score", "provisional_label"])
+        try:
+            for rank, index in enumerate(indices, start=1):
+                path = coverage_ranked_source_path(candidates, index, roots)
+                rows.writerow([rank, str(path), f"{view['scores'][index]:.6f}", view["labels"][index]])
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=409, detail="候選影像已變更或無法讀取，請重新投影後再匯出。") from exc
+        with app.state.lock:
+            if app.state.coverage_candidates.get(run_id) is not candidates:
+                raise HTTPException(status_code=409, detail="候選資料已變更，請重新投影。")
+        filename = "gap_fillers.csv" if view["source"] == "gap_filler" else "reference_gaps.csv"
+        return Response(body.getvalue().encode("utf-8-sig"), media_type="text/csv; charset=utf-8", headers={
+            "Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store",
+        })
+
+    @app.post("/api/v1/coverage/runs/{run_id}/candidates/labeling", status_code=201)
+    def send_coverage_candidates_to_labeling(run_id: str, request: CoverageCandidateLabelingRequest) -> dict:
+        import shutil
+        import labeling_handoff
+        import pool_registry
+        import round_ledger
+
+        run, candidates, view, ranked_indices = coverage_scatter_worklist(run_id, request)
+        roots = coverage_ranked_folder_roots(candidates, ranked_indices)
+        source = view["source"]
+        pad = float((run.get("object_policy") or {}).get("pad", 0.12))
+
+        with tempfile.TemporaryDirectory(prefix="lv-coverage-labeling-") as directory:
+            records: list[dict] = [{}] * len(candidates["records"])
+            hashes: dict[int, str] = {}
+            manifest: dict[str, dict] = {}
+            try:
+                for index in ranked_indices:
+                    record = candidates["records"][index]
+                    path = coverage_ranked_source_path(candidates, index, roots)
+                    staging = Path(directory) / str(index)
+                    staging.mkdir()
+                    staged_source = staging / path.name
+                    shutil.copyfile(path, staged_source)
+                    digest = _sha256_file(staged_source)
+                    if digest != candidates["image_hashes"][index]:
+                        raise ValueError("source content changed since candidate projection")
+                    if candidates["unit"] == "object":
+                        image = safe_open_image(staged_source)
+                        crop = legacy_object_crop_jpeg(image, record["bbox"], pad) if image is not None else None
+                        if crop is None:
+                            raise ValueError("object crop could not be read")
+                        crop_directory = staging / "crop"
+                        crop_directory.mkdir()
+                        staged_source = crop_directory / legacy_object_crop_name(path, record["obj_index"])
+                        staged_source.write_bytes(crop)
+                        digest = hashlib.sha256(crop).hexdigest()
+                    records[index] = {"path": str(staged_source), "split": record.get("split", "")}
+                    hashes[index] = digest
+                    manifest[str(staged_source.resolve())] = {"sha256": digest}
+            except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                raise HTTPException(status_code=409, detail="候選影像已變更或無法讀取，請重新投影後再送標。") from exc
+
+            with app.state.lock:
+                if app.state.coverage_candidates.get(run_id) is not candidates:
+                    raise HTTPException(status_code=409, detail="候選資料已變更，請重新投影。")
+                rounds = round_ledger.load_rounds()
+                if not request.new_round and request.round_id and not any(row["round_id"] == request.round_id for row in rounds):
+                    raise HTTPException(status_code=404, detail="找不到所選的主動學習回合。")
+                new, handled = pool_registry.partition_new(list(dict.fromkeys(hashes.values())))
+                eligible = set(hashes.values() if request.include_handled else new)
+                indices = [index for index in ranked_indices if hashes[index] in eligible]
+                if not indices:
+                    raise HTTPException(status_code=422, detail="本批候選都已送標或標註。若要再次送標，請勾選包含已處理影像。")
+
+                labels = list(dict.fromkeys(run["class_names"] or [record["label"] for record in run["records"] if record["label"]]))
+                payload = {"kind": source, "scores": {str(index): view["scores"][index] for index in indices}}
+                if view["class_label"]:
+                    payload["class_label"] = view["class_label"]
+                try:
+                    destination = labeling_handoff.send_to_labeling(
+                        records, indices, source=source, task=labeling_handoff.TASK_FRESH,
+                        class_options=labels or ["object"], manifest=manifest,
+                        original_labels={index: view["labels"][index] for index in indices}, payload=payload,
+                    )
+                    if destination is None:
+                        raise ValueError("no candidate images materialized")
+                    spec = labeling_handoff.load_spec(destination)
+                    sent = [item["sha256"] for item in spec["items"]]
+                    if not sent:
+                        raise ValueError("handoff contains no candidate images")
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    logger.exception("LV Coverage handoff could not be materialized")
+                    raise HTTPException(status_code=422, detail="無法建立 Coverage 標註批次。") from exc
+
+                handoff_id = str(spec["handoff_id"])
+                pool_registry.mark_sent(sent, handoff_id, tool=source)
+                round_id = next((row["round_id"] for row in rounds
+                                 if any(batch["batch_id"] == handoff_id for batch in row.get("batches", []))), None)
+                if round_id is None:
+                    round_id = (round_ledger.start_round(source, {}, source) if request.new_round or not rounds
+                                else request.round_id or rounds[-1]["round_id"])
+                    round_ledger.attach_batch(round_id, handoff_id, len(sent))
+        return {"handoff_id": handoff_id, "task": labeling_handoff.TASK_FRESH, "source": source, "sent": len(sent),
+                "round_id": round_id, "skipped_handled": 0 if request.include_handled else len(handled),
+                "saved_to_local_inbox": True}
+
     @app.get("/api/v1/coverage/runs/{run_id}/candidates/{index}/thumbnail")
-    def get_coverage_candidate_thumbnail(run_id: str, index: int) -> Response:
+    def get_coverage_candidate_thumbnail(run_id: str, index: int, full_context: bool = False) -> Response:
         with app.state.lock:
             candidate_set = app.state.coverage_candidates.get(run_id)
             if candidate_set is None:
@@ -4945,10 +6044,17 @@ def create_app(
             path = paths[index]
             record = candidate_set["records"][index]
             unit = candidate_set["unit"]
-        thumbnail = safe_open_image(path)
+            class_names = candidate_set["class_names_by_index"][index]
+        return coverage_thumbnail(path, record, unit, full_context, class_names)
+
+    def coverage_thumbnail(
+        path: Path, record: dict, unit: str, full_context: bool, class_names: list[str],
+    ) -> Response:
+        original = unit == "object" and full_context
+        thumbnail = draw_yolo_boxes(path, yolo_label_path_for(path), class_names) if original else safe_open_image(path)
         if thumbnail is None:
-            raise HTTPException(status_code=404, detail="Candidate image is no longer available")
-        if unit == "object":
+            raise HTTPException(status_code=404, detail="找不到原始影像。")
+        if unit == "object" and not original:
             bbox = record.get("bbox")
             if bbox is not None:
                 width, height = thumbnail.size
@@ -4984,6 +6090,7 @@ def create_app(
                 job.request.model_id,
                 unit=job.request.unit,
                 class_names=job.request.class_names,
+                tune_only=job.request.tune_only,
                 object_policy=(
                     job.request.object_policy.model_dump()
                     if job.request.object_policy is not None else None
@@ -4996,12 +6103,16 @@ def create_app(
             if job.cancel_event.is_set():
                 raise JobCancelled()
 
-            run_id = uuid.uuid4().hex
             with app.state.lock:
-                app.state.comparison_runs[run_id] = result
-                job.run_id = run_id
+                if job.request.tune_only:
+                    job.tuning_result = result
+                else:
+                    run_id = uuid.uuid4().hex
+                    app.state.comparison_runs[run_id] = result
+                    job.run_id = run_id
+                    job.total = max(job.total, len(result["records_a"]) + len(result["records_b"]))
                 job.state, job.phase = "completed", "completed"
-                job.done = job.total = max(job.total, len(result["records_a"]) + len(result["records_b"]))
+                job.done = job.total
                 job.message = "Completed"
         except JobCancelled:
             with app.state.lock:
@@ -5030,6 +6141,8 @@ def create_app(
 
     @app.post("/api/v1/compare/jobs", status_code=202)
     def create_comparison_job(request: CreateComparisonJob) -> dict:
+        if request.tune_only and (request.unit != "object" or request.object_policy is not None):
+            raise HTTPException(status_code=422, detail="重新量測只適用於物件比較的自動調校。")
         folders_a, folders_b = _resolve_comparison_folders(request)
         request = request.model_copy(update={
             "folders_a": folders_a,
@@ -5187,8 +6300,8 @@ def create_app(
             return normalized
 
         normalized = request.model_copy(update={
-            "good_dirs": normalize_folders(request.good_dirs),
-            "bad_dirs": normalize_folders(request.bad_dirs),
+            "good_dirs": normalize_folders(_resolve_nativeapp_folder_list(request.good_dirs, request.good_folder_grant_ids)),
+            "bad_dirs": normalize_folders(_resolve_nativeapp_folder_list(request.bad_dirs, request.bad_folder_grant_ids)),
         })
         job_id = uuid.uuid4().hex
         job = _GroupDiffJob(job_id=job_id, request=normalized)
@@ -5288,6 +6401,7 @@ def create_app(
         output_dir = request.output_dir.strip()
         if not output_dir:
             raise HTTPException(status_code=422, detail="請選擇差異分析報告的輸出資料夾")
+        [output_dir] = _resolve_nativeapp_folder_list([output_dir], [request.output_folder_grant_id])
         try:
             from groupdiff_pipeline import export_report
             report = export_report(result, output_dir.strip())
@@ -5304,7 +6418,10 @@ def create_app(
             job = app.state.comparison_jobs.get(job_id)
             if job is None:
                 raise HTTPException(status_code=404, detail="Job not found")
-            return _job_view(job)
+            response = _job_view(job)
+            if job.tuning_result is not None:
+                response["tuning_result"] = job.tuning_result
+            return response
 
     @app.delete("/api/v1/compare/jobs/{job_id}", status_code=202)
     def cancel_comparison_job(job_id: str) -> dict:
@@ -6825,8 +7942,103 @@ def create_app(
         items = curation_snapshot()
         return {"items": [public_curation_item(item) for item in items], "total": len(items)}
 
-    def curation_handoff_plan(item_ids: list[str], include_handled: bool) -> dict:
-        """Resolve cart rows to readable original images and apply the shared pool guard."""
+    def current_journal_run(run_id: str) -> tuple[list[dict], list[str], list[Path]]:
+        run = app.state.runs.get(run_id)
+        if run is None or app.state.current_run_id != run_id:
+            raise HTTPException(status_code=409, detail="請先在資料探索中載入要使用的資料集。")
+        records = run.get("records", [])
+        hashes = run.get("_source_sha256", [])
+        paths = run.get("image_paths", [])
+        if len(records) != len(hashes) or len(records) != len(paths):
+            raise HTTPException(status_code=409, detail="本次分析缺少影像識別資訊，請重新分析。")
+        return records, hashes, paths
+
+    def object_journal_items(run_id: str, records: list[dict], paths: list[Path], indices: Iterable[int]) -> dict[int, dict]:
+        run = app.state.runs[run_id]
+        if run.get("unit") != "object":
+            return {}
+        pad = float((run.get("object_policy") or {}).get("pad", 0.12))
+        items = {}
+        previous = None
+        image = None
+        for index in indices:
+            record = records[index]
+            if not record.get("bbox") or record.get("obj_index") is None:
+                continue
+            path = Path(paths[index])
+            if path != previous:
+                image, previous = safe_open_image(path), path
+            crop = legacy_object_crop_jpeg(image, record["bbox"], pad)
+            if crop is not None:
+                items[index] = {
+                    **record, "sha256": hashlib.sha256(crop).hexdigest(),
+                    "filename": legacy_object_crop_name(path, record["obj_index"]),
+                }
+        return items
+
+    @app.get("/api/v1/curation/journal")
+    def get_curation_journal() -> dict:
+        from curation_journal import list_entries
+
+        with app.state.lock:
+            entries = list_entries()
+        return {"entries": entries[:30], "total": len(entries)}
+
+    @app.get("/api/v1/curation/journal/export.csv")
+    def export_curation_journal() -> Response:
+        from curation_journal import list_entries
+        from interaction import curation_log_csv
+
+        with app.state.lock:
+            entries = list_entries()
+        return Response(curation_log_csv(entries), media_type="text/csv",
+                        headers={"Content-Disposition": 'attachment; filename="curation_log.csv"'})
+
+    @app.post("/api/v1/runs/{run_id}/curation/journal", status_code=201)
+    def save_curation_journal(run_id: str, request: SaveCurationJournalRequest) -> dict:
+        from curation_journal import append_entry
+
+        if not request.reason.strip():
+            raise HTTPException(status_code=422, detail="請填寫選取理由。")
+        with app.state.lock:
+            records, hashes, paths = current_journal_run(run_id)
+            indices = list(dict.fromkeys(request.indices))
+            if any(index < 0 or index >= len(records) for index in indices):
+                raise HTTPException(status_code=422, detail="選取範圍包含不屬於本次分析的資料。")
+            for index in indices:
+                try:
+                    if _sha256_file(Path(paths[index])) != hashes[index]:
+                        raise HTTPException(status_code=409, detail="來源影像已更新，請重新分析後再記錄。")
+                except OSError as exc:
+                    raise HTTPException(status_code=409, detail="找不到所選的來源影像。") from exc
+            crops = object_journal_items(run_id, records, paths, indices)
+            return append_entry([
+                crops.get(index, {**records[index], "sha256": hashes[index]}) for index in indices
+            ], request.reason)
+
+    @app.get("/api/v1/runs/{run_id}/curation/journal/{entry_id}/selection")
+    def get_curation_journal_selection(run_id: str, entry_id: str) -> dict:
+        from curation_journal import list_entries, reselect_indices
+
+        with app.state.lock:
+            records, hashes, paths = current_journal_run(run_id)
+            entry = next((row for row in list_entries() if row["id"] == entry_id), None)
+            if entry is None:
+                raise HTTPException(status_code=404, detail="找不到這筆策展紀錄。")
+            crops = {}
+            if {item["sha256"] for item in entry["items"]}.difference(hashes):
+                crops = object_journal_items(run_id, records, paths, range(len(records)))
+            indices = []
+            for index in reselect_indices(entry, records, hashes, {i: item["sha256"] for i, item in crops.items()}):
+                try:
+                    if _sha256_file(Path(paths[index])) == hashes[index]:
+                        indices.append(index)
+                except OSError:
+                    continue
+            return {"indices": indices, "recorded": entry["n"]}
+
+    def curation_handoff_plan(item_ids: list[str], include_handled: bool, staging: Path | None = None) -> dict:
+        """Resolve the cart to its original images or legacy object crops and check the pool."""
         import pool_registry as _pool_registry
 
         selected = curation_snapshot()
@@ -6841,19 +8053,36 @@ def create_app(
             })
 
         records: list[dict] = []
+        source_paths: list[Path] = []
         manifest: dict[str, dict] = {}
+        sha_by_index: dict[int, str] = {}
         unavailable = 0
         for item_id in requested_ids:
             item = by_id[item_id]
             raw_path = item.get("image_path") if item.get("level") == "object" else item.get("path")
             try:
-                path = Path(raw_path or "").expanduser().resolve(strict=True)
-                if not path.is_file():
+                source = Path(raw_path or "").expanduser().resolve(strict=True)
+                if not source.is_file():
                     raise OSError("source is not a file")
-                digest = _sha256_file(path)
-            except (OSError, RuntimeError, ValueError):
+                path = source
+                digest = _sha256_file(source)
+                if item.get("level") == "object" and item.get("bbox") and item.get("obj_index") is not None:
+                    if item.get("sha256") and item["sha256"] != digest:
+                        raise ValueError("source changed since curation")
+                    cropped = legacy_object_crop_jpeg(safe_open_image(source), item["bbox"], float(item.get("crop_pad", 0.12)))
+                    if cropped is None or _sha256_file(source) != digest:
+                        raise ValueError("object crop is unavailable")
+                    digest = hashlib.sha256(cropped).hexdigest()
+                    if staging is not None:
+                        folder = staging / str(len(records))
+                        folder.mkdir()
+                        path = folder / legacy_object_crop_name(source, item["obj_index"])
+                        path.write_bytes(cropped)
+            except (OSError, RuntimeError, ValueError, TypeError):
                 unavailable += 1
                 continue
+            sha_by_index[len(records)] = digest
+            source_paths.append(source)
             records.append({
                 "path": str(path),
                 "filename": str(item.get("filename") or path.name),
@@ -6862,10 +8091,6 @@ def create_app(
             })
             manifest[str(path)] = {"sha256": digest}
 
-        sha_by_index = {
-            index: manifest[record["path"]]["sha256"]
-            for index, record in enumerate(records)
-        }
         unique_shas = list(dict.fromkeys(sha_by_index.values()))
         new_shas, handled = _pool_registry.partition_new(unique_shas)
         new_set = set(new_shas)
@@ -6879,8 +8104,7 @@ def create_app(
         # cart-only or non-classifier images fall back to their recorded labels.
         class_options: list[str] = []
         class_seen: set[str] = set()
-        for record in records:
-            image_path = Path(record["path"])
+        for image_path in dict.fromkeys(source_paths):
             for folder in list(image_path.parents)[:7]:
                 names: list[str] = []
                 class_file = folder / "classes.txt"
@@ -6941,8 +8165,8 @@ def create_app(
         import pool_registry as _pool_registry
         import round_ledger as _round_ledger
 
-        with app.state.lock:
-            plan = curation_handoff_plan(request.item_ids, request.include_handled)
+        with app.state.lock, tempfile.TemporaryDirectory(prefix="lv-curation-handoff-") as staging:
+            plan = curation_handoff_plan(request.item_ids, request.include_handled, Path(staging))
             rounds = _round_ledger.load_rounds()
             round_ids = {row["round_id"] for row in rounds}
             target_round = request.round_id
@@ -7166,15 +8390,50 @@ def create_app(
     @app.get("/api/v1/labeling/handoffs")
     def get_labeling_handoffs() -> dict:
         import labeling_handoff as _labeling_handoff
+        import round_ledger as _round_ledger
 
-        rows = _labeling_handoff.list_pending()
+        with app.state.lock:
+            rows = _labeling_handoff.list_pending()
+            bucket = {batch["batch_id"] for round_row in _round_ledger.load_rounds() for batch in round_row["batches"]}
         return {"items": [
             {
-                key: row.get(key)
-                for key in ("handoff_id", "source", "task", "created_at", "status", "n_total", "n_annotated")
+                **{key: row.get(key) for key in ("handoff_id", "source", "task", "created_at", "status", "n_total", "n_annotated")},
+                "can_recover_round": row["handoff_id"] not in bucket and bool(
+                    row.get("orphan_readback") or row.get("status") == _labeling_handoff.STATUS_READ),
             }
             for row in rows
         ]}
+
+    @app.post("/api/v1/labeling/handoffs/{handoff_id}/recover-round")
+    def recover_labeling_round(handoff_id: str) -> dict:
+        from collections import Counter
+        import labeling_handoff as _labeling_handoff
+        import readback_store as _readback_store
+        import round_ledger as _round_ledger
+
+        with app.state.lock:
+            existing = next((row["round_id"] for row in _round_ledger.load_rounds()
+                             if any(batch["batch_id"] == handoff_id for batch in row["batches"])), None)
+            if existing is not None:
+                return {"round_id": existing, "created": False}
+            row = next((item for item in _labeling_handoff.list_pending() if item["handoff_id"] == handoff_id), None)
+            if row is None:
+                raise HTTPException(status_code=404, detail="找不到這個標註批次。")
+            summary = row.get("orphan_readback")
+            if not isinstance(summary, dict):
+                if row.get("status") != _labeling_handoff.STATUS_READ:
+                    raise HTTPException(status_code=409, detail="請先套用此批次的標註回饋。")
+                changes = [event for event in _readback_store.load_changelog() if event.get("batch_id") == handoff_id]
+                summary = {
+                    "batch_id": handoff_id,
+                    "n_labeled": int(row.get("n_annotated") or row.get("n_total") or 0),
+                    "n_changed": len(changes),
+                    "changed_by_class": dict(Counter(event.get("new_label", "") for event in changes)),
+                }
+            if not summary.get("n_labeled"):
+                raise HTTPException(status_code=409, detail="此批次缺少可補掛的回饋計數。")
+            round_id = _round_ledger.start_recovered_readback(summary, int(row.get("n_total") or summary["n_labeled"]))
+            return {"round_id": round_id, "created": True}
 
     @app.post("/api/v1/labeling/handoffs/{handoff_id}/readback")
     def apply_labeling_readback(handoff_id: str, request: ApplyLabelingReadbackRequest) -> dict:
@@ -7190,12 +8449,6 @@ def create_app(
                 raise HTTPException(status_code=409, detail={
                     "code": "READBACK_RUN_NOT_CURRENT",
                     "message": "Load the dataset in Visualize again before applying Labeling results.",
-                    "request_id": uuid.uuid4().hex,
-                })
-            if run.get("mode") != "classifier" or run.get("unit") != "image":
-                raise HTTPException(status_code=422, detail={
-                    "code": "READBACK_REQUIRES_IMAGE_CLASSIFIER",
-                    "message": "Read-back into the current run currently requires Image Classifier at whole-image level.",
                     "request_id": uuid.uuid4().hex,
                 })
             row = next((item for item in _labeling_handoff.list_pending()
@@ -7238,13 +8491,8 @@ def create_app(
                     "request_id": uuid.uuid4().hex,
                 })
 
-            readback_records = [
-                {**record, "path": str(paths[index]), "sha256": hashes[index]}
-                for index, record in enumerate(public_records)
-            ]
             try:
                 results = _labeling_handoff.read_labeling_results(handoff_dir)
-                changes = _labeling_handoff.apply_readback(handoff_dir, readback_records)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 logger.exception("LV could not read Labeling results for handoff %s", handoff_id)
                 raise HTTPException(status_code=422, detail={
@@ -7260,8 +8508,48 @@ def create_app(
                     "message": "No completed labels were found in this handoff yet.",
                     "request_id": uuid.uuid4().hex,
                 })
-            if labeled_shas:
-                _pool_registry.mark_labeled(labeled_shas, handoff_id)
+
+            if run.get("unit") == "object":
+                # Streamlit sent each cropped object as a Q88 JPEG. Match that
+                # artifact so full-image answers cannot relabel individual boxes.
+                pad = float((run.get("object_policy") or {}).get("pad", 0.12))
+                readback_records = []
+                crop_shas: set[str] = set()
+                previous_path = None
+                image = None
+                for index, record in enumerate(public_records):
+                    source = Path(paths[index])
+                    if source != previous_path:
+                        image, previous_path = safe_open_image(source), source
+                    bbox = record.get("bbox")
+                    obj_index = record.get("obj_index")
+                    crop = legacy_object_crop_jpeg(image, bbox, pad) if bbox and obj_index is not None else None
+                    digest = hashlib.sha256(crop).hexdigest() if crop else None
+                    if digest:
+                        crop_shas.add(digest)
+                    filename = legacy_object_crop_name(source, obj_index) if obj_index is not None else source.name
+                    readback_records.append({
+                        **record, "path": str(source.with_name(filename)),
+                        "sha256": digest or f"unavailable-object-{index}",
+                    })
+                run_shas = crop_shas
+            else:
+                readback_records = [
+                    {**record, "path": str(paths[index]), "sha256": hashes[index]}
+                    for index, record in enumerate(public_records)
+                ]
+                run_shas = set(hashes)
+            previously_applied = set(row.get("applied_shas") or [])
+            labeled_shas = [sha for sha in labeled_shas if sha in run_shas and sha not in previously_applied]
+            if not labeled_shas:
+                raise HTTPException(status_code=409, detail={
+                    "code": "LABELING_CROPS_NOT_IN_RUN" if run.get("unit") == "object" else "LABELING_IMAGES_NOT_IN_RUN",
+                    "message": "目前分析中找不到可套用的標註。請載入對應的資料集並確認使用整張影像或物件模式。",
+                    "request_id": uuid.uuid4().hex,
+                })
+            matched_results = {sha: results[sha] for sha in labeled_shas}
+            changes = _labeling_handoff.apply_readback(handoff_dir, readback_records, results=matched_results)
+            _pool_registry.mark_labeled(labeled_shas, handoff_id)
             summary = {
                 "batch_id": handoff_id,
                 "n_labeled": len(labeled_shas),
@@ -7274,13 +8562,13 @@ def create_app(
             if matching_round:
                 _round_ledger.record_readback(matching_round, summary)
 
-            annotator = next((result.get("annotator") for result in results.values()
+            annotator = next((result.get("annotator") for result in matched_results.values()
                               if result.get("annotator")), "")
             persisted_changes = []
             for change in changes:
                 index = change.get("lv_index")
-                if isinstance(index, int) and 0 <= index < len(hashes):
-                    persisted_changes.append({**change, "sha256": hashes[index]})
+                if isinstance(index, int) and 0 <= index < len(readback_records):
+                    persisted_changes.append({**change, "sha256": readback_records[index]["sha256"]})
             _readback_store.record_corrections(
                 persisted_changes,
                 batch_id=handoff_id,
@@ -7300,13 +8588,22 @@ def create_app(
                     change = changes_by_index.get(point.get("index"))
                     if change:
                         point["label"] = change["new_label"]
-            complete = len(labeled_shas) >= int(row.get("n_total") or 0)
+            applied_shas = sorted(previously_applied.union(labeled_shas))
+            complete = len(applied_shas) >= int(row.get("n_total") or 0)
+            pending_update = {"applied_shas": applied_shas}
+            if matching_round is None:
+                previous = row.get("orphan_readback") or {}
+                summary["n_labeled"] = len(applied_shas)
+                summary["n_changed"] += int(previous.get("n_changed") or 0)
+                totals = Counter(previous.get("changed_by_class") or {})
+                totals.update(summary["changed_by_class"])
+                summary["changed_by_class"] = dict(totals)
+                pending_update["orphan_readback"] = summary
             if complete:
-                _labeling_handoff.update_pending(
-                    handoff_id,
-                    status=_labeling_handoff.STATUS_READ,
-                    read_back_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                )
+                pending_update.update(status=_labeling_handoff.STATUS_READ,
+                                      read_back_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+            if pending_update:
+                _labeling_handoff.update_pending(handoff_id, **pending_update)
             return {
                 "handoff_id": handoff_id,
                 "run_id": request.run_id,
@@ -7352,6 +8649,20 @@ def create_app(
             media_type="text/csv; charset=utf-8",
             headers={"Content-Disposition": 'attachment; filename="labeling_readback_corrections.csv"'},
         )
+
+    @app.post("/api/v1/readback/versions")
+    def create_readback_version() -> Response:
+        import readback_store as _readback_store
+
+        with app.state.lock:
+            if not _readback_store.corrections_summary().get("n_events"):
+                raise HTTPException(status_code=409, detail="目前沒有可建立版本的標註修正。")
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            version = _readback_store.export_version(
+                _readback_store.changelog_path().parent / "readback_versions", f"{stamp}-{uuid.uuid4().hex[:8]}",
+            )
+            return Response(version.read_bytes(), media_type="text/csv; charset=utf-8",
+                            headers={"Content-Disposition": f'attachment; filename="{version.name}"'})
 
     def build_curation_subset_plan(source: str) -> tuple[list, list[Path], dict, str]:
         """Translate the saved cart into the framework-free subset contract."""
@@ -7626,29 +8937,40 @@ def create_app(
         run_id: str,
         request: AddCoverageCandidateCurationRequest,
     ) -> dict:
+        from curation_journal import append_entry
+
         with app.state.lock:
             candidate_set = app.state.coverage_candidates.get(run_id)
             if candidate_set is None:
                 raise HTTPException(status_code=404, detail="Coverage candidates not found")
+            crop_pad = float(((app.state.coverage_runs.get(run_id) or {}).get("object_policy") or {}).get("pad", 0.12))
             records = candidate_set["records"]
             paths: list[Path] = candidate_set["image_paths"]
-            if any(index < 0 or index >= len(records) or index >= len(paths) for index in request.indices):
+            indices = list(dict.fromkeys(request.indices))
+            if any(index < 0 or index >= len(records) or index >= len(paths) for index in indices):
                 raise HTTPException(status_code=422, detail={
                     "code": "INVALID_RECORD_INDEX",
                     "message": "A selected candidate is not part of this coverage run.",
                     "request_id": uuid.uuid4().hex,
                 })
+            reason = request.reason.strip()
+            scores = request.scores
+            block = None
+            if request.source == "objcov_backfill":
+                block = candidate_set["worklist_views"].get(request.block_view_id)
+                if not block or block["block_id"] is None or indices != block["indices"][:len(indices)]:
+                    raise HTTPException(status_code=409, detail="區塊候選清單已更新，請重新選取後再加入清單。")
+                reason = f"backfill {block['class_label']} #block{block['block_id']}"
+                scores = block["scores"]
             entries = []
-            for index in dict.fromkeys(request.indices):
+            journal_items = []
+            for index in indices:
                 record = records[index]
                 try:
                     path = Path(paths[index]).expanduser().resolve(strict=True)
                     if not path.is_file():
                         raise OSError("source is not a file")
-                    digest = hashlib.sha256()
-                    with path.open("rb") as handle:
-                        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                            digest.update(chunk)
+                    digest = _sha256_file(path)
                 except OSError as exc:
                     raise HTTPException(status_code=404, detail={
                         "code": "CURATION_IMAGE_UNAVAILABLE",
@@ -7661,10 +8983,10 @@ def create_app(
                     "path": str(path),
                     "label": str(record.get("label", "")),
                     "split": str(record.get("split", "")),
-                    "sha256": digest.hexdigest(),
+                    "sha256": digest,
                     "source": request.source,
-                    "score": request.scores.get(index),
-                    "reason": request.reason.strip(),
+                    "score": scores.get(index),
+                    "reason": reason,
                     "level": candidate_set["unit"],
                 }
                 if candidate_set["unit"] == "object":
@@ -7673,17 +8995,36 @@ def create_app(
                         "bbox": record.get("bbox"),
                         "obj_index": record.get("obj_index"),
                     })
+                    if crop_pad != 0.12:
+                        entry["crop_pad"] = crop_pad
+                if block:
+                    if digest != candidate_set["image_hashes"][index]:
+                        raise HTTPException(status_code=409, detail="候選影像已變更，請重新投影後再加入。")
+                    crop = legacy_object_crop_jpeg(safe_open_image(path), record["bbox"], crop_pad)
+                    if crop is None:
+                        raise HTTPException(status_code=409, detail="無法讀取候選物件裁切影像。")
+                    journal_items.append({**entry, "sha256": hashlib.sha256(crop).hexdigest(),
+                                          "filename": legacy_object_crop_name(path, record["obj_index"])})
                 entries.append(entry)
             try:
                 added, skipped = app.state.curation_store.add(entries)
                 items = app.state.curation_store.list_items()
             except CurationStoreError as exc:
                 raise curation_store_error() from exc
+            journal_recorded = None
+            if journal_items:
+                try:
+                    append_entry(journal_items, reason)
+                    journal_recorded = True
+                except OSError:
+                    logger.exception("LV Coverage block entries were added to curation but could not be journaled")
+                    journal_recorded = False
         return {
             "added": added,
             "skipped": skipped,
             "items": [public_curation_item(item) for item in items],
             "total": len(items),
+            "journal_recorded": journal_recorded,
         }
 
     @app.post("/api/v1/runs/{run_id}/curation/items", status_code=201)
@@ -7746,6 +9087,7 @@ def create_app(
                     entry["image_path"] = str(path)
                     entry["bbox"] = record.get("bbox")
                     entry["obj_index"] = record.get("obj_index")
+                    entry["crop_pad"] = float((run.get("object_policy") or {}).get("pad", 0.12))
                 entries.append(entry)
             try:
                 added, skipped = app.state.curation_store.add(entries)
@@ -7845,6 +9187,304 @@ def create_app(
                 detail="Ranking signals require at least three records in this run",
             )
         return run, scores_by_metric
+
+    def visualize_review_run(run_id: str, model_id: str | None = None):
+        with app.state.lock:
+            run = app.state.runs.get(run_id)
+            raw = app.state.raw_embeddings.get(run_id, {}).get(model_id)
+            scores = app.state.ranking_scores.get(run_id, {}).get(model_id, {})
+        if run is None:
+            raise HTTPException(status_code=404, detail="此分析結果已不存在。")
+        if model_id is not None and (raw is None or len(raw) != len(run["records"])):
+            raise HTTPException(status_code=409, detail="此模型的原始特徵已不存在，請重新分析。")
+        return run, raw, scores
+
+    def visualize_prediction_root(run: dict, request: VisualizePredictionFolder) -> Path:
+        from gt_pred_diff import pred_label_path_for
+        from react_anomaly import ANOMALY_PREDICTION_PREFIX, anomaly_prediction_directory
+
+        if run["mode"] != "detector":
+            raise HTTPException(status_code=422, detail="請先執行物件偵測分析。")
+        if not request.prediction_folder or not request.prediction_folder.strip():
+            raise HTTPException(status_code=422, detail="請選擇模型預測資料夾。")
+        if request.prediction_folder.startswith(ANOMALY_PREDICTION_PREFIX):
+            try:
+                root = anomaly_prediction_directory(request.prediction_folder.removeprefix(ANOMALY_PREDICTION_PREFIX))
+                manifest = root / "manifest.json"
+                if manifest.is_symlink():
+                    raise ValueError("invalid prediction manifest")
+                saved = json.loads(manifest.read_text(encoding="utf-8"))
+                roots = [Path(folder).resolve() for folder in saved["target_folders"]]
+                if saved.get("schema_version") != 1 or not roots:
+                    raise ValueError("invalid prediction manifest")
+                if any(not any(Path(path).resolve().is_relative_to(folder) for folder in roots) for path in run["image_paths"]):
+                    raise HTTPException(status_code=422, detail="請用產生此預標時的目標資料夾進行 Visualize 分析。")
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise HTTPException(status_code=422, detail="異常熱圖預標不存在，請回瑕疵偵測重新產生。") from exc
+        else:
+            folder, = _resolve_nativeapp_folder_list(
+                [request.prediction_folder], [request.prediction_folder_grant_id],
+            )
+            root = Path(folder).expanduser().resolve()
+        if not root.is_dir():
+            raise HTTPException(status_code=422, detail="模型預測資料夾不存在。")
+        try:
+            for path in set(run["image_paths"]):
+                if not pred_label_path_for(path, root).resolve().is_relative_to(root):
+                    raise HTTPException(status_code=403, detail="預測標註必須位於所選資料夾內。")
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=422, detail="無法讀取所選的預測資料夾。") from exc
+        return root
+
+    @app.post("/api/v1/runs/{run_id}/sampling")
+    def sample_visualize_run(run_id: str, request: VisualizeSampling) -> dict:
+        import pool_registry
+        from react_visualize_review import HandoffSourceError, handoff_media, sampling, source_records
+
+        run, raw, scores = visualize_review_run(run_id, request.model_id)
+        records = source_records(run)
+        is_object = run["unit"] == "object"
+        seeds = []
+        if request.seed_from_curation:
+            if is_object:
+                seed_keys = {
+                    (Path(item.get("image_path") or item["path"]).resolve(), tuple(item.get("bbox") or ()))
+                    for item in curation_snapshot() if item.get("level") == "object"
+                }
+                seeds = [index for index, record in enumerate(records)
+                         if (record["path"], tuple(record["bbox"])) in seed_keys]
+            else:
+                seed_paths = {Path(item.get("image_path") or item["path"]).resolve()
+                              for item in curation_snapshot()}
+                seeds = [index for index, record in enumerate(records) if record["path"] in seed_paths]
+        prediction_root = None
+        if request.strategy == "hybrid" and request.uncertainty == "low_conf":
+            prediction_root = visualize_prediction_root(run, request)
+        exclude = set()
+        try:
+            if request.strategy == "hybrid" and request.skip_handled:
+                if is_object:
+                    handled = pool_registry.load_states()
+                    if handled:
+                        exclude = {index for index, _, sha, _ in handoff_media(run, range(len(records)), use_crops=True)
+                                   if sha in handled}
+                else:
+                    shas = run["_source_sha256"]
+                    _, handled = pool_registry.partition_new(list(dict.fromkeys(shas)))
+                    exclude = {index for index, sha in enumerate(shas) if sha in handled}
+            return sampling(
+                records, raw, scores, count=request.count, strategy=request.strategy,
+                uncertainty=request.uncertainty, seeds=seeds, exclude=exclude,
+                prediction_root=prediction_root, oversample=request.oversample, weak_quota=request.weak_quota,
+            )
+        except HandoffSourceError as exc:
+            raise HTTPException(status_code=409, detail="來源影像已變更或無法讀取，請重新分析。") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/runs/{run_id}/sampling.csv")
+    def export_visualize_samples(run_id: str, request: VisualizeSampleExport) -> Response:
+        from react_visualize_review import source_records
+
+        run, _, _ = visualize_review_run(run_id)
+        records = source_records(run)
+        indices = list(dict.fromkeys(request.indices))
+        if any(not 0 <= index < len(records) for index in indices):
+            raise HTTPException(status_code=422, detail="抽樣索引不屬於此分析結果。")
+        return Response(content=records_to_csv(records, indices), media_type="text/csv; charset=utf-8",
+                        headers={"Content-Disposition": 'attachment; filename="active_learning_picks.csv"'})
+
+    def visualize_card(run_id: str, model_id: str, index: int, consistency: float,
+                       radius: float | None):
+        from react_visualize_review import health_card, health_radius, source_records
+
+        run, raw, _ = visualize_review_run(run_id, model_id)
+        if not 0 <= index < len(raw):
+            raise HTTPException(status_code=422, detail="所選影像不屬於此分析結果。")
+        if len(raw) < 2:
+            raise HTTPException(status_code=422, detail="至少需要兩筆原始特徵才能計算體檢卡。")
+        if not 0 <= consistency <= 1 or (radius is not None and not 0 <= radius <= 2):
+            raise HTTPException(status_code=422, detail="請輸入有效的人類一致性與相似半徑。")
+        if radius is None:
+            key = (run_id, model_id)
+            with app.state.lock:
+                radius = app.state.visualize_health_radii.get(key)
+            if radius is None:
+                radius = health_radius(raw)
+                with app.state.lock:
+                    if app.state.current_run_id == run_id:
+                        app.state.visualize_health_radii[key] = radius
+        records = source_records(run)
+        return records, health_card(records, raw, index, consistency, radius)
+
+    @app.get("/api/v1/runs/{run_id}/health-card/{index:int}")
+    def get_visualize_card(run_id: str, index: int, model_id: str, consistency: float = 0.9,
+                           radius: float | None = None) -> dict:
+        return visualize_card(run_id, model_id, index, consistency, radius)[1]
+
+    @app.get("/api/v1/runs/{run_id}/health-card/{index}.html")
+    def download_visualize_card(run_id: str, index: int, model_id: str, consistency: float = 0.9,
+                                radius: float | None = None) -> Response:
+        from react_visualize_review import health_report
+
+        records, card = visualize_card(run_id, model_id, index, consistency, radius)
+        return Response(content=health_report(records, card), media_type="text/html; charset=utf-8",
+                        headers={"Content-Disposition": 'attachment; filename="healthcard.html"'})
+
+    @app.get("/api/v1/runs/{run_id}/bucket-one")
+    def get_visualize_bucket_one(run_id: str) -> dict:
+        from react_visualize_review import bucket_one, source_records
+
+        run, _, _ = visualize_review_run(run_id)
+        return bucket_one(source_records(run))
+
+    @app.post("/api/v1/runs/{run_id}/bucket-one/calibration")
+    def calibrate_visualize_bucket_one(run_id: str) -> dict:
+        from react_visualize_review import calibrate_bucket_one, source_records
+
+        run, _, _ = visualize_review_run(run_id)
+        try:
+            with app.state.visualize_calibration_lock:
+                return calibrate_bucket_one(source_records(run))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=422, detail="無法儲存本機桶①校準設定。") from exc
+
+    @app.post("/api/v1/runs/{run_id}/prediction-mining")
+    def get_visualize_prediction_mining(run_id: str, request: VisualizePredictionMining) -> dict:
+        from react_visualize_review import prediction_mining, source_records
+
+        run, _, _ = visualize_review_run(run_id)
+        root = visualize_prediction_root(run, request)
+        return prediction_mining(source_records(run), root, request.iou, request.low_conf)
+
+    @app.post("/api/v1/runs/{run_id}/prediction-mining/{index}/overlay")
+    def get_visualize_prediction_overlay(run_id: str, index: int,
+                                         request: VisualizePredictionFolder) -> Response:
+        from gt_pred_diff import _gt_boxes_for, pred_label_path_for
+        from interaction import draw_two_sources, parse_yolo_boxes_conf
+
+        run, _, _ = visualize_review_run(run_id)
+        if not 0 <= index < len(run["records"]):
+            raise HTTPException(status_code=404, detail="找不到原圖。")
+        root = visualize_prediction_root(run, request)
+        path = run["image_paths"][index]
+        image = draw_two_sources(
+            path, _gt_boxes_for(path), parse_yolo_boxes_conf(pred_label_path_for(path, root)),
+            run.get("class_names"),
+        )
+        if image is None:
+            raise HTTPException(status_code=404, detail="無法讀取原圖。")
+        image.thumbnail((1024, 1024))
+        content = BytesIO()
+        image.convert("RGB").save(content, format="JPEG", quality=90)
+        return Response(content=content.getvalue(), media_type="image/jpeg",
+                        headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/v1/runs/{run_id}/views.html")
+    def export_visualize_views(run_id: str) -> Response:
+        from react_visualize_review import all_view_html
+
+        run, _, _ = visualize_review_run(run_id)
+        return Response(content=all_view_html(run), media_type="text/html; charset=utf-8",
+                        headers={"Content-Disposition": 'attachment; filename="embedding_visualization.html"'})
+
+    @app.post("/api/v1/runs/{run_id}/review-handoff", status_code=201)
+    def send_visualize_review(run_id: str, request: VisualizeReviewHandoff) -> dict:
+        import labeling_handoff
+        import pool_registry
+        import round_ledger
+        from react_visualize_review import HandoffSourceError, prediction_mining, prepare_handoff_records, source_records
+
+        run, _, _ = visualize_review_run(run_id)
+        records = source_records(run)
+        pred_root, seed_source = None, "gt"
+        indices = list(dict.fromkeys(request.indices))
+        payload = {}
+        if request.kind == "prediction":
+            predictions = visualize_prediction_root(run, request)
+            mining = prediction_mining(records, predictions, request.iou, request.low_conf)
+            indices = [row["index"] for row in mining["rows"] if row[request.queue]]
+            if indices != request.indices:
+                raise HTTPException(status_code=409, detail="預測佇列已變更，請重新比對後再送標。")
+            task, source = labeling_handoff.TASK_VERIFY, "pred_diff"
+            strategy = f"pred_diff:{request.queue}"
+            parameters = {"queue": request.queue, "iou_thr": request.iou, "low_conf": request.low_conf}
+            seed_source = request.seed_source or "pred"
+            pred_root = predictions if seed_source == "pred" else None
+        elif request.kind == "sampling":
+            if len(indices) > 200:
+                raise HTTPException(status_code=422, detail="每批選樣最多可送出 200 筆。")
+            task, source = labeling_handoff.TASK_FRESH, "diversity"
+            strategy = f"hybrid:{request.uncertainty}" if request.sampling_strategy == "hybrid" else "fps"
+            parameters = {"unc_source": request.uncertainty, "oversample": request.oversample, "k": request.count}
+        else:
+            task, source = request.selection_task, request.selection_source
+            strategy, parameters = source, {"task": task}
+            if source == "viewer" and len(indices) != 1:
+                raise HTTPException(status_code=422, detail="檢視窗一次只能送出一張影像。")
+        if not indices or any(not 0 <= index < len(records) for index in indices):
+            raise HTTPException(status_code=422, detail="所選佇列沒有有效的影像。")
+        use_crops = run["unit"] == "object" and request.kind != "prediction"
+        with app.state.lock, tempfile.TemporaryDirectory(prefix="lv-visualize-review-") as directory:
+            if app.state.current_run_id != run_id:
+                raise HTTPException(status_code=409, detail="分析結果已變更，請重新挑選影像。")
+            rounds = round_ledger.load_rounds()
+            target_round = request.round_id if not request.new_round else None
+            if target_round is not None and not any(row["round_id"] == target_round for row in rounds):
+                raise HTTPException(status_code=404, detail="指定的標註回合不存在。")
+            if not request.new_round and target_round is None and rounds:
+                target_round = rounds[-1]["round_id"]
+            if request.kind == "selection" and request.model_id:
+                by_metric = app.state.ranking_scores.get(run_id, {}).get(request.model_id, {})
+                payload["scores"] = {
+                    str(index): {metric: round(float(by_metric[metric][index]), 4)
+                                 for metric in ("disagreement", "outlier") if metric in by_metric}
+                    for index in indices
+                }
+            try:
+                prepared, shas = prepare_handoff_records(run, indices, Path(directory), use_crops=use_crops)
+            except (HandoffSourceError, OSError) as exc:
+                raise HTTPException(status_code=409, detail="來源影像已變更或無法讀取，請重新分析。") from exc
+            manifest = {str(row["path"]): {"sha256": shas[index]} for index, row in prepared.items()}
+            by_sha = {}
+            for index in indices:
+                by_sha.setdefault(shas[index], index)
+                records[index] = prepared[index]
+            new_shas, handled = pool_registry.partition_new(list(by_sha))
+            send_indices = [by_sha[sha] for sha in (by_sha if request.include_handled else new_shas)]
+            if not send_indices:
+                raise HTTPException(status_code=422, detail="沒有尚未送標的影像。")
+            try:
+                folder = labeling_handoff.send_to_labeling(
+                    records, send_indices, source=source, task=task, manifest=manifest,
+                    class_options=run.get("class_names") or sorted({row["label"] for row in records if row["label"]}),
+                    original_labels={index: records[index]["label"] for index in send_indices},
+                    payload={**payload, "strategy": strategy, "strategy_params": parameters},
+                    seed_source=seed_source, pred_root=pred_root,
+                )
+                if folder is None:
+                    raise ValueError("no readable sources")
+                spec = labeling_handoff.load_spec(folder)
+                handoff_id = str(spec["handoff_id"])
+                sent = [item["sha256"] for item in spec["items"]]
+            except (OSError, ValueError, KeyError) as exc:
+                logger.exception("Visualize review could not be sent to local Labeling")
+                raise HTTPException(status_code=422, detail="無法建立這批標註工作。") from exc
+            existing_round = next(
+                (row for row in rounds
+                 if any(batch["batch_id"] == handoff_id for batch in row["batches"])),
+                None,
+            )
+            if existing_round:
+                round_id = existing_round["round_id"]
+            else:
+                round_id = target_round or round_ledger.start_round(strategy, parameters, source)
+                round_ledger.attach_batch(round_id, handoff_id, len(sent))
+            pool_registry.mark_sent(sent, handoff_id, tool=source)
+            return {"handoff_id": handoff_id, "round_id": round_id, "sent": len(sent),
+                    "skipped_handled": 0 if request.include_handled else len(handled)}
 
     def ranked_rows(
         run_id: str,
@@ -7948,11 +9588,6 @@ def create_app(
             raw_by_model = app.state.raw_embeddings.get(run_id)
         if run is None:
             raise HTTPException(status_code=404, detail="Run not found")
-        if run.get("mode") != "classifier" or run.get("unit") != "image":
-            raise HTTPException(
-                status_code=409,
-                detail="Similar-image search requires classifier image embeddings",
-            )
         raw = (raw_by_model or {}).get(request.model_id)
         if raw is None:
             raise HTTPException(status_code=404, detail="Raw embeddings are unavailable for this model")
@@ -8098,8 +9733,6 @@ def create_app(
             raw_by_model = app.state.raw_embeddings.get(run_id)
         if run is None:
             raise HTTPException(status_code=404, detail="Run not found")
-        if run.get("mode") != "classifier" or run.get("unit") != "image":
-            raise HTTPException(status_code=409, detail="Duplicate review requires classifier image embeddings")
         splits = [str(record["split"]) for record in run["records"]]
         if request.method == "phash":
             phashes = run.get("_phashes")
@@ -8169,8 +9802,9 @@ def create_app(
         import labeling_handoff as _labeling_handoff
         import pool_registry as _pool_registry
         import round_ledger as _round_ledger
+        from react_visualize_review import HandoffSourceError, prepare_handoff_records
 
-        with app.state.lock:
+        with app.state.lock, tempfile.TemporaryDirectory(prefix="lv-visualize-duplicates-") as directory:
             run, pairs = duplicate_scan_result(run_id, request)
             if not pairs:
                 raise HTTPException(status_code=422, detail={
@@ -8179,41 +9813,31 @@ def create_app(
                     "request_id": uuid.uuid4().hex,
                 })
 
-            records: list[dict] = []
-            manifest: dict[str, dict] = {}
-            local_index_by_run_index: dict[int, int] = {}
-            sha_by_run_index: dict[int, str] = {}
-            expected_hashes = run.get("_source_sha256") or []
             run_indices = sorted({index for left, right, _ in pairs for index in (left, right)})
-            for run_index in run_indices:
-                try:
-                    path = Path(run["image_paths"][run_index]).expanduser().resolve(strict=True)
-                    if not path.is_file():
-                        raise OSError("source is not a file")
-                    sha = _sha256_file(path)
-                except (OSError, RuntimeError, ValueError, IndexError, TypeError) as exc:
-                    raise HTTPException(status_code=409, detail={
-                        "code": "DUPLICATE_SOURCE_UNAVAILABLE",
-                        "message": "A duplicate-review image is no longer available. Re-run the scan before sending it.",
-                        "request_id": uuid.uuid4().hex,
-                    }) from exc
-                expected = expected_hashes[run_index] if run_index < len(expected_hashes) else None
-                if expected and sha != expected:
+            use_crops = run["unit"] == "object"
+            try:
+                prepared, sha_by_run_index = prepare_handoff_records(run, run_indices, Path(directory), use_crops=use_crops)
+            except HandoffSourceError as exc:
+                if exc.changed:
                     raise HTTPException(status_code=409, detail={
                         "code": "DUPLICATE_SOURCE_CHANGED",
                         "message": "A duplicate-review image changed after the scan. Re-run the scan before sending it.",
                         "request_id": uuid.uuid4().hex,
-                    })
-                source_record = run["records"][run_index]
-                local_index_by_run_index[run_index] = len(records)
-                sha_by_run_index[run_index] = sha
-                records.append({
-                    "path": str(path),
-                    "filename": str(source_record.get("filename") or path.name),
-                    "label": str(source_record.get("label") or ""),
-                    "split": str(source_record.get("split") or ""),
-                })
-                manifest[str(path)] = {"sha256": sha}
+                    }) from exc
+                raise HTTPException(status_code=409, detail={
+                    "code": "DUPLICATE_SOURCE_UNAVAILABLE",
+                    "message": "A duplicate-review image is no longer available. Re-run the scan before sending it.",
+                    "request_id": uuid.uuid4().hex,
+                }) from exc
+            except OSError as exc:
+                raise HTTPException(status_code=422, detail={
+                    "code": "DUPLICATE_HANDOFF_FAILED",
+                    "message": "The duplicate-review crops could not be prepared for Labeling.",
+                    "request_id": uuid.uuid4().hex,
+                }) from exc
+            records = [prepared[index] for index in run_indices]
+            local_index_by_run_index = {index: position for position, index in enumerate(run_indices)}
+            manifest = {str(record["path"]): {"sha256": sha_by_run_index[index]} for index, record in prepared.items()}
 
             unique_shas = list(dict.fromkeys(sha_by_run_index.values()))
             new_shas, handled_shas = _pool_registry.partition_new(unique_shas)
@@ -8243,8 +9867,8 @@ def create_app(
             send_shas = {sha_by_run_index[index] for index in participating_indices}
             handoff_pairs = []
             for left, right, distance in eligible_pairs:
-                left_record = run["records"][left]
-                right_record = run["records"][right]
+                left_record = prepared[left]
+                right_record = prepared[right]
                 handoff_pairs.append({
                     "left_sha256": sha_by_run_index[left],
                     "right_sha256": sha_by_run_index[right],
@@ -8253,6 +9877,12 @@ def create_app(
                     "left_split": str(left_record.get("split") or ""),
                     "right_split": str(right_record.get("split") or ""),
                     "distance": int(distance) if request.method == "phash" else float(distance),
+                    **({
+                        "left_source_filename": left_record["image_path"].name,
+                        "right_source_filename": right_record["image_path"].name,
+                        "left_object_index": left_record["obj_index"],
+                        "right_object_index": right_record["obj_index"],
+                    } if use_crops else {}),
                 })
 
             rounds = _round_ledger.load_rounds()

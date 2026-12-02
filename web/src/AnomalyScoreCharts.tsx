@@ -1,13 +1,32 @@
 import { useEffect, useState } from "react";
 import createPlotlyComponent from "react-plotly.js/factory";
 import Plotly from "plotly.js-dist-min";
-import type { Data, Layout, PlotMouseEvent, PlotSelectionEvent } from "plotly.js";
-import { api, type AnomalyCostCurve, type AnomalyObjectFilters, type AnomalyProjection, type AnomalyProjectionPoint, type AnomalyRun } from "./api";
+import type { Config, Data, Layout, PlotMouseEvent, PlotSelectionEvent } from "plotly.js";
+import { api, type AnomalyCostCurve, type AnomalyMethodComparison, type AnomalyMethodMetadata, type AnomalyMethodSlot, type AnomalyMethodSlots, type AnomalyObjectFilters, type AnomalyProjection, type AnomalyProjectionPoint, type AnomalyRun } from "./api";
+import { useUiLanguage } from "./UiLanguage";
 import { streamlitTurboColorscale } from "./visualizeChartPresentation";
 import "./anomalyScoreCharts.css";
 
 const Plot = createPlotlyComponent(Plotly);
-const plotConfig = { responsive: true, displaylogo: false };
+const plotConfig: Partial<Config> = { responsive: true, displaylogo: false };
+const chinesePlotConfig: Partial<Config> = {
+  ...plotConfig,
+  locale: "zh-TW",
+  locales: { "zh-TW": { dictionary: {
+    "Download plot as a PNG": "下載圖表為 PNG",
+    "Download plot": "下載圖表",
+    Zoom: "框選縮放",
+    Pan: "平移",
+    "Box Select": "矩形框選",
+    "Lasso Select": "套索選取",
+    "Zoom in": "放大",
+    "Zoom out": "縮小",
+    Autoscale: "自動縮放",
+    "Reset axes": "重設座標軸",
+    "Show closest data on hover": "游標停留時顯示最近的資料點",
+    "Compare data on hover": "游標停留時比較資料",
+  } } },
+};
 
 function escapePlotText(text: string) {
   return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
@@ -17,21 +36,28 @@ function verdictLabel(verdict: AnomalyProjectionPoint["verdict"]) {
   return verdict === "bad" ? "異常候選" : "正常候選";
 }
 
-function projectionTrace(type: "scatter" | "scattergl", points: AnomalyProjectionPoint[]): Data {
+function projectionTrace(type: "scatter" | "scattergl", points: AnomalyProjectionPoint[], scoreLabel: string): Data {
   return {
     type, mode: "markers", x: points.map(({ x }) => x), y: points.map(({ y }) => y),
     customdata: points.map(({ index }) => index),
     text: points.map(({ filename, label, score, verdict }) =>
-      `${escapePlotText(filename)}<br>${escapePlotText(label)} · score=${score.toFixed(3)} · ${verdictLabel(verdict)}`),
+      `${escapePlotText(filename)}<br>${escapePlotText(label)} · ${scoreLabel} ${score.toFixed(3)} · ${verdictLabel(verdict)}`),
     hovertemplate: "%{text}<extra></extra>", showlegend: false,
   };
 }
 
-function ScoreScatter({ run, filters, onQueueCandidates }: {
-  run: AnomalyRun;
+type AnomalyMarkSelection = (indices: number[], verdict: "good" | "bad") => void;
+
+function ScoreScatter({ run, filters, onQueueCandidates, onMarkSelection, training = false, disabled = false }: {
+  run: Pick<AnomalyRun, "run_id" | "revision">;
   filters: AnomalyObjectFilters;
-  onQueueCandidates: (indices: number[]) => void;
+  onQueueCandidates?: (indices: number[]) => void;
+  onMarkSelection: AnomalyMarkSelection;
+  training?: boolean;
+  disabled?: boolean;
 }) {
+  const { language, t } = useUiLanguage();
+  const scoreLabel = t("Score", "異常分數");
   const [result, setResult] = useState<AnomalyProjection | null>(null);
   const [error, setError] = useState("");
   const [inspectedIndex, setInspectedIndex] = useState<number | null>(null);
@@ -45,13 +71,15 @@ function ScoreScatter({ run, filters, onQueueCandidates }: {
     setError("");
     setSelection([]);
     setSelectionNotice("");
-    void api.anomalyRunProjection(runId, revision, filters, controller.signal).then((value) => {
+    const request = training ? api.anomalyTrainingProjection(runId, controller.signal)
+      : api.anomalyRunProjection(runId, revision, filters, controller.signal);
+    void request.then((value) => {
       if (!controller.signal.aborted) setResult(value);
     }).catch((reason: unknown) => {
       if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "無法載入異常分數散點圖。");
     });
     return () => controller.abort();
-  }, [runId, revision, filters]);
+  }, [runId, revision, filters, training]);
 
   const plotted = result?.revision === revision ? result : null;
   const matches = plotted?.points.filter((point) => point.matches_filter) ?? [];
@@ -69,10 +97,10 @@ function ScoreScatter({ run, filters, onQueueCandidates }: {
       marker: { size: 5, color: "rgba(140,140,140,0.28)" }, hoverinfo: "skip", showlegend: false,
     });
     if (dimmed.length) traces.push({
-      ...projectionTrace(type, dimmed), marker: { size: 6, color: "rgba(150,150,150,0.25)" }, hoverinfo: "skip",
+      ...projectionTrace(type, dimmed, scoreLabel), marker: { size: 6, color: "rgba(150,150,150,0.25)" }, hoverinfo: "skip",
     } as Data);
     if (matches.length) traces.push({
-      ...projectionTrace(type, matches),
+      ...projectionTrace(type, matches, scoreLabel),
       marker: {
         size: matches.map(({ index }) => index === inspectedIndex ? 11 : 7), color: matches.map(({ score }) => score),
         colorscale: streamlitTurboColorscale, showscale: true, colorbar: { title: { text: "異常" }, thickness: 12 },
@@ -86,8 +114,8 @@ function ScoreScatter({ run, filters, onQueueCandidates }: {
   const layout: Partial<Layout> = {
     height: 420, autosize: true, dragmode: "lasso", uirevision: runId, selectionrevision: selectionRevision,
     margin: { l: 58, r: 10, t: 30, b: 46 }, showlegend: false,
-    xaxis: { title: { text: "Component 1" }, gridcolor: "#e5eaf1" },
-    yaxis: { title: { text: "Component 2" }, gridcolor: "#e5eaf1" },
+    xaxis: { title: { text: t("Component 1", "投影分量 1") }, gridcolor: "#e5eaf1" },
+    yaxis: { title: { text: t("Component 2", "投影分量 2") }, gridcolor: "#e5eaf1" },
   };
 
   function inspect(event: Readonly<PlotMouseEvent>) {
@@ -113,9 +141,10 @@ function ScoreScatter({ run, filters, onQueueCandidates }: {
     setSelectionNotice("");
   }
 
+  const titleId = training ? "anomaly-training-projection-title" : "anomaly-projection-title";
   return (
-    <section className="anomaly-chart-card" aria-labelledby="anomaly-projection-title">
-      <h3 id="anomaly-projection-title">異常分數散點圖</h3>
+    <section className="anomaly-chart-card" aria-labelledby={titleId}>
+      <h3 id={titleId}>{training ? t("Training score scatter plot", "訓練分數散點圖") : "異常分數散點圖"}</h3>
       <p>顏色是異常分數。用框選或套索找候選，點一下可檢視對應的物件裁切。</p>
       {error && <div role="alert">{error}</div>}
       {!error && !plotted && <p role="status">正在載入物件投影…</p>}
@@ -128,30 +157,36 @@ function ScoreScatter({ run, filters, onQueueCandidates }: {
         </div>
         {(plotted.points.length < plotted.total || plotted.reference.length < plotted.reference_total) &&
           <p>圖上顯示 {plotted.points.length.toLocaleString()}／{plotted.total.toLocaleString()} 個目標物件、{plotted.reference.length.toLocaleString()}／{plotted.reference_total.toLocaleString()} 個參考點。目標點優先顯示符合篩選且分數較高的物件；下方清單仍可逐頁查看。</p>}
-        <div className="anomaly-plot" data-testid="anomaly-score-plot">
-          <Plot data={traces} layout={layout} config={plotConfig} useResizeHandler style={{ width: "100%", height: 420 }}
+        <div className="anomaly-plot" data-testid={training ? "anomaly-training-score-plot" : "anomaly-score-plot"}>
+          <Plot data={traces} layout={layout} config={language === "zh-Hant" ? chinesePlotConfig : plotConfig} useResizeHandler style={{ width: "100%", height: 420 }}
             onClick={inspect} onSelected={select} onDeselect={clearSelection} />
         </div>
         <div className="anomaly-plot-tools">
           <label>瀏覽圖上物件
             <select value={inspected?.index ?? ""} onChange={(event) => setInspectedIndex(event.target.value === "" ? null : Number(event.target.value))}
-              data-testid="anomaly-projected-point" disabled={!matches.length}>
+              data-testid={training ? "anomaly-training-projected-point" : "anomaly-projected-point"} disabled={!matches.length}>
               <option value="">{matches.length ? "選擇一個物件" : "沒有符合篩選的物件"}</option>
               {matches.map((point) => <option value={point.index} key={point.index}>{point.score.toFixed(3)} · {point.filename} #{point.obj_index + 1}</option>)}
             </select>
           </label>
           {selection.length > 0 && <div className="anomaly-plot-selection" role="group" aria-label="散點選取">
             <span>{selection.length} 點已選取 · {candidates.length} 個異常候選</span>
-            <button type="button" className="secondary-action" disabled={!candidates.length} onClick={() => {
+            {onQueueCandidates && <button type="button" className="secondary-action" disabled={!candidates.length || disabled} onClick={() => {
               onQueueCandidates(candidates);
               setSelectionNotice(`已選取 ${candidates.length} 個候選。可用下方「加入策展清單」確認送出。`);
-            }}>選取這些候選</button>
+            }}>選取這些候選</button>}
+            {(["good", "bad"] as const).map((verdict) => <button type="button" className="secondary-action" key={verdict}
+              data-testid={`${training ? "anomaly-training" : "anomaly-score"}-mark-${verdict}`} disabled={disabled}
+              onClick={() => {
+                onMarkSelection(selection, verdict);
+                setSelectionNotice(t(`Marked ${selection.length} selected objects.`, `已標記框選的 ${selection.length} 個物件。`));
+              }}>{verdict === "good" ? t("Mark selected as normal", "框選標為正常範例") : t("Mark selected as defective", "框選標為瑕疵範例")}</button>)}
             <button type="button" className="secondary-action" onClick={clearSelection}>清除框選</button>
           </div>}
         </div>
         {selectionNotice && <p role="status">{selectionNotice}</p>}
-        {inspected && <figure className="anomaly-projected-preview" data-testid="anomaly-projected-preview">
-          <img src={api.anomalyObjectImageUrl(runId, inspected.index, "preview")} alt={`${inspected.filename} 物件裁切`} />
+        {inspected && <figure className="anomaly-projected-preview" data-testid={training ? "anomaly-training-projected-preview" : "anomaly-projected-preview"}>
+          <img src={training ? api.anomalyTrainingObjectImageUrl(runId, inspected.index) : api.anomalyObjectImageUrl(runId, inspected.index, "preview")} alt={`${inspected.filename} 物件裁切`} />
           <figcaption><strong>{inspected.filename}</strong><span>{inspected.label || "未命名類別"} · 物件 {inspected.obj_index + 1} · {verdictLabel(inspected.verdict)} · 異常分數 {inspected.score.toFixed(3)}</span></figcaption>
         </figure>}
       </>}
@@ -159,7 +194,16 @@ function ScoreScatter({ run, filters, onQueueCandidates }: {
   );
 }
 
+const trainingFilters: AnomalyObjectFilters = {};
+
+export function AnomalyTrainingScatter({ modelId, onMarkSelection, disabled }: {
+  modelId: string; onMarkSelection: AnomalyMarkSelection; disabled: boolean;
+}) {
+  return <ScoreScatter training run={{ run_id: modelId, revision: 1 }} filters={trainingFilters} onMarkSelection={onMarkSelection} disabled={disabled} />;
+}
+
 function ThresholdCost({ run }: { run: AnomalyRun }) {
+  const { language } = useUiLanguage();
   const [ratio, setRatio] = useState(50);
   const [draft, setDraft] = useState("50");
   const [result, setResult] = useState<AnomalyCostCurve | null>(null);
@@ -215,20 +259,132 @@ function ThresholdCost({ run }: { run: AnomalyRun }) {
         <button type="submit" className="secondary-action" disabled={!curve || !validDraft || draftRatio === ratio}>更新試算</button>
       </form>
       {curve && <>
-        <Plot data={marker} layout={layout} config={plotConfig} useResizeHandler style={{ width: "100%", height: 330 }} />
+        <Plot data={marker} layout={layout} config={language === "zh-Hant" ? chinesePlotConfig : plotConfig} useResizeHandler style={{ width: "100%", height: 330 }} />
         <p data-testid="anomaly-cost-recommendation">建議工作點 {curve.thresholds[best].toFixed(3)} · 預期相對代價 {curve.cost[best]}，會標記 {curve.flagged[best]}／{curve.n} 筆確認樣本。</p>
       </>}
     </details>
   );
 }
 
-export default function AnomalyScoreCharts({ run, filters, onQueueCandidates }: {
+function MethodComparison({ run }: { run: AnomalyRun }) {
+  const { t } = useUiLanguage();
+  const [slots, setSlots] = useState<AnomalyMethodSlots>({});
+  const [comparison, setComparison] = useState<{ revision: number; value: AnomalyMethodComparison } | null>(null);
+  const [opened, setOpened] = useState(false);
+  const [groupBy, setGroupBy] = useState("");
+  const [metadata, setMetadata] = useState<AnomalyMethodMetadata | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const { run_id: runId, revision } = run;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void api.anomalyMethodSlots(controller.signal).then(({ slots }) => {
+      if (!controller.signal.aborted) setSlots(slots);
+    }).catch((reason: unknown) => {
+      if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "無法載入比較結果。");
+    });
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
+    if (!opened) return;
+    const controller = new AbortController();
+    void api.anomalyMethodMetadata(runId, revision, controller.signal).then((result) => {
+      if (!controller.signal.aborted) setMetadata(result.metadata);
+    }).catch((reason: unknown) => {
+      if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : t("Could not load batch metadata.", "無法載入批次 metadata。"));
+    });
+    return () => controller.abort();
+  }, [opened, runId, revision, t]);
+
+  async function joinMetadata(file: File) {
+    setBusy(true); setError(""); setComparison(null);
+    try {
+      if (file.size > 5_000_000) throw new Error(t("Choose a metadata CSV under 5 MB.", "請選擇小於 5 MB 的 metadata CSV。"));
+      const { metadata } = await api.joinAnomalyMethodMetadata(runId, revision, await file.text());
+      setMetadata(metadata);
+      setGroupBy(`metadata:${metadata.fields[0]}`);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : t("Could not match metadata.", "無法比對 metadata。"));
+    } finally { setBusy(false); }
+  }
+
+  async function update(slot?: AnomalyMethodSlot) {
+    setBusy(true);
+    setError("");
+    setComparison(null);
+    try {
+      if (slot) {
+        const { slots } = await api.pinAnomalyMethod(slot, runId, revision);
+        setSlots(slots);
+      } else {
+        const value = await api.compareAnomalyMethods(runId, revision, groupBy === "folder", groupBy.startsWith("metadata:") ? groupBy.slice("metadata:".length) : undefined);
+        setComparison({ revision, value });
+      }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "無法比較兩種偵測做法。");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const current = comparison?.revision === revision ? comparison.value : null;
+  const stats = current?.stats;
+  return <details className="anomaly-chart-card" data-testid="anomaly-method-comparison" onToggle={(event) => setOpened(event.currentTarget.open)}>
+    <summary>做法比較（A／B）</summary>
+    <p>在同一組目標影像先保存 A，再換模型或設定套用偵測並保存 B。比較以目前人工確認的樣本為準。</p>
+    <div className="anomaly-plot-tools">
+      {(["A", "B"] as const).map((slot) => <button key={slot} type="button" className="secondary-action" disabled={busy} onClick={() => void update(slot)}>
+        儲存目前結果為 {slot}
+      </button>)}
+    </div>
+    <dl>{(["A", "B"] as const).map((slot) => {
+      const snapshot = slots[slot];
+      return <div key={slot}><dt>{slot}</dt><dd>{snapshot
+        ? `${snapshot.model_id} · ${snapshot.score_mode} · 門檻 ${snapshot.threshold.toFixed(3)} · ${snapshot.n_objects} 項`
+        : "尚未儲存"}</dd></div>;
+    })}</dl>
+    <div className="anomaly-plot-tools">
+      <label>{t("Batch grouping", "批次分組")}<select value={groupBy} disabled={busy} onChange={(event) => { setGroupBy(event.target.value); setComparison(null); }}>
+        <option value="">{t("No grouping", "不分組")}</option>
+        <option value="folder">{t("Parent folder", "按上層資料夾分組")}</option>
+        {metadata?.fields.map((field) => <option key={field} value={`metadata:${field}`}>{field}</option>)}
+      </select></label>
+      <label>{t("Join a metadata CSV", "匯入批次資料 CSV")}<input type="file" accept=".csv,text/csv" disabled={busy} onChange={(event) => {
+        const file = event.target.files?.[0];
+        event.target.value = "";
+        if (file) void joinMetadata(file);
+      }} /></label>
+      <button type="button" className="secondary-action" disabled={busy || !slots.A || !slots.B} onClick={() => void update()}>開始比較</button>
+    </div>
+    {metadata && <div role="status">
+      <p>{t(`${metadata.n_matched_images} images matched · ${metadata.n_unmatched_images} images and ${metadata.n_unmatched_rows} CSV rows unmatched.`,
+        `已對應 ${metadata.n_matched_images} 張影像 · ${metadata.n_unmatched_images} 張影像及 ${metadata.n_unmatched_rows} 列 CSV 未對應。`)}</p>
+      {metadata.warnings.length > 0 && <ul>{metadata.warnings.map((warning, index) => <li key={`${index}-${warning}`}>{warning}</li>)}</ul>}
+    </div>}
+    {error && <p role="alert">{error}</p>}
+    {current && !stats && <p role="status">沒有共同的人工確認樣本可比較。</p>}
+    {stats && <div role="status">
+      <strong>{stats.verdict === "inconclusive" ? "看不出差異" : `${stats.verdict === "a_better" ? "A" : "B"} 的錯誤率較低`}</strong>
+      <p>共同樣本 {stats.n} · 單位 {stats.n_units} · p = {stats.p.toPrecision(4)} · 錯誤率差 {(Math.abs(stats.mean_diff) * 100).toFixed(1)} 個百分點</p>
+      {stats.reasons.length > 0 && <p>{stats.reasons.join("、")}</p>}
+      {current && (current.only_a + current.only_b + current.dropped > 0) && <p>已排除僅 A {current.only_a}、僅 B {current.only_b}、無效 {current.dropped} 項。</p>}
+      <small>{t(stats.method, stats.method.replace(" permutation", "置換檢定").replace("Monte Carlo", "蒙地卡羅"))}</small>
+    </div>}
+  </details>;
+}
+
+export default function AnomalyScoreCharts({ run, filters, onQueueCandidates, onMarkSelection, disabled }: {
   run: AnomalyRun;
   filters: AnomalyObjectFilters;
   onQueueCandidates: (indices: number[]) => void;
+  onMarkSelection: AnomalyMarkSelection;
+  disabled: boolean;
 }) {
   return <>
-    <ScoreScatter run={run} filters={filters} onQueueCandidates={onQueueCandidates} />
+    <ScoreScatter run={run} filters={filters} onQueueCandidates={onQueueCandidates} onMarkSelection={onMarkSelection} disabled={disabled} />
+    <MethodComparison run={run} />
     <ThresholdCost run={run} />
   </>;
 }

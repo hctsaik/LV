@@ -1,0 +1,80 @@
+.visualize-review-tools {
+  background: #fff;
+  border: 1px solid #dce4ee;
+  border-radius: 14px;
+  color: #17233b;
+  margin: 16px 0;
+  padding: 16px;
+}
+.visualize-review-tools h3, .visualize-review-tools h4 { margin: 0 0 12px; }
+.visualize-review-tools p { margin: 8px 0 12px; }
+#visualize-review-panel { margin-top: 16px; border-top: 1px solid #dce4ee; padding-top: 14px; }
+.visualize-review-actions, .visualize-review-fields {
+  align-items: end;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin: 8px 0;
+}
+.visualize-review-fields label {
+  color: #324565;
+  display: grid;
+  font-size: .88rem;
+  font-weight: 600;
+  gap: 4px;
+}
+.visualize-review-fields :is(input:not([type="checkbox"]), select) {
+  min-height: 36px;
+  border: 1px solid #bfccdf;
+  border-radius: 7px;
+  padding: 5px 8px;
+}
+.visualize-review-fields input[type="number"] { width: 105px; }
+.visualize-review-fields label.visualize-review-checkbox {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 36px;
+}
+.visualize-review-actions button:not(.workspace-primary), .visualize-prediction-overlay button {
+  background: #f6f8fb;
+  border: 1px solid #cdd8ea;
+  border-radius: 7px;
+  color: #263b62;
+  padding: 7px 11px;
+}
+.visualize-review-actions button[aria-expanded="true"], .visualize-review-actions button[aria-pressed="true"] {
+  background: #e7efff;
+  border-color: #7594d2;
+  color: #17396e;
+}
+.visualize-review-thumbnails {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 150px), 1fr));
+  gap: 10px;
+  list-style: none;
+  margin: 14px 0;
+  padding: 0;
+}
+.visualize-review-thumbnails button {
+  display: grid;
+  text-align: start;
+  width: 100%;
+  padding: 6px;
+  background: #f7f9fc;
+  border: 1px solid #dce4ee;
+  border-radius: 7px;
+  overflow-wrap: anywhere;
+}
+.visualize-review-thumbnails img { width: 100%; height: 86px; object-fit: contain; margin-bottom: 5px; }
+.visualize-review-thumbnails small { color: #52647e; }
+.visualize-health-summary { background: #f6f8fb; border-radius: 10px; padding: 14px; }
+.visualize-health-summary dl { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); }
+.visualize-health-summary dt { color: #52647e; }
+.visualize-health-summary dd { margin: 3px 0 0; font-weight: 600; }
+.visualize-review-table { overflow-x: auto; }
+.visualize-review-table table { width: 100%; min-width: 410px; border-collapse: collapse; }
+.visualize-review-table th, .visualize-review-table td { padding: 6px 8px; border-bottom: 1px solid #e0e7f1; text-align: start; }
+.visualize-prediction-overlay { margin: 12px 0; }
+.visualize-prediction-overlay img { display: block; max-width: 100%; max-height: 550px; object-fit: contain; }
+.visualize-prediction-overlay figcaption { display: flex; align-items: center; gap: 12px; margin-top: 6px; }

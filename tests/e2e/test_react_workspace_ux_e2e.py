@@ -20,6 +20,8 @@ def base_url(tmp_path, monkeypatch):
     if not (ROOT / "web" / "dist" / "index.html").is_file():
         pytest.skip("build the LV React frontend first")
     monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("LV_OUTPUT_DIR", str(tmp_path / "output"))
+    monkeypatch.setenv("CIM_LOG_DIR", str(tmp_path / "inbox"))
     server, thread, url = _start_api(create_app(
         model_catalog=lambda: ["fixture-model"], model_loader=_worker_fixture_model,
     ))
@@ -28,6 +30,33 @@ def base_url(tmp_path, monkeypatch):
     finally:
         server.should_exit = True
         thread.join(timeout=10)
+
+
+@pytest.mark.react_default_locale
+def test_traditional_chinese_tool_map_and_direct_labeling_feedback(base_url):
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 390, "height": 900})
+        page.goto(base_url)
+        expect(page.locator("html")).to_have_attribute("lang", "zh-Hant")
+        expect(page.get_by_test_id("analysis-mode")).to_have_value("detector")
+        expect(page.get_by_test_id("detector-unit")).to_have_value("object")
+        nav = page.get_by_role("navigation", name="LV 工具")
+        expect(nav.get_by_role("button", name="完整度熱力圖", exact=True)).to_be_visible()
+        nav.get_by_role("button", name="功能地圖", exact=True).click()
+        expect(nav.get_by_test_id("open-anomaly-bank")).to_contain_text("瑕疵偵測")
+        expect(nav.get_by_test_id("open-fewshot-samples")).to_contain_text("以樣搜樣")
+        expect(nav.get_by_test_id("open-groupdiff")).to_contain_text("差異探索")
+        page.keyboard.press("Escape")
+        nav.get_by_test_id("open-labeling-feedback").click()
+        expect(page.get_by_role("heading", name="標註回饋", exact=True)).to_be_focused()
+        assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+        page.get_by_role("combobox", name="介面語言").select_option("en")
+        expect(page.get_by_role("heading", name="Labeling feedback", exact=True)).to_be_visible()
+        page.reload()
+        expect(page.locator("html")).to_have_attribute("lang", "en")
+        expect(page.get_by_role("navigation", name="LV tools")).to_be_visible()
+        browser.close()
 
 
 @pytest.mark.parametrize("width", [1440, 768, 390])
@@ -143,6 +172,15 @@ def test_previous_result_survives_failed_run_and_source_image_can_be_inspected(b
         points.first.focus()
         points.first.press("Enter")
         current_filename = page.get_by_test_id("selected-image-name").inner_text()
+        journal = page.get_by_test_id("curation-journal")
+        journal.get_by_text("Curation journal", exact=True).click()
+        journal.get_by_label("Reason for this selection").fill("Recheck first image")
+        journal.get_by_test_id("curation-journal-save").click()
+        expect(journal.get_by_text("Recheck first image", exact=False)).to_be_visible()
+        page.get_by_role("button", name="Clear selection", exact=True).click()
+        journal.get_by_test_id("curation-journal-reselect").click()
+        expect(page.get_by_test_id("selected-image-name")).to_have_text(current_filename)
+        journal.get_by_text("Curation journal", exact=True).click()
         preview = page.get_by_role("button", name="Open full-size image")
         preview.click()
         source = page.get_by_role("dialog", name=current_filename)

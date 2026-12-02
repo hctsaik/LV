@@ -36,7 +36,7 @@ def _object_embedder(image: Image.Image) -> np.ndarray:
     return result
 
 
-def _completed_run(client: TestClient, payload: dict) -> tuple[dict, dict]:
+def _completed_job(client: TestClient, payload: dict) -> dict:
     response = client.post("/api/v1/compare/jobs", json=payload)
     assert response.status_code == 202, response.text
     job_id = response.json()["job_id"]
@@ -49,6 +49,11 @@ def _completed_run(client: TestClient, payload: dict) -> tuple[dict, dict]:
     else:
         pytest.fail("comparison job did not finish within 45 seconds")
     assert job["state"] == "completed", job
+    return job
+
+
+def _completed_run(client: TestClient, payload: dict) -> tuple[dict, dict]:
+    job = _completed_job(client, payload)
     result = client.get(f"/api/v1/comparisons/{job['run_id']}")
     assert result.status_code == 200, result.text
     return job, result.json()
@@ -114,6 +119,41 @@ def test_case_lv_web_02_img_01_whole_image_drift_projection_and_path_boundary(
     assert invalid.status_code == 404
     assert {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in a + b} == before
     assert list((tmp_path / "app-cache").rglob("*.npz"))
+
+
+def test_standalone_compare_retune_measures_only_smaller_group(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    roots = [tmp_path / "a", tmp_path / "b"]
+    colors = ((220, 30, 40), (25, 60, 220))
+    for root, size, color in zip(roots, (3, 2), colors):
+        (root / "labels").mkdir(parents=True)
+        for index in range(size):
+            _image(root / "images", f"image-{index}.png", color)
+            (root / "labels" / f"image-{index}.txt").write_text("0 0.5 0.5 0.6 0.6\n", encoding="utf-8")
+    observed = set()
+
+    def embed(image: Image.Image) -> np.ndarray:
+        observed.add(image.getpixel((0, 0)))
+        return _object_embedder(image)
+
+    monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "app-cache"))
+    application = create_app(model_catalog=lambda: ["fixture-model"], object_model_loader=lambda *args, **kwargs: embed)
+    client = TestClient(application)
+    payload = {
+        "folders_a": [str(roots[0])], "folders_b": [str(roots[1])],
+        "model_id": "fixture-model", "unit": "object", "class_names": ["widget"],
+    }
+    measured = _completed_job(client, {**payload, "tune_only": True})
+    tuning = measured["tuning_result"]
+    assert measured["run_id"] is None and application.state.comparison_runs == {}
+    assert tuning["group"] == "B" and len(tuning["autotune_rows"]) == 6
+    assert observed == {colors[1]}
+
+    _, result = _completed_run(client, payload)
+    assert set(colors).issubset(observed)
+    assert result["policy"] == tuning["policy"]
+    assert result["policy_source"] == "automatic"
+    assert result["rows"][0]["a_count"] == 3 and result["rows"][0]["b_count"] == 2
+    assert client.post("/api/v1/compare/jobs", json={**payload, "unit": "whole", "tune_only": True}).status_code == 422
 
 
 def test_case_lv_web_02_obj_01_compares_shared_classes_and_keeps_boxes_private(

@@ -120,6 +120,17 @@
 .workspace-worker-offline .workspace-worker-dot, .workspace-worker-incompatible .workspace-worker-dot { background: #9c5223; box-shadow: 0 0 0 3px #f7e7db; }
 .workspace-worker button { min-height: 28px; padding: 4px 8px; border-color: var(--lv-border); color: var(--lv-accent); font-size: 12px; }
 .workspace-worker button:hover { background: #ebf2fb; }
+.workspace-language { min-height: 29px; padding: 3px 6px; border: 1px solid var(--lv-border); border-radius: 6px; background: white; color: var(--lv-ink); font: inherit; }
+.labeling-readback h2 { scroll-margin-top: 100px; }
+.labeling-handoff-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.curation-journal { margin-top: 12px; padding: 10px 12px; border: 1px solid var(--lv-border); border-radius: 8px; color: var(--lv-ink); font-size: 13px; }
+.curation-journal summary { font-weight: 650; cursor: pointer; }
+.curation-journal form { margin: 10px 0; }
+.curation-journal form, .curation-journal li { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; }
+.curation-journal label { display: grid; flex: 1 1 200px; gap: 4px; }
+.curation-journal input { width: 100%; min-height: 34px; padding: 5px 8px; border: 1px solid var(--lv-border); border-radius: 6px; font: inherit; }
+.curation-journal ul { display: grid; gap: 5px; max-height: 220px; padding: 0; overflow: auto; list-style: none; }
+.curation-journal li { align-items: center; justify-content: space-between; padding: 5px 0; border-bottom: 1px solid var(--lv-border); }
 .workspace-review-strip { padding: 10px clamp(16px, 2.6vw, 40px); border-bottom: 1px solid var(--lv-border); background: #fff; }
 .run-review-nav { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
 .run-review-nav strong { margin-right: 6px; color: var(--lv-muted); font-size: 12px; font-weight: 650; }
@@ -353,3 +364,7 @@
   .visualize-workspace .results-header { align-items: start; }
   .visualize-example-header { flex-wrap: wrap; gap: 8px; }
 }
+.visualize-labeling-action { margin: 10px 0; text-align: left; }
+.visualize-labeling-action > summary { cursor: pointer; font-weight: 600; }
+.visualize-labeling-action fieldset { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; border: 0; padding: 8px 0 0; margin: 0; }
+.visualize-labeling-action label { display: inline-flex; align-items: center; gap: 6px; }

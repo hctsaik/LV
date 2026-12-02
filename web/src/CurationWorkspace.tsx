@@ -1,13 +1,15 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, ActiveLearningRound, CurationHandoffPreview, CurationItem, CurationSubsetOptions, CurationSubsetPreview, LabelingHandoff, LearningCurveAdvice, ReadbackAuditResponse, VisualizationRun } from "./api";
 import { useChartWidth } from "./useChartWidth";
 import { projectionAxis } from "./visualizeChartPresentation";
+import { useUiLanguage } from "./UiLanguage";
 
 type Props = {
   onOpenVisualize: () => void;
   onCountChange: (count: number) => void;
   currentRunId: string | null;
   onRunUpdated: (run: VisualizationRun) => void;
+  feedbackRequest: number;
 };
 
 const downloadName: Record<"csv" | "json" | "zip", string> = {
@@ -17,6 +19,7 @@ const downloadName: Record<"csv" | "json" | "zip", string> = {
 };
 
 function LearningCurve({ metric, points }: { metric: string; points: { x: number; y: number; roundId: string }[] }) {
+  const { t } = useUiLanguage();
   const { ref, width } = useChartWidth(720);
   const height = 255;
   const plotWidth = Math.max(250, width);
@@ -46,19 +49,26 @@ function LearningCurve({ metric, points }: { metric: string; points: { x: number
       {points.map(({ x, y, roundId }) => <circle key={roundId} cx={xAt(x)} cy={yAt(y)} r={5}>
         <title>{`${roundId}: ${x} labeled · ${metric}=${y}`}</title>
       </circle>)}
-      <text className="learning-curve-axis-title" x={(left + right) / 2} y={height - 5}>Cumulative labeled images</text>
+      <text className="learning-curve-axis-title" x={(left + right) / 2} y={height - 5}>{t("Cumulative labeled images", "累計標註影像數")}</text>
       <text className="learning-curve-axis-title" x={13} y={(top + bottom) / 2} transform={`rotate(-90 13 ${(top + bottom) / 2})`}>{metric}</text>
     </svg>
     <details className="learning-curve-values">
-      <summary>View chart values</summary>
-      <table><thead><tr><th scope="col">Round</th><th scope="col">Cumulative labeled images</th><th scope="col">{metric}</th></tr></thead>
+      <summary>{t("View chart values", "查看數值表")}</summary>
+      <table><thead><tr><th scope="col">{t("Round", "回合")}</th><th scope="col">{t("Cumulative labeled images", "累計標註影像數")}</th><th scope="col">{metric}</th></tr></thead>
         <tbody>{points.map(({ roundId, x, y }) => <tr key={roundId}><th scope="row">{roundId}</th><td>{x.toLocaleString()}</td><td>{y}</td></tr>)}</tbody>
       </table>
     </details>
   </>;
 }
 
-export default function CurationWorkspace({ onCountChange, currentRunId, onRunUpdated, onOpenVisualize }: Props) {
+export default function CurationWorkspace({ onCountChange, currentRunId, onRunUpdated, onOpenVisualize, feedbackRequest }: Props) {
+  const { t } = useUiLanguage();
+  const feedbackTitle = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    if (!feedbackRequest) return;
+    feedbackTitle.current?.focus();
+    feedbackTitle.current?.scrollIntoView({ block: "start" });
+  }, [feedbackRequest]);
   const [items, setItems] = useState<CurationItem[]>([]);
   const [sourceFilter, setSourceFilter] = useState("all");
   const [reasonDraft, setReasonDraft] = useState("");
@@ -317,23 +327,22 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
     setError("");
     setNotice("");
     if (!window.cimHost?.chooseFile) {
-      setNotice("Native folder picker is not connected. Enter a local folder path or open this app from NativeApp.");
+      setNotice(t("Enter a local destination folder path below.", "請在下方輸入本機目的資料夾路徑。"));
       return;
     }
     try {
       const result = await window.cimHost.chooseFile();
-      if (result.canceled) return;
-      const paths = result.paths?.length ? result.paths : (result.path ? [result.path] : []);
-      if (paths.length !== 1) throw new Error("Choose one destination folder at a time.");
-      if (result.grant_id) api.rememberFolderGrant(paths[0], result.grant_id);
+      const paths = api.acceptFolderSelection(result);
+      if (!paths.length) return;
+      if (paths.length !== 1) throw new Error(t("Choose one destination folder at a time.", "請一次選擇一個目的資料夾。"));
       setSubsetDestination(paths[0]);
       setSubsetDestinationGrantId(result.grant_id || null);
       setSubsetPreview(null);
       setNotice(result.grant_id
-        ? "Output folder selected. NativeApp will verify its folder permission before preview and export."
-        : "Output folder selected.");
+        ? t("Output folder selected. NativeApp will verify its folder permission before preview and export.", "已選取輸出資料夾。NativeApp 會在預覽與匯出前確認授權。")
+        : t("Output folder selected.", "已選取輸出資料夾。"));
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "The folder picker failed.");
+      setError(reason instanceof Error ? reason.message : t("The folder picker failed.", "無法開啟資料夾選擇視窗。"));
     }
   }
 
@@ -455,21 +464,37 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
     }
   }
 
-  async function exportReadbackAudit() {
+  async function recoverReadbackRound(handoffId: string) {
+    setReadbackBusyId(handoffId);
+    setError("");
+    setNotice("");
+    try {
+      const { round_id: roundId } = await api.recoverLabelingRound(handoffId);
+      await Promise.all([refreshHandoffs(), refreshRounds()]);
+      setNotice(t(`Read-back linked to round ${roundId}.`, `已將標註回饋補掛至回合 ${roundId}。`));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : t("Could not recover the round.", "無法補掛回合。"));
+    } finally {
+      setReadbackBusyId("");
+    }
+  }
+
+  async function exportReadbackAudit(createVersion = false) {
     setBusy(true);
     setError("");
     setNotice("");
     try {
-      const blob = await api.readbackAuditCsv();
+      const blob = await (createVersion ? api.createReadbackVersion() : api.readbackAuditCsv());
       const href = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = href;
-      anchor.download = "labeling_readback_corrections.csv";
+      anchor.download = createVersion ? "labeling_readback_version.csv" : "labeling_readback_corrections.csv";
       document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();
       URL.revokeObjectURL(href);
-      setNotice("Exported the Labeling correction audit as CSV.");
+      setNotice(createVersion ? t("Saved and exported the correction version.", "已儲存並匯出標註修正版本。")
+        : t("Exported the Labeling correction audit as CSV.", "已匯出標註修正 CSV。"));
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not export the read-back audit.");
     } finally {
@@ -493,61 +518,61 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
     <main className="curation-workspace" data-testid="curation-workspace" aria-labelledby="curation-heading">
       <header className="curation-header">
         <div>
-          <h1 id="curation-heading">Curation</h1>
-          <p>Review collected images, send them for labeling, or export a subset.</p>
+          <h1 id="curation-heading">{t("Curation", "策展與匯出")}</h1>
+          <p>{t("Review collected images, send them for labeling, or export a subset.", "覆核清單內影像、送標，或匯出資料子集。")}</p>
         </div>
-        <div className="curation-export-actions" aria-label="Export curation list">
-          <button type="button" data-testid="curation-export-csv" disabled={busy || !items.length} onClick={() => void exportItems("csv")}>Export CSV</button>
-          <button type="button" data-testid="curation-export-json" disabled={busy || !items.length} onClick={() => void exportItems("json")}>Export JSON</button>
-          <button type="button" data-testid="curation-export-zip" disabled={busy || !items.length} onClick={() => void exportItems("zip")}>Export ZIP</button>
+        <div className="curation-export-actions" aria-label={t("Export curation list", "匯出策展清單")}>
+          <button type="button" data-testid="curation-export-csv" disabled={busy || !items.length} onClick={() => void exportItems("csv")}>{t("Export CSV", "匯出 CSV")}</button>
+          <button type="button" data-testid="curation-export-json" disabled={busy || !items.length} onClick={() => void exportItems("json")}>{t("Export JSON", "匯出 JSON")}</button>
+          <button type="button" data-testid="curation-export-zip" disabled={busy || !items.length} onClick={() => void exportItems("zip")}>{t("Export ZIP", "匯出 ZIP")}</button>
         </div>
       </header>
 
-      {error && <div className="alert alert-error" role="alert">{error}<button type="button" onClick={() => void retryLoad()}>Retry</button></div>}
+      {error && <div className="alert alert-error" role="alert">{error}<button type="button" onClick={() => void retryLoad()}>{t("Retry", "重試")}</button></div>}
       {notice && <div className="alert alert-info" role="status">{notice}</div>}
 
-      <section className="curation-controls" aria-label="Curation list controls">
+      <section className="curation-controls" aria-label={t("Curation list controls", "策展清單操作")}>
         <label>
-          <span>Filter by source</span>
-          <select aria-label="Filter curation by source" value={sourceFilter} onChange={(event) => setSourceFilter(event.target.value)}>
-            <option value="all">All sources ({items.length})</option>
+          <span>{t("Filter by source", "來源篩選")}</span>
+          <select aria-label={t("Filter curation by source", "依來源篩選策展清單")} value={sourceFilter} onChange={(event) => setSourceFilter(event.target.value)}>
+            <option value="all">{t(`All sources (${items.length})`, `所有來源（${items.length}）`)}</option>
             {sources.map((source) => <option key={source} value={source}>{source} ({items.filter((item) => item.source === source).length})</option>)}
           </select>
         </label>
         <label className="curation-reason-control">
-          <span>Reason for visible items</span>
-          <input aria-label="Reason for visible curation items" maxLength={2000} value={reasonDraft} onChange={(event) => setReasonDraft(event.target.value)} placeholder="Add a review note to this filtered group" />
+          <span>{t("Reason for visible items", "為顯示的項目填寫理由")}</span>
+          <input aria-label={t("Reason for visible curation items", "顯示項目的策展理由")} maxLength={2000} value={reasonDraft} onChange={(event) => setReasonDraft(event.target.value)} placeholder={t("Add a review note to this filtered group", "給目前篩選的項目加上覆核說明")} />
         </label>
-        <button type="button" disabled={busy || !visibleItems.length || !reasonDraft.trim()} onClick={() => void applyReason()}>Apply reason</button>
+        <button type="button" disabled={busy || !visibleItems.length || !reasonDraft.trim()} onClick={() => void applyReason()}>{t("Apply reason", "套用理由")}</button>
         {clearConfirmation ? (
-          <div className="curation-clear-confirm" role="group" aria-label="Confirm clearing curation list">
-            <span>Remove all {items.length} items?</span>
-            <button type="button" disabled={busy} onClick={() => void clearItems()}>Confirm clear list</button>
-            <button type="button" disabled={busy} onClick={() => setClearConfirmation(false)}>Cancel</button>
+          <div className="curation-clear-confirm" role="group" aria-label={t("Confirm clearing curation list", "確認清空策展清單")}>
+            <span>{t(`Remove all ${items.length} items?`, `要移除全部 ${items.length} 筆項目嗎？`)}</span>
+            <button type="button" disabled={busy} onClick={() => void clearItems()}>{t("Confirm clear list", "確認清空")}</button>
+            <button type="button" disabled={busy} onClick={() => setClearConfirmation(false)}>{t("Cancel", "取消")}</button>
           </div>
         ) : (
-          <button type="button" className="curation-clear" disabled={busy || !items.length} onClick={() => void clearItems()}>Clear list</button>
+          <button type="button" className="curation-clear" disabled={busy || !items.length} onClick={() => void clearItems()}>{t("Clear list", "清空清單")}</button>
         )}
       </section>
 
       <section className="curation-queue" aria-labelledby="curation-queue-title">
-        <div className="curation-queue-heading"><h2 id="curation-queue-title">Collected samples</h2><span>{visibleItems.length} of {items.length} shown</span></div>
-        {loading ? <div className="curation-empty" role="status">Loading the saved curation list…</div> : visibleItems.length === 0 ? (
+        <div className="curation-queue-heading"><h2 id="curation-queue-title">{t("Collected samples", "策展樣本")}</h2><span>{t(`${visibleItems.length} of ${items.length} shown`, `顯示 ${visibleItems.length}／${items.length} 筆`)}</span></div>
+        {loading ? <div className="curation-empty" role="status">{t("Loading the saved curation list…", "正在載入已儲存的策展清單…")}</div> : visibleItems.length === 0 ? (
           <div className="curation-empty" data-testid="curation-empty">
-            {items.length ? <><strong>No samples match this source.</strong>
-              <button type="button" className="workspace-secondary" onClick={() => setSourceFilter("all")}>Show all sources</button></>
-              : <><strong>No samples collected yet</strong><p>Select points in Visualize to add their source images to this list.</p>
-                <button type="button" className="workspace-secondary" onClick={onOpenVisualize}>Find images in Visualize</button></>}
+            {items.length ? <><strong>{t("No samples match this source.", "此來源沒有符合的樣本。")}</strong>
+              <button type="button" className="workspace-secondary" onClick={() => setSourceFilter("all")}>{t("Show all sources", "顯示所有來源")}</button></>
+              : <><strong>{t("No samples collected yet", "目前沒有策展樣本")}</strong><p>{t("Select points in Visualize to add their source images to this list.", "在資料探索選取資料點，即可將來源影像加入清單。")}</p>
+                <button type="button" className="workspace-secondary" onClick={onOpenVisualize}>{t("Find images in Visualize", "到資料探索選圖")}</button></>}
           </div>
         ) : (
-          <section className="curation-grid" aria-label="Curated images">
+          <section className="curation-grid" aria-label={t("Curated images", "策展影像")}>
             {visibleItems.map((item) => (
               <article className="curation-item" key={item.id} data-testid="curation-item" data-item-id={item.id}>
                 <img src={api.curationThumbnailUrl(item.id)} alt={item.filename} loading="lazy" />
                 <div className="curation-item-content">
-                  <div className="curation-item-heading"><strong title={item.filename}>{item.filename}</strong><button type="button" aria-label={`Remove ${item.filename} from curation`} disabled={busy} onClick={() => void removeItem(item.id)}>Remove</button></div>
+                  <div className="curation-item-heading"><strong title={item.filename}>{item.filename}</strong><button type="button" aria-label={`Remove ${item.filename} from curation`} disabled={busy} onClick={() => void removeItem(item.id)}>{t("Remove", "移除")}</button></div>
                   <div className="curation-item-meta">{item.label || "Unlabelled"} · {item.split || "Unsplit"} · {item.source || "manual"}{item.level === "object" ? ` · object ${(item.obj_index ?? 0) + 1}` : ""}{item.score === null ? "" : ` · Score ${item.score.toFixed(4)}`}</div>
-                  <details className="curation-item-sha"><summary>Source fingerprint</summary><code>SHA-256 {item.sha256}</code></details>
+                  <details className="curation-item-sha"><summary>{t("Source fingerprint", "來源識別碼")}</summary><code>SHA-256 {item.sha256}</code></details>
                   <p className="curation-item-reason">{item.reason || "No reason recorded"}</p>
                 </div>
               </article>
@@ -556,11 +581,11 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
         )}
       </section>
 
-      <section className="curation-subset-panel" aria-label="Send curation items to Labeling" data-testid="curation-labeling-handoff">
+      <section className="curation-subset-panel" aria-label={t("Send curation items to Labeling", "將策展清單送標")} data-testid="curation-labeling-handoff">
         <div className="curation-subset-heading">
           <div>
-            <h2>Send to Labeling</h2>
-            <p>Creates a durable local handoff. Previously sent or labeled images are skipped unless you explicitly include them again.</p>
+            <h2>{t("Send to Labeling", "送標")}</h2>
+            <p>{t("Creates a durable local handoff. Previously sent or labeled images are skipped unless you explicitly include them again.", "將送標批次存於本機。已送出或已標註的影像預設會略過。")}</p>
           </div>
           <span>{visibleItems.length} cart item(s)</span>
         </div>
@@ -568,25 +593,25 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
           <label className="curation-checkbox-control">
             <input
               type="checkbox"
-              aria-label="Include previously handled samples"
+              aria-label={t("Include previously handled samples", "納入已處理的樣本")}
               checked={includeHandled}
               onChange={(event) => setIncludeHandled(event.target.checked)}
             />
-            <span>Include previously sent or labeled samples</span>
+            <span>{t("Include previously sent or labeled samples", "納入已送出或已標註的樣本")}</span>
           </label>
           <label className="curation-checkbox-control">
             <input
               type="checkbox"
-              aria-label="Record as a new round"
+              aria-label={t("Record as a new round", "開啟新回合")}
               checked={newRound}
               onChange={(event) => setNewRound(event.target.checked)}
             />
-            <span>Record as a new active-learning round</span>
+            <span>{t("Record as a new active-learning round", "記為新的主動學習回合")}</span>
           </label>
           {!newRound && rounds.length > 0 && (
             <label>
-              <span>Round to continue</span>
-              <select aria-label="Round to continue" value={selectedRoundId} onChange={(event) => setSelectedRoundId(event.target.value)}>
+              <span>{t("Round to continue", "要接續的回合")}</span>
+              <select aria-label={t("Round to continue", "要接續的回合")} value={selectedRoundId} onChange={(event) => setSelectedRoundId(event.target.value)}>
                 {[...rounds].reverse().map((round) => (
                   <option key={round.round_id} value={round.round_id}>{round.round_id} · {round.strategy || "—"}</option>
                 ))}
@@ -608,34 +633,42 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
         )}
       </section>
 
-      <section className="curation-subset-panel labeling-readback" aria-label="Labeling feedback and read-back" data-testid="labeling-readback-panel">
+      <section className="curation-subset-panel labeling-readback" aria-label={t("Labeling feedback and read-back", "標註回饋與讀回")} data-testid="labeling-readback-panel">
         <div className="curation-subset-heading">
           <div>
-            <h2>Labeling feedback</h2>
-            <p>Refresh after the annotator exports results. Read-back matches images by SHA-256, records corrections locally, and never edits the source dataset.</p>
+            <h2 ref={feedbackTitle} tabIndex={-1}>{t("Labeling feedback", "標註回饋")}</h2>
+            <p>{t("Refresh after the annotator exports results. Read-back matches images by SHA-256, records corrections locally, and never edits the source dataset.", "標註人員匯出後請重新整理。LV 以 SHA-256 配對影像，並把修正記在本機。")}</p>
           </div>
-          <button type="button" data-testid="refresh-labeling-inbox" className="secondary-action" disabled={busy || !!readbackBusyId} onClick={() => void Promise.all([refreshHandoffs(), refreshReadbackAudit()])}>Refresh inbox</button>
+          <button type="button" data-testid="refresh-labeling-inbox" className="secondary-action" disabled={busy || !!readbackBusyId} onClick={() => void Promise.all([refreshHandoffs(), refreshReadbackAudit()])}>{t("Refresh inbox", "重新整理批次")}</button>
         </div>
-        {!currentRunId && <div className="labeling-readback-warning" role="status">Load the matching image-level classifier dataset in Visualize before applying labels.</div>}
+        {!currentRunId && <div className="labeling-readback-warning" role="status">{t("Load the matching dataset in Visualize before applying labels.", "請先在資料探索載入對應的資料集，再套用標註。")}</div>}
         {handoffs.length === 0 ? (
-          <div className="curation-empty labeling-readback-empty" data-testid="labeling-inbox-empty">No local Labeling handoffs yet.</div>
+          <div className="curation-empty labeling-readback-empty" data-testid="labeling-inbox-empty">{t("No local Labeling handoffs yet.", "目前沒有送標批次。")}</div>
         ) : (
           <div className="labeling-handoff-list">
             {handoffs.map((handoff) => (
               <article className="labeling-handoff-row" key={handoff.handoff_id} data-testid="labeling-handoff-row">
                 <div>
                   <strong>{handoff.source} · {handoff.task}</strong>
-                  <span>{handoff.created_at} · {handoff.n_annotated ?? 0}/{handoff.n_total ?? 0} labeled · {handoff.status}</span>
+                  <span>{handoff.created_at} · {handoff.n_annotated ?? 0}/{handoff.n_total ?? 0} {t("labeled", "已標註")} · {
+                    handoff.status === "read_back" ? t(handoff.status, "已讀回")
+                      : handoff.status === "annotating" ? t(handoff.status, "標註中") : t(handoff.status, "已送出")}</span>
                   <code>{handoff.handoff_id}</code>
                 </div>
-                <button
+                <div className="labeling-handoff-actions"><button
                   type="button"
                   data-testid={`labeling-readback-${handoff.handoff_id}`}
                   disabled={!currentRunId || !handoff.n_annotated || handoff.status === "read_back" || !!readbackBusyId}
                   onClick={() => void applyReadback(handoff)}
                 >
-                  {readbackBusyId === handoff.handoff_id ? "Applying…" : handoff.status === "read_back" ? "Read back applied" : `Apply read-back (${handoff.n_annotated ?? 0})`}
+                  {readbackBusyId === handoff.handoff_id ? t("Applying…", "處理中…") : handoff.status === "read_back"
+                    ? t("Read back applied", "已套用讀回")
+                    : t(`Apply read-back (${handoff.n_annotated ?? 0})`, `套用讀回（${handoff.n_annotated ?? 0}）`)}
                 </button>
+                {handoff.can_recover_round && <button type="button" data-testid={`labeling-recover-${handoff.handoff_id}`}
+                  disabled={!!readbackBusyId} onClick={() => void recoverReadbackRound(handoff.handoff_id)}>
+                  {t("Recover as a new round", "補掛為新回合")}
+                </button>}</div>
               </article>
             ))}
           </div>
@@ -643,13 +676,16 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
         {readbackAudit && (
           <div className="labeling-readback-audit" data-testid="labeling-readback-audit">
             <div className="labeling-readback-audit-heading">
-              <strong>{readbackAudit.summary.n_images} corrected image(s) · {readbackAudit.summary.n_events} audit event(s)</strong>
-              <button type="button" disabled={busy || !readbackAudit.summary.n_events} onClick={() => void exportReadbackAudit()}>Export correction CSV</button>
+              <strong>{t(`${readbackAudit.summary.n_images} corrected image(s) · ${readbackAudit.summary.n_events} audit event(s)`, `已修正 ${readbackAudit.summary.n_images} 張影像 · ${readbackAudit.summary.n_events} 筆事件`)}</strong>
+              <div className="labeling-handoff-actions">
+                <button type="button" disabled={busy || !readbackAudit.summary.n_events} onClick={() => void exportReadbackAudit()}>{t("Export correction CSV", "匯出標註修正 CSV")}</button>
+                <button type="button" data-testid="export-readback-version" disabled={busy || !readbackAudit.summary.n_events} onClick={() => void exportReadbackAudit(true)}>{t("Save correction version", "建立修正版本")}</button>
+              </div>
             </div>
             {readbackAudit.events.length > 0 && (
               <div className="labeling-readback-audit-table-wrap">
                 <table className="labeling-readback-audit-table">
-                  <thead><tr><th>Image</th><th>Old label</th><th>New label</th><th>Annotator</th><th>Round</th></tr></thead>
+                  <thead><tr><th>{t("Image", "影像")}</th><th>{t("Old label", "原標註")}</th><th>{t("New label", "新標註")}</th><th>{t("Annotator", "標註者")}</th><th>{t("Round", "回合")}</th></tr></thead>
                   <tbody>
                     {[...readbackAudit.events].reverse().slice(0, 20).map((event, index) => (
                       <tr key={`${event.ts}-${event.sha256}-${index}`}>
@@ -665,21 +701,22 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
         )}
       </section>
 
-      <section className="curation-subset-panel" aria-label="Export as YOLO subset">
+      <section className="curation-subset-panel" aria-label={t("Export as YOLO subset", "匯出 YOLO 子集")}>
         <div className="curation-subset-heading">
           <div>
-            <h2>Export as YOLO subset</h2>
-            <p>Uses the current source filter. Object selections export their original image and full annotations.</p>
+            <h2>{t("Export as YOLO subset", "匯出 YOLO 子集")}</h2>
+            <p>{t("Uses the current source filter. Object selections export their original image and full annotations.", "依目前來源篩選匯出。選取物件時會匯出原始影像及完整標註。")}</p>
           </div>
-          <span>{visibleItems.length} selected item(s)</span>
+          <span>{t(`${visibleItems.length} selected item(s)`, `已選 ${visibleItems.length} 筆`)}</span>
         </div>
         <div className="curation-subset-controls">
           <label className="curation-subset-destination">
-            <span>Destination folder</span>
+            <span>{t("Destination folder", "目的資料夾")}</span>
             <input
-              aria-label="Subset destination folder"
+              aria-label={t("Subset destination folder", "子集的目的資料夾")}
               data-testid="curation-subset-destination"
-              value={subsetDestination}
+              value={api.folderTitle(subsetDestination)}
+              readOnly={subsetDestination.startsWith("@nativeapp-folder:")}
               onChange={(event) => {
                 setSubsetDestination(event.target.value);
                 setSubsetDestinationGrantId(null);
@@ -688,76 +725,76 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
             />
           </label>
           <label>
-            <span>Image handling</span>
-            <select aria-label="Subset image handling" value={subsetMode} onChange={(event) => setSubsetMode(event.target.value as CurationSubsetOptions["mode"])}>
-              <option value="copy">Copy images (recommended)</option>
-              <option value="symlink">Create symlinks</option>
-              <option value="manifest-only">Manifest only</option>
+            <span>{t("Image handling", "影像輸出方式")}</span>
+            <select aria-label={t("Subset image handling", "子集的影像輸出方式")} value={subsetMode} onChange={(event) => setSubsetMode(event.target.value as CurationSubsetOptions["mode"])}>
+              <option value="copy">{t("Copy images (recommended)", "複製影像（建議）")}</option>
+              <option value="symlink">{t("Create symlinks", "建立符號連結")}</option>
+              <option value="manifest-only">{t("Manifest only", "只匯出清單")}</option>
             </select>
           </label>
           <label>
-            <span>Existing destination files</span>
-            <select aria-label="Subset collision policy" value={subsetOnExists} onChange={(event) => setSubsetOnExists(event.target.value as CurationSubsetOptions["on_exists"])}>
-              <option value="skip">Skip</option>
-              <option value="rename">Rename with a number</option>
-              <option value="overwrite">Overwrite</option>
+            <span>{t("Existing destination files", "目的地已有同名檔案時")}</span>
+            <select aria-label={t("Subset collision policy", "子集同名檔處理方式")} value={subsetOnExists} onChange={(event) => setSubsetOnExists(event.target.value as CurationSubsetOptions["on_exists"])}>
+              <option value="skip">{t("Skip", "略過")}</option>
+              <option value="rename">{t("Rename with a number", "加上流水號")}</option>
+              <option value="overwrite">{t("Overwrite", "覆寫")}</option>
             </select>
           </label>
           <div className="curation-subset-buttons">
-            <button type="button" data-testid="curation-subset-choose-folder" onClick={() => void chooseSubsetDestination()}>Choose output folder</button>
-            <button type="button" data-testid="curation-subset-preview-button" disabled={busy || !visibleItems.length || !subsetRequest.destination} onClick={() => void previewSubset()}>Preview export</button>
-            <button type="button" className="primary" data-testid="curation-subset-export-button" disabled={busy || !currentSubsetPreview || !visibleItems.length} onClick={() => void exportSubset()}>Export subset</button>
+            <button type="button" data-testid="curation-subset-choose-folder" onClick={() => void chooseSubsetDestination()}>{t("Choose output folder", "選擇輸出資料夾")}</button>
+            <button type="button" data-testid="curation-subset-preview-button" disabled={busy || !visibleItems.length || !subsetRequest.destination} onClick={() => void previewSubset()}>{t("Preview export", "預覽匯出")}</button>
+            <button type="button" className="primary" data-testid="curation-subset-export-button" disabled={busy || !currentSubsetPreview || !visibleItems.length} onClick={() => void exportSubset()}>{t("Export subset", "匯出子集")}</button>
           </div>
         </div>
         {currentSubsetPreview && (
           <div className="curation-subset-preview" data-testid="curation-subset-preview" role="status">
-            <strong>Preflight: {currentSubsetPreview.available} available · {currentSubsetPreview.unique_images} unique · {currentSubsetPreview.deduplicated} duplicate(s) · {currentSubsetPreview.missing} missing</strong>
+            <strong>{t("Preflight:", "匯出檢查")} {currentSubsetPreview.available} available · {currentSubsetPreview.unique_images} unique · {currentSubsetPreview.deduplicated} duplicate(s) · {currentSubsetPreview.missing} missing</strong>
             <span>{currentSubsetPreview.label_files} YOLO label file(s) · {currentSubsetPreview.object_items} object selection(s) · separate destination confirmed</span>
             {currentSubsetPreview.missing_filenames.length > 0 && (
-              <span>Missing: {currentSubsetPreview.missing_filenames.join(", ")}</span>
+              <span>{t("Missing:", "缺檔")} {currentSubsetPreview.missing_filenames.join(", ")}</span>
             )}
-            <span className="curation-subset-warning">This is a deliberately skewed diagnostic subset. Evaluate with an independent hold-out set.</span>
+            <span className="curation-subset-warning">{t("This is a deliberately skewed diagnostic subset. Evaluate with an independent hold-out set.", "這批診斷子集經過特別選樣。正式評估時請使用獨立保留集。")}</span>
           </div>
         )}
       </section>
 
-      <section className="active-learning-timeline" aria-label="Active-learning rounds" data-testid="active-learning-timeline">
+      <section className="active-learning-timeline" aria-label={t("Active-learning rounds", "主動學習回合")} data-testid="active-learning-timeline">
         <header className="active-learning-heading">
           <div>
-            <div className="eyebrow">LABELING FEEDBACK</div>
-            <h2>Active-learning rounds</h2>
-            <p>Durable local history of sent batches, read-back counts, and manually recorded metrics.</p>
+            <div className="eyebrow">{t("LABELING FEEDBACK", "標註回饋")}</div>
+            <h2>{t("Active-learning rounds", "主動學習回合")}</h2>
+            <p>{t("Durable local history of sent batches, read-back counts, and manually recorded metrics.", "本機保存的送標批次、讀回計數與手動記錄的指標。")}</p>
           </div>
-          <button type="button" className="secondary-action" disabled={busy} onClick={() => void refreshRounds()}>Refresh rounds</button>
+          <button type="button" className="secondary-action" disabled={busy} onClick={() => void refreshRounds()}>{t("Refresh rounds", "重新整理回合")}</button>
         </header>
         {rounds.length === 0 ? (
-          <div className="curation-empty" data-testid="active-learning-empty">No rounds yet. Send a curation batch to Labeling to start one.</div>
+          <div className="curation-empty" data-testid="active-learning-empty">{t("No rounds yet. Send a curation batch to Labeling to start one.", "目前沒有回合。送出一批策展影像即可建立。")}</div>
         ) : (
           <>
             <form className="active-learning-metric-form" onSubmit={(event) => { event.preventDefault(); void addRoundMetric(); }}>
               <label>
-                <span>Round</span>
-                <select aria-label="Metric round" value={metricRoundId} onChange={(event) => setMetricRoundId(event.target.value)}>
+                <span>{t("Round", "回合")}</span>
+                <select aria-label={t("Metric round", "記錄指標的回合")} value={metricRoundId} onChange={(event) => setMetricRoundId(event.target.value)}>
                   {[...rounds].reverse().map((round) => <option key={round.round_id} value={round.round_id}>{round.round_id}</option>)}
                 </select>
               </label>
               <label>
-                <span>Metric name</span>
-                <input aria-label="Metric name" value={metricName} maxLength={128} onChange={(event) => setMetricName(event.target.value)} placeholder="e.g. accuracy" />
+                <span>{t("Metric name", "指標名稱")}</span>
+                <input aria-label={t("Metric name", "指標名稱")} value={metricName} maxLength={128} onChange={(event) => setMetricName(event.target.value)} placeholder={t("e.g. accuracy", "例如 accuracy")} />
               </label>
               <label>
-                <span>Value</span>
-                <input aria-label="Metric value" type="number" step="any" value={metricValue} onChange={(event) => setMetricValue(event.target.value)} />
+                <span>{t("Value", "數值")}</span>
+                <input aria-label={t("Metric value", "指標數值")} type="number" step="any" value={metricValue} onChange={(event) => setMetricValue(event.target.value)} />
               </label>
-              <button type="submit" disabled={busy || !metricRoundId || !metricName.trim() || !Number.isFinite(Number(metricValue))}>Add metric</button>
+              <button type="submit" disabled={busy || !metricRoundId || !metricName.trim() || !Number.isFinite(Number(metricValue))}>{t("Add metric", "新增指標")}</button>
             </form>
             {metricNames.length > 0 && (
               <div className="active-learning-curve" data-testid="active-learning-curve">
                 <div className="active-learning-curve-heading">
-                  <strong>Learning curve · cumulative labeled images</strong>
-                  <label><span>Metric</span><select aria-label="Learning curve metric" value={activeCurveMetric} onChange={(event) => setCurveMetric(event.target.value)}>{metricNames.map((name) => <option key={name} value={name}>{name}</option>)}</select></label>
+                  <strong>{t("Learning curve · cumulative labeled images", "學習曲線 · 累計標註影像數")}</strong>
+                  <label><span>{t("Metric", "指標")}</span><select aria-label={t("Learning curve metric", "學習曲線指標")} value={activeCurveMetric} onChange={(event) => setCurveMetric(event.target.value)}>{metricNames.map((name) => <option key={name} value={name}>{name}</option>)}</select></label>
                 </div>
-                {curvePoints.length < 2 ? <p>Record this metric in at least two rounds to draw a curve.</p>
+                {curvePoints.length < 2 ? <p>{t("Record this metric in at least two rounds to draw a curve.", "至少在兩個回合記錄相同指標，即可繪製曲線。")}</p>
                   : <LearningCurve metric={activeCurveMetric} points={curvePoints} />}
                 {curveAdvice && <p className="active-learning-advice" data-testid="active-learning-advice"><strong>停止建議：</strong>{curveAdvice.reason}</p>}
                 <p className="active-learning-curve-note">Probe metrics are directional only. Review an independent hold-out set; LV never stops a workflow automatically. You decide when to stop.</p>
@@ -774,7 +811,7 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
                     <details className="active-learning-evaluation-report" data-testid="active-learning-evaluation-report" key={evaluation.evaluation_id}>
                       <summary>Detection evaluation · {(evaluation.summary.overall.recall * 100).toFixed(1)}% recall</summary>
                       <p>
-                        Precision {(evaluation.summary.overall.precision * 100).toFixed(1)}% ·
+                        {t("Precision", "精確率")} {(evaluation.summary.overall.precision * 100).toFixed(1)}% ·
                         FN {evaluation.summary.overall.fn} · FP {evaluation.summary.overall.fp} ·
                         Consensus GT {evaluation.summary.consensus_gt_count ?? "not provided"} ·
                         Gray GT {evaluation.summary.gray_gt_count}
@@ -789,7 +826,7 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
                       {evaluation.summary.per_class.length > 0 && (
                         <div className="active-learning-evaluation-table-wrap">
                           <table className="active-learning-evaluation-table">
-                            <thead><tr><th>Class</th><th>Recall</th><th>Precision</th><th>FN</th><th>FP</th></tr></thead>
+                            <thead><tr><th>{t("Class", "類別")}</th><th>{t("Recall", "召回率")}</th><th>{t("Precision", "精確率")}</th><th>FN</th><th>FP</th></tr></thead>
                             <tbody>{evaluation.summary.per_class.map((item) => (
                               <tr key={item.class_name}>
                                 <th scope="row">{item.class_name}</th>
@@ -802,7 +839,7 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
                           </table>
                         </div>
                       )}
-                      {evaluation.summary.warnings.length > 0 && <p role="note">Warnings: {evaluation.summary.warnings.join(", ")}</p>}
+                      {evaluation.summary.warnings.length > 0 && <p role="note">{t("Warnings:", "提醒")} {evaluation.summary.warnings.join(", ")}</p>}
                     </details>
                   ))}
                   <button type="button" data-testid={`active-learning-probe-${round.round_id}`} disabled={!currentRunId || !!probeBusyRoundId} onClick={() => void runProbe(round.round_id)}>
