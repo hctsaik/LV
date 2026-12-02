@@ -25,7 +25,8 @@ Legacy 測試只作為 Streamlit 行為錨點，不算 React 通過證據。Reac
 
 ### 2026-12-03 裝置覆核
 
-- **LV-WEB-05-CASE-01**。固定 Streamlit 版本 `bf246f2` 能依連結開啟案件、來源與區域。`test_react_case_link_e2e.py` 驗證 React 可重開同一組 `inv_case`、`inv_source`、`inv_item`，並在案件遺失時提供重新選擇。舊版外部 YOLO 歸因連結目前開啟原案件與區域，外部歸因工作區仍待移植。
+- **LV-WEB-05-CASE-01**。固定 Streamlit 版本 `bf246f2` 能依連結開啟案件、來源與區域。`test_react_case_link_e2e.py` 驗證 React 可重開同一組 `inv_case`、`inv_source`、`inv_item`，並在案件遺失時提供重新選擇。
+- **LV-WEB-05-EXT-01**。外部 YOLO 候選版支援依舊連結重開指定偵測框，從案件原圖執行固定版本 Grad-CAM，並檢視遮擋、遮罩與隨機化結果。`test_react_detector_attribution.py` 與 `test_react_detector_attribution_e2e.py` 用相同模型與合成影像核對完整輸入、偵測框分數、證據 ZIP、手動保存及重啟讀回。保存後的人工遮擋評估、以熱圖另圈區域找對照、批次歸因和正式 NativeApp 執行環境仍待驗收。
 - **LV-WEB-10-SEND-01／READBACK-01**。以正式 LV `e39b4cf`、真 DINOv2 和合成影像建立兩批交接。已安裝的 macOS NativeApp 0.1.8 在缺少 ANnoTation 註冊時回報未安裝。隔離環境補上相容的舊版標註工作區後，仍會忽略指定批次而開啟最新一批。隔離修正版能重用已開啟的標註服務並開啟指定批次，部分匯出不送回，完整匯出後只讀回該批次的兩筆標註。兩種測試的來源影像雜湊皆維持一致。正式環境仍需安裝並驗證配套的 NativeApp 與 ANnoTation 版本。
 
 | Case ID | 原有操作旅程與 parity contract | Streamlit 行為錨點 | React 狀態 |

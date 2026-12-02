@@ -6486,6 +6486,87 @@ def test_lv_web_07_sample_01_visible_builds_yolo_and_whole_image_banks_without_a
     }
 
 
+def test_visible_external_yolo_profile_requires_inspection_and_retains_versions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    if not (ROOT / "web" / "dist" / "index.html").is_file():
+        pytest.skip("build the web workspace before running this E2E")
+
+    import yolo_attribution_worker
+    from playwright.sync_api import expect, sync_playwright
+
+    monkeypatch.setenv("LV_CASES_DIR", str(tmp_path / "fp-cases"))
+    monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cache"))
+    model_path = tmp_path / "fixture-only.pt"
+    model_path.write_bytes(b"opaque checkpoint fixture, never loaded by a runtime")
+    source_path = tmp_path / "original.png"
+    Image.new("RGB", (80, 60), "white").save(source_path)
+    inspections = []
+
+    def inspect(operation, *, runtime_id, checkpoint, checkpoint_sha256, trusted, config, **_kwargs):
+        assert operation == "inspect" and trusted is True
+        assert checkpoint.read_bytes() == model_path.read_bytes()
+        assert checkpoint_sha256 == hashlib.sha256(model_path.read_bytes()).hexdigest()
+        inspections.append((runtime_id, config["head_path"]))
+        return {
+            "model_sha256": checkpoint_sha256, "family": "yolo26", "runtime_id": runtime_id,
+            "runtime_release": "8.4.142", "head_path": config["head_path"],
+            "default_config": {"class_names": ["scratch"], "output_format": "xyxy"},
+        }
+
+    monkeypatch.setattr(yolo_attribution_worker, "probe_yolo_runtime", lambda runtime: {
+        "runtime_id": runtime, "runtime_release": runtime.split("-")[1], "installed": True, "state": "ready",
+    })
+    monkeypatch.setattr(yolo_attribution_worker, "run_yolo_worker", inspect)
+    server, server_thread, base_url = _start_api(create_app(model_catalog=lambda: []))
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.goto(base_url, wait_until="networkidle")
+            page.get_by_role("button", name=re.compile(r"^More tools")).click()
+            page.get_by_test_id("open-fp-cases").click()
+            page.get_by_label("案件名稱（可留空）").fill("YOLO profile fixture")
+            page.get_by_label("新案件來源類型").select_option("original")
+            page.get_by_label("建立案件圖片").set_input_files(str(source_path))
+            page.get_by_role("button", name="建立案件", exact=True).click()
+            external = page.get_by_test_id("fp-external-models")
+            expect(external).to_be_visible()
+            external.get_by_label("ONNX 模型檔").set_input_files(str(model_path))
+            inspect_button = external.get_by_role("button", name="檢查 YOLO 模型")
+            expect(inspect_button).to_be_disabled()
+            external.get_by_test_id("fp-save-external-profile").click()
+            expect(external.get_by_test_id("fp-external-error")).to_contain_text("檢查要保存的 YOLO checkpoint")
+            assert inspections == []
+
+            external.get_by_label("YOLO 執行版本").select_option("modern-8.4.142")
+            external.get_by_label("YOLO 推論 head").select_option("one_to_one")
+            external.get_by_role("checkbox", name=re.compile("我信任此 checkpoint")).check()
+            inspect_button.click()
+            expect(external.get_by_test_id("fp-external-notice")).to_contain_text("8.4.142 · one_to_one")
+            expect(external.get_by_label("外部模型類別順序")).to_have_value("scratch")
+            with page.expect_response(lambda result: result.url.endswith("/external-model-profiles") and result.request.method == "POST" and result.ok) as response:
+                external.get_by_test_id("fp-save-external-profile").click()
+            saved = response.value.json()
+            assert saved["asset"]["format"] == "pt" and saved["inspection"]["head_path"] == "one_to_one"
+            assert "model_path" not in json.dumps(saved)
+            assert inspections == [("modern-8.4.142", "one_to_one")]
+            expect(external.get_by_test_id("fp-external-notice")).to_contain_text("v1 已保存")
+
+            external.get_by_label("外部模型判定門檻").fill("0.35")
+            external.get_by_test_id("fp-save-external-profile").click()
+            expect(external.get_by_test_id("fp-external-notice")).to_contain_text("v2 已保存")
+            external.get_by_label("外部模型推論設定版本").select_option("1")
+            first = page.request.get(f"{base_url}/api/v1/external-model-profiles/{saved['id']}?revision=1").json()
+            assert first["config"]["threshold"] == 0.25
+            assert first["inspection"]["model_sha256"] == saved["asset"]["sha256"]
+            assert len(inspections) == 1
+            browser.close()
+    finally:
+        server.should_exit = True
+        server_thread.join(timeout=10)
+
+
 def test_lv_web_05_ext_01_visible_onnx_profile_inference_replay_and_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):

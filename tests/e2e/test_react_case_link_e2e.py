@@ -66,10 +66,15 @@ def test_legacy_case_link_loads_exact_saved_case_and_recovers_unavailable_links(
 
             diagnostic_query = urlencode({"diagnostic_case": case["id"], "diagnostic_item": region["id"]})
             page.goto(f"{url}/?{diagnostic_query}")
+            diagnostics = page.get_by_test_id("detector-attribution-workspace")
+            expect(diagnostics.get_by_role("heading", name="外部 YOLO 模型診斷")).to_be_visible()
+            expect(diagnostics.get_by_role("img", name="inspection.png")).to_be_visible()
+            expect(diagnostics.get_by_test_id("detector-attribution-unavailable")).to_be_visible()
+            expect(diagnostics.get_by_role("button", name="分析所選框")).to_have_count(0)
+            diagnostics.get_by_role("button", name="返回原案件").click()
             expect(title).to_have_text("既有檢驗案件")
             expect(source).to_have_attribute("aria-pressed", "true")
             expect(region_tab).to_have_attribute("aria-current", "step")
-            expect(page.get_by_test_id("fp-case-notice")).to_contain_text("歸因工作區尚待移植")
             assert parse_qs(urlparse(page.url).query) == {key: [value] for key, value in queries.items()}
 
             unknown_target = urlencode({"inv_case": case["id"], "inv_item": "i_0123456789ab", "inv_source": "s_0123456789ab"})

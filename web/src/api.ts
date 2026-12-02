@@ -1520,6 +1520,20 @@ export type FalsePositiveBatch = {
   unique_images: number;
 };
 
+export type ExternalYoloRuntimeId = "legacy-8.3.203" | "modern-8.4.142";
+export type ExternalYoloHead = "one_to_many" | "one_to_one";
+export type FalsePositiveExternalAsset = { sha256: string; name: string; format: "onnx" | "pt"; size: number };
+export type ExternalYoloInspection = {
+  model_sha256: string;
+  runtime_id: ExternalYoloRuntimeId;
+  runtime_release: string;
+  head_path: ExternalYoloHead;
+  family: string;
+  class_names?: string[];
+  available_head_paths?: ExternalYoloHead[];
+  default_config: Record<string, unknown>;
+};
+
 export type FalsePositiveExternalProfile = {
   schema_version: number;
   id: string;
@@ -1527,8 +1541,13 @@ export type FalsePositiveExternalProfile = {
   latest_revision: number;
   name: string;
   created_at: string;
-  asset: { sha256: string; name: string; format: "onnx"; size: number };
+  asset: FalsePositiveExternalAsset;
   config: Record<string, unknown>;
+  gradient_asset?: FalsePositiveExternalAsset | null;
+  gradient_config?: Record<string, unknown> | null;
+  inspection?: ExternalYoloInspection | null;
+  gradient_inspection?: ExternalYoloInspection | null;
+  legacy?: boolean;
 };
 
 export type FalsePositiveExternalRun = {
@@ -1567,6 +1586,48 @@ export type FalsePositiveExternalRun = {
   geometry: Record<string, unknown>;
   parity: { status: "matched" | "mismatched" | "unavailable"; reasons: string[]; score_atol: number; box_atol: number };
   evidence_id: string;
+};
+
+export type DetectorAttributionSettings = {
+  method: "positive" | "signed";
+  fractions: number[];
+  controls: number;
+  scalar: "confidence" | "class";
+  randomization: boolean;
+  mask_sha256?: string | null;
+};
+
+export type DetectorAttributionRequest = Omit<DetectorAttributionSettings, "mask_sha256"> & {
+  expected_revision: number;
+  mask_base64?: string;
+};
+
+export type DetectorAttributionJob = {
+  id: string;
+  state: "queued" | "running" | "succeeded" | "failed" | "cancelled" | "interrupted";
+  stage: string;
+  progress: number;
+  error?: string | null;
+  settings: DetectorAttributionSettings;
+  result?: Record<string, unknown> | null;
+  published_evidence_id?: string | null;
+};
+
+export type DetectorAttributionContext = {
+  case_revision: number;
+  case_id: string;
+  case_title: string;
+  item_id: string;
+  label: string;
+  roi: [number, number, number, number];
+  source: Pick<FalsePositiveSource, "id" | "name" | "kind" | "size" | "sha256"> | null;
+  run_id: string | null;
+  target_identity?: string;
+  target: { output_index: number; class_name: string; score: number } | null;
+  profile: { id: string; revision: number; name: string; family: string | null; latest_revision: number | null } | null;
+  availability: "ready" | "target_missing" | "gradient_missing" | "runtime_unavailable" | "target_invalid";
+  message: string;
+  jobs: DetectorAttributionJob[];
 };
 
 export type FalsePositiveEvaluation = {
@@ -1665,6 +1726,11 @@ function localApiError(payload: LocalApiFailure | null, fallback: string): Error
   const message = [payload?.message, typeof detail === "string" ? detail : detail?.message, payload?.error]
     .find((value): value is string => typeof value === "string" && Boolean(value.trim()));
   return new Error(message ?? fallback);
+}
+
+function detectorAttributionPath(caseId: string, itemId: string, jobId?: string) {
+  const region = `/api/v1/fp-cases/${encodeURIComponent(caseId)}/regions/${encodeURIComponent(itemId)}/detector-attribution`;
+  return jobId ? `${region}/jobs/${encodeURIComponent(jobId)}` : region;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -2619,17 +2685,31 @@ export const api = {
     (window.NATIVEAPP_LOCAL_API || "") + "/api/v1/curation/items/" + encodeURIComponent(itemId) + "/thumbnail",
   falsePositiveCases: () => request<FalsePositiveCasesResponse>("/api/v1/fp-cases"),
   externalModelProfiles: () => request<{ items: FalsePositiveExternalProfile[] }>("/api/v1/external-model-profiles"),
-  uploadExternalModelAsset: (file: File) => uploadFile<{
-    sha256: string; name: string; format: "onnx"; size: number; created_at: string;
-  }>("/api/v1/external-model-assets?filename=" + encodeURIComponent(file.name), file),
+  externalModelProfile: (profileId: string, revision: number) => request<FalsePositiveExternalProfile>(
+    "/api/v1/external-model-profiles/" + encodeURIComponent(profileId) + `?revision=${revision}`),
+  externalModelRuntimes: () => request<{ items: Array<{
+    id: ExternalYoloRuntimeId; release: string; installed: boolean; state: string;
+  }> }>("/api/v1/external-model-runtimes"),
+  uploadExternalModelAsset: (file: File) => uploadFile<FalsePositiveExternalAsset & { created_at: string }>(
+    "/api/v1/external-model-assets?filename=" + encodeURIComponent(file.name), file),
+  inspectExternalModelAsset: (sha256: string, input: {
+    runtime_id: ExternalYoloRuntimeId; trusted: boolean; head_path?: ExternalYoloHead;
+  }) => request<{ inspection: ExternalYoloInspection }>(
+    "/api/v1/external-model-assets/" + encodeURIComponent(sha256) + "/inspect", {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+  ),
   createExternalModelProfile: (input: {
     name: string; asset_sha256: string; config: Record<string, unknown>;
+    gradient_asset_sha256?: string; gradient_config?: Record<string, unknown>;
   }) => request<FalsePositiveExternalProfile>("/api/v1/external-model-profiles", {
     method: "POST",
     body: JSON.stringify(input),
   }),
   reviseExternalModelProfile: (profileId: string, input: {
     expected_revision: number; name?: string; asset_sha256?: string; config?: Record<string, unknown>;
+    gradient_asset_sha256?: string; gradient_config?: Record<string, unknown>;
   }) => request<FalsePositiveExternalProfile>(
     "/api/v1/external-model-profiles/" + encodeURIComponent(profileId), {
       method: "PATCH",
@@ -2645,6 +2725,36 @@ export const api = {
       body: JSON.stringify(input),
     },
   ),
+  bindExternalDetectorTarget: (caseId: string, runId: string, input: {
+    expected_revision: number; output_index: number; class_name: string;
+  }) => request<{ case: FalsePositiveCase; item_id: string }>(
+    "/api/v1/fp-cases/" + encodeURIComponent(caseId) + "/external-runs/" + encodeURIComponent(runId) + "/target", {
+      method: "POST", body: JSON.stringify(input),
+    },
+  ),
+  detectorAttributionContext: (caseId: string, itemId: string) =>
+    request<DetectorAttributionContext>(detectorAttributionPath(caseId, itemId)),
+  startDetectorAttribution: (caseId: string, itemId: string, input: DetectorAttributionRequest) =>
+    request<DetectorAttributionJob>(detectorAttributionPath(caseId, itemId) + "/jobs", {
+      method: "POST", body: JSON.stringify(input),
+    }),
+  detectorAttributionJob: (caseId: string, itemId: string, jobId: string) =>
+    request<DetectorAttributionJob>(detectorAttributionPath(caseId, itemId, jobId)),
+  cancelDetectorAttribution: (caseId: string, itemId: string, jobId: string) =>
+    request<DetectorAttributionJob>(detectorAttributionPath(caseId, itemId, jobId) + "/cancel", { method: "POST" }),
+  retryDetectorAttribution: (caseId: string, itemId: string, jobId: string) =>
+    request<DetectorAttributionJob>(detectorAttributionPath(caseId, itemId, jobId) + "/retry", { method: "POST" }),
+  publishDetectorAttribution: (caseId: string, itemId: string, jobId: string, expectedRevision: number) =>
+    request<{ case: FalsePositiveCase; evidence_id: string }>(
+      detectorAttributionPath(caseId, itemId, jobId) + "/evidence", {
+        method: "POST", body: JSON.stringify({ expected_revision: expectedRevision }),
+      },
+    ),
+  detectorAttributionArtifactUrl: (caseId: string, itemId: string, jobId: string, fileName: string, opacity?: number) =>
+    (window.NATIVEAPP_LOCAL_API || "") + detectorAttributionPath(caseId, itemId, jobId)
+      + "/artifacts/" + encodeURIComponent(fileName) + (opacity === undefined ? "" : `?opacity=${opacity}`),
+  detectorAttributionEvidenceZipUrl: (caseId: string, itemId: string, jobId: string) =>
+    (window.NATIVEAPP_LOCAL_API || "") + detectorAttributionPath(caseId, itemId, jobId) + "/evidence.zip",
   externalModelInputPreviewUrl: (caseId: string, runId: string) =>
     (window.NATIVEAPP_LOCAL_API || "") + "/api/v1/fp-cases/" + encodeURIComponent(caseId)
       + "/external-runs/" + encodeURIComponent(runId) + "/input-preview.png",

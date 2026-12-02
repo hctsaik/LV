@@ -11,6 +11,7 @@ import FalsePositiveCaseReport from "./FalsePositiveCaseReport";
 import FalsePositiveReviewBatches from "./FalsePositiveReviewBatches";
 import FalsePositiveExternalModels from "./FalsePositiveExternalModels";
 import FalsePositiveEvaluationTraining from "./FalsePositiveEvaluationTraining";
+import type { DetectorCaseSection } from "./DetectorDiagnosticsWorkspace";
 
 const verdicts: Array<{ value: FalsePositiveRegion["review"]["verdict"]; label: string }> = [
   { value: "pending", label: "待覆核" },
@@ -94,11 +95,13 @@ export type FalsePositiveCaseLink = {
   sourceId?: string;
   regionId?: string;
   diagnostic?: boolean;
+  caseSection?: DetectorCaseSection;
 };
 
-export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionChange }: {
+export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionChange, onOpenDetectorDiagnostics }: {
   initialLink: FalsePositiveCaseLink | null;
   onSelectionChange: (selection: FalsePositiveCaseLink | null) => void;
+  onOpenDetectorDiagnostics: (target: FalsePositiveCaseLink) => void;
 }) {
   const [cases, setCases] = useState<FalsePositiveCase[]>([]);
   const [selectedCase, setSelectedCase] = useState<FalsePositiveCase | null>(null);
@@ -129,6 +132,8 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
   const createFileRef = useRef<HTMLInputElement>(null);
   const addSourceFileRef = useRef<HTMLInputElement>(null);
   const predictionFileRef = useRef<HTMLInputElement>(null);
+  const comparisonRef = useRef<HTMLElement>(null);
+  const modelsRef = useRef<HTMLDivElement>(null);
 
   const selectedSource = useMemo(
     () => selectedCase?.sources.find((source) => source.id === selectedSourceId) || selectedCase?.sources[0] || null,
@@ -236,7 +241,7 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
     const linkedRegion = opened.items.find((item) => item.id === link?.regionId && !("withdrawn" in item && item.withdrawn));
     const linkedSource = opened.sources.find((source) => source.id === link?.sourceId);
     const regionSource = opened.sources.find((source) => source.id === linkedRegion?.source_id);
-    const selectedSource = link?.diagnostic ? regionSource ?? linkedSource : linkedSource ?? regionSource;
+    const selectedSource = linkedSource ?? regionSource;
     setSelectedCase(opened);
     setSelectedSourceId(selectedSource?.id ?? opened.sources[0]?.id ?? "");
     setSelectedRegionId(linkedRegion?.id ?? opened.items[0]?.id ?? "");
@@ -244,9 +249,7 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
     setRoiDrawing(false);
     setActiveSearchId(opened.searches[opened.searches.length - 1]?.id || "");
     setReviewDrafts(Object.fromEntries(opened.items.map((item) => [item.id, updateReviewDraft({}, item)])));
-    setNotice(link?.diagnostic
-      ? "舊版連結指向外部 YOLO 歸因。目前已開啟案件供覆核，歸因工作區尚待移植。"
-      : `已讀回案件版本 ${opened.revision}。`);
+    setNotice(`已讀回案件版本 ${opened.revision}。`);
   }, []);
 
   useEffect(() => {
@@ -271,6 +274,16 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
       onSelectionChange({ caseId: selectedCaseId, sourceId: selectedSourceId, regionId: selectedRegionId });
     }
   }, [onSelectionChange, selectedCaseId, selectedRegionId, selectedSourceId]);
+
+  useEffect(() => {
+    if (selectedCaseId !== initialLink?.caseId || !initialLink?.caseSection) return;
+    const section = initialLink.caseSection === "comparison" ? comparisonRef.current : modelsRef.current;
+    const frame = window.requestAnimationFrame(() => {
+      section?.focus({ preventScroll: true });
+      section?.scrollIntoView({ block: "start" });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [initialLink, selectedCaseId]);
 
   useEffect(() => {
     if (!selectedCase) return;
@@ -792,6 +805,8 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
                       <div><dt>Normalized ROI (x1, y1, x2, y2)</dt><dd>{selectedRegion.roi.map((value) => value.toFixed(4)).join(", ")}</dd></div>
                       <div><dt>預測 ID</dt><dd>{selectedRegion.prediction_id || "—"}</dd></div>
                     </dl>
+                    {"external_target" in selectedRegion && Boolean(selectedRegion.external_target) && <button type="button" className="fp-secondary-button"
+                      onClick={() => onOpenDetectorDiagnostics({ caseId: selectedCase.id, regionId: selectedRegion.id, sourceId: selectedRegion.source_id })}>分析此偵測框</button>}
                     <label>覆核結果
                       <select
                         aria-label="覆核結果"
@@ -822,15 +837,18 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
                 </>}
               </section>
             </div>
-            <FalsePositiveExternalModels
-              key={selectedCase.id}
-              caseData={selectedCase}
-              selectedSourceId={selectedSource?.id || ""}
-              onCaseUpdated={(next) => {
-                setSelectedCase(next);
-                void refreshCases();
-              }}
-            />
+            <div ref={modelsRef} tabIndex={-1}>
+              <FalsePositiveExternalModels
+                key={selectedCase.id}
+                caseData={selectedCase}
+                selectedSourceId={selectedSource?.id || ""}
+                onCaseUpdated={(next) => {
+                  setSelectedCase(next);
+                  void refreshCases();
+                }}
+                onOpenDetectorDiagnostics={(target) => onOpenDetectorDiagnostics({ caseId: selectedCase.id, ...target })}
+              />
+            </div>
             <FalsePositiveEvaluationTraining
               key={"evaluation-training-" + selectedCase.id}
               caseData={selectedCase}
@@ -839,7 +857,7 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
                 void refreshCases();
               }}
             />
-            <section className="fp-card fp-search-card" aria-labelledby="fp-search-title">
+            <section ref={comparisonRef} tabIndex={-1} className="fp-card fp-search-card" aria-labelledby="fp-search-title">
               <div className="fp-card-heading">
                 <div><div className="eyebrow">AUXILIARY RETRIEVAL</div><h3 id="fp-search-title">找對照</h3></div>
                 <span>{selectedCase.searches.length} 筆搜尋</span>

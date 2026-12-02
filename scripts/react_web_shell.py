@@ -19,19 +19,21 @@ import urllib.parse
 import urllib.request
 import zipfile
 from collections.abc import Callable, Iterable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field
 import numpy as np
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
-from starlette.responses import JSONResponse, Response
+from starlette.background import BackgroundTask
+from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.staticfiles import StaticFiles
 from PIL import Image
 
@@ -60,6 +62,7 @@ from react_visualize_setup import VisualizeSetup, VisualizeSetupStore
 from fp_case_store import FalsePositiveCaseStore, public_case
 from fp_external_models import ExternalModelRegistry, MAX_MODEL_BYTES
 from fp_external_runtime import Runtime as ExternalOnnxRuntime, compare_reference as compare_external_reference
+import react_detector_attribution as detector_attribution
 from fp_external_evaluation import export_training as export_fp_training
 from fp_external_evaluation import paired_evaluation as run_fp_paired_evaluation
 from fp_case_search import add_candidate as add_fp_search_candidate
@@ -551,6 +554,34 @@ class CreateExternalModelProfileRequest(BaseModel):
     name: str = Field(min_length=1, max_length=240)
     asset_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     config: dict
+    gradient_asset_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    gradient_config: dict | None = None
+
+
+class InspectExternalCheckpointRequest(BaseModel):
+    runtime_id: Literal["legacy-8.3.203", "modern-8.4.142"]
+    trusted: bool = False
+    head_path: Literal["one_to_many", "one_to_one"] | None = None
+
+
+class BindDetectorOutputRequest(BaseModel):
+    expected_revision: int = Field(ge=1)
+    output_index: int = Field(ge=0)
+    class_name: str = Field(min_length=1, max_length=256)
+
+
+class StartDetectorAttributionRequest(BaseModel):
+    expected_revision: int = Field(ge=1)
+    method: Literal["positive", "signed"] = "positive"
+    fractions: list[float] = Field(default_factory=lambda: [0.1, 0.25, 0.5], max_length=3)
+    controls: int = Field(default=3, ge=1, le=10)
+    scalar: Literal["confidence", "class"] = "confidence"
+    randomization: bool = False
+    mask_base64: str | None = Field(default=None, max_length=70_000_000)
+
+
+class SaveDetectorEvidenceRequest(BaseModel):
+    expected_revision: int = Field(ge=1)
 
 
 class CreateAnomalyModelJobRequest(BaseModel):
@@ -751,6 +782,8 @@ class ReviseExternalModelProfileRequest(BaseModel):
     name: str | None = Field(default=None, max_length=240)
     asset_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     config: dict | None = None
+    gradient_asset_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    gradient_config: dict | None = None
 
 
 class RunExternalModelRequest(BaseModel):
@@ -1338,7 +1371,17 @@ def create_app(
         # Test and host integrations often inject a simple one-argument loader;
         # it still exercises the exact crop and aggregation code without weights.
         object_loader = lambda model_id, **_kwargs: loader(model_id)
-    app = FastAPI(title="VisualLatent Local API", docs_url=None, redoc_url=None, openapi_url=None)
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        try:
+            yield
+        finally:
+            manager = getattr(application.state, "detector_job_manager", None)
+            if manager is not None:
+                manager.close()
+
+    app = FastAPI(title="VisualLatent Local API", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.jobs = {}
     app.state.object_policy_jobs = {}
     app.state.class_similarity_jobs = {}
@@ -1859,12 +1902,14 @@ def create_app(
 
     @app.post("/api/v1/external-model-assets", status_code=201)
     async def upload_external_model_asset(filename: str, request: Request) -> dict:
-        """Stream ONNX bytes to local content-addressed storage without JSON/base64 expansion."""
+        """Store uploaded bytes by content hash, without inspecting checkpoints."""
+        format_name = "PyTorch" if filename.lower().endswith(".pt") else "ONNX"
+        size_message = f"{format_name} 檔案超過 1 GiB 匯入上限"
         content_length = request.headers.get("content-length")
         if content_length:
             try:
                 if int(content_length) > MAX_MODEL_BYTES:
-                    raise HTTPException(status_code=413, detail="ONNX 檔案超過 1 GiB 匯入上限")
+                    raise HTTPException(status_code=413, detail=size_message)
             except ValueError as exc:
                 if isinstance(exc, HTTPException):
                     raise
@@ -1879,7 +1924,7 @@ def create_app(
                 async for chunk in request.stream():
                     total += len(chunk)
                     if total > MAX_MODEL_BYTES:
-                        raise HTTPException(status_code=413, detail="ONNX 檔案超過 1 GiB 匯入上限")
+                        raise HTTPException(status_code=413, detail=size_message)
                     stream.write(chunk)
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -1893,15 +1938,51 @@ def create_app(
             if staged is not None:
                 staged.unlink(missing_ok=True)
 
+    @app.get("/api/v1/external-model-runtimes")
+    def list_external_model_runtimes() -> dict:
+        from yolo_attribution_worker import probe_yolo_runtime
+
+        runtimes = [probe_yolo_runtime(runtime) for runtime in ("legacy-8.3.203", "modern-8.4.142")]
+        return {"items": [{**runtime, "id": runtime["runtime_id"], "release": runtime["runtime_release"]}
+                          for runtime in runtimes]}
+
+    @app.post("/api/v1/external-model-assets/{sha256}/inspect")
+    def inspect_external_checkpoint(sha256: str, request: InspectExternalCheckpointRequest) -> dict:
+        from yolo_attribution_worker import run_yolo_worker
+
+        if not request.trusted:
+            raise HTTPException(status_code=403, detail="請確認信任此 PyTorch 模型檔的來源，再檢查模型。")
+        registry = app.state.external_model_registry
+        try:
+            asset = registry.asset(sha256)
+            if asset["format"] != "pt":
+                raise ValueError("此檢查只適用於 PyTorch 模型檔。")
+            config = {"head_path": request.head_path} if request.head_path else {}
+            inspection = run_yolo_worker("inspect", runtime_id=request.runtime_id,
+                                         checkpoint=registry.asset_path(sha256), checkpoint_sha256=sha256,
+                                         trusted=True, config=config)
+            inspection = registry.record_inspection(sha256, request.runtime_id, inspection)
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"inspection": inspection}
+
     @app.get("/api/v1/external-model-profiles")
     def list_external_model_profiles() -> dict:
         return {"items": app.state.external_model_registry.list()}
+
+    @app.get("/api/v1/external-model-profiles/{profile_id}")
+    def get_external_model_profile(profile_id: str, revision: int | None = Query(default=None, ge=1)) -> dict:
+        try:
+            return app.state.external_model_registry.get(profile_id, revision)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/v1/external-model-profiles", status_code=201)
     def create_external_model_profile(request: CreateExternalModelProfileRequest) -> dict:
         try:
             profile = app.state.external_model_registry.create(
                 request.name, request.asset_sha256, request.config,
+                gradient_asset_sha256=request.gradient_asset_sha256, gradient_config=request.gradient_config,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1919,6 +2000,8 @@ def create_app(
                 name=request.name,
                 asset_sha256=request.asset_sha256,
                 config=request.config,
+                gradient_asset_sha256=request.gradient_asset_sha256,
+                gradient_config=request.gradient_config,
             )
         except ValueError as exc:
             status = 404 if "找不到" in str(exc) else 409 if "另一個視窗" in str(exc) else 422
@@ -1941,11 +2024,19 @@ def create_app(
             profile = registry.get(request.profile_id, request.profile_revision)
             config = registry.runtime_config(request.profile_id, request.profile_revision)
             source_bytes = app.state.fp_case_store.image_path(source_snapshot).read_bytes()
-            runtime = ExternalOnnxRuntime(config)
-            run = runtime.infer(
-                source_bytes,
-                app.state.fp_case_store.root / "external" / case_id,
-            )
+            artifact_root = app.state.fp_case_store.root / "external" / case_id
+            if profile["asset"]["format"] == "pt":
+                from yolo_attribution_worker import run_yolo_worker
+
+                checkpoint = config.pop("model_path")
+                run = run_yolo_worker("infer", runtime_id=config["runtime_id"], checkpoint=checkpoint,
+                                      checkpoint_sha256=profile["asset"]["sha256"], trusted=True,
+                                      config=config, image=source_bytes, artifact_root=artifact_root)
+                safe_config = config
+            else:
+                runtime = ExternalOnnxRuntime(config)
+                run = runtime.infer(source_bytes, artifact_root)
+                safe_config = {key: value for key, value in runtime.config.items() if key != "model_path"}
             parity = compare_external_reference(
                 run,
                 request.reference,
@@ -1956,14 +2047,13 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except Exception as exc:
-            logger.exception("LV external ONNX inference failed (case=%s)", case_id)
+            logger.exception("LV external inference failed (case=%s)", case_id)
             raise HTTPException(status_code=503, detail={
                 "code": "EXTERNAL_MODEL_FAILED",
-                "message": "外部模型執行失敗；請確認本機 ONNX Runtime 與模型契約後重試。",
+                "message": "外部模型執行失敗；請確認本機模型執行環境與模型契約後重試。",
                 "request_id": uuid.uuid4().hex,
             }) from exc
 
-        safe_config = {key: value for key, value in runtime.config.items() if key != "model_path"}
         run.update({
             "case_id": case_id,
             "source_id": source_snapshot["id"],
@@ -1984,7 +2074,7 @@ def create_app(
         case_snapshot.setdefault("evidence", []).append({
             "id": evidence_id,
             "role": "external_inference",
-            "text": "外部 ONNX 本機推論與完整歷史輸出比對",
+            "text": "外部模型本機推論與完整歷史輸出比對",
             "at": run["at"],
             "source_id": source_snapshot["id"],
             "run_id": run["id"],
@@ -2005,6 +2095,235 @@ def create_app(
             saved = save_fp_case(case_snapshot)
         saved_run = next(row for row in saved["external_runs"] if row["id"] == run["id"])
         return {"case": saved, "run": saved_run}
+
+    @app.post("/api/v1/fp-cases/{case_id}/external-runs/{run_id}/target")
+    def bind_external_detection(case_id: str, run_id: str, request: BindDetectorOutputRequest) -> dict:
+        with app.state.fp_case_lock:
+            case = get_fp_case(case_id)
+            check_fp_revision(case, request.expected_revision)
+            run = next((row for row in case["external_runs"] if row["id"] == run_id), None)
+            if run is None:
+                raise HTTPException(status_code=404, detail="找不到指定的外部模型推論。")
+            try:
+                item, changed = detector_attribution.bind_detection(app.state.fp_case_store, case, run,
+                                                                    request.output_index, request.class_name)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            return {"case": save_fp_case(case) if changed else public_case(case), "item_id": item["id"]}
+
+    def detector_manager():
+        from investigation_jobs import JobManager
+
+        manager = JobManager.get(
+            app.state.fp_case_store.root,
+            {detector_attribution.TASK: "react_detector_attribution:work"},
+            runtime_selector=lambda _task, payload, _root: payload["runtime_id"],
+        )
+        app.state.detector_job_manager = manager
+        return manager
+
+    def detector_job_result(store, job, *, verify_all=False):
+        try:
+            result = detector_attribution.stored_report(store, job, verify_all=verify_all)
+        except (KeyError, OSError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail="已保存的歸因報告或影像資產缺失，請重新分析。") from exc
+        return {**result, "asset_names": [name for name, _ in detector_attribution.artifact_entries(job, result)]}
+
+    def detector_job_view(store, job, *, include_result=True):
+        response = {key: job[key] for key in ("id", "state", "stage", "progress")}
+        response["settings"] = detector_attribution.job_settings(job)
+        if job.get("error"):
+            error = str(job["error"])
+            workspace = str(app.state.fp_case_store.root)
+            response["error"] = error.replace(workspace, "本機案件資料")[:500]
+        if job["state"] == "succeeded" and include_result:
+            response["result"] = detector_job_result(store, job)
+        if evidence_id := job.get("publication", {}).get("evidence_id"):
+            response["published_evidence_id"] = evidence_id
+        return response
+
+    def load_detector_job(case_id, item_id, job_id):
+        store = detector_manager().store
+        try:
+            job = store.get(job_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail="找不到此區域的歸因工作。") from exc
+        if not detector_attribution.job_is_for_region(job, case_id, item_id):
+            raise HTTPException(status_code=404, detail="找不到此區域的歸因工作。")
+        return store, job
+
+    def case_detector_target(case_id, item_id):
+        case = get_fp_case(case_id)
+        try:
+            return case, *detector_attribution.resolve_target(case, item_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc.args[0])) from exc
+
+    detector_path = "/api/v1/fp-cases/{case_id}/regions/{item_id}/detector-attribution"
+
+    @app.get(detector_path)
+    def detector_context(case_id: str, item_id: str) -> dict:
+        from yolo_attribution_worker import probe_yolo_runtime
+
+        with app.state.fp_case_lock:
+            case, item, source, run, detection = case_detector_target(case_id, item_id)
+        response = {
+            "case_id": case_id, "case_revision": case["revision"], "case_title": case["title"],
+            "item_id": item_id, "label": item["label"], "roi": item["roi"],
+            "source": public_case(source), "run_id": run["id"] if run else None,
+            "target_identity": detector_attribution.target_identity(item, source),
+            "target": {"output_index": detection["output_index"], "class_name": detection["class"],
+                       "score": detection["score"]} if detection else None,
+            "profile": None, "availability": "target_missing",
+            "message": "先用外部模型推論完整原圖，再選取該次結果中的偵測框。",
+        }
+        registry = app.state.external_model_registry
+        if detection:
+            response["availability"] = "gradient_missing"
+            try:
+                profile = registry.get(run["profile_id"], run["profile_revision"])
+                inspection = profile.get("gradient_inspection") or profile.get("inspection") or {}
+                response["profile"] = {**{key: profile[key] for key in ("id", "revision", "name", "latest_revision")},
+                                       "family": inspection.get("family")}
+                profile, asset, config = detector_attribution.checkpoint_profile(registry, run)
+                if probe_yolo_runtime(config["runtime_id"])["installed"]:
+                    response.update(availability="ready", message="已連結所選框的模型版本與完整來源影像。")
+                else:
+                    response.update(availability="runtime_unavailable", message="所選框的固定版本 YOLO 執行環境尚未備妥。")
+            except (KeyError, ValueError) as exc:
+                response["message"] = str(exc.args[0]) if isinstance(exc, ValueError) else "找不到此推論的模型設定版本。"
+        elif item.get("external_target"):
+            response.update(availability="target_invalid", message="舊的偵測框已無法還原，請回案件重新執行推論並選框。")
+        store = detector_manager().store
+        history = [row for row in store.list(case_id=case_id) if detector_attribution.job_is_for_region(row, case_id, item_id)]
+        response["jobs"] = [detector_job_view(store, row, include_result=False) for row in history]
+        return response
+
+    @app.post(detector_path + "/jobs", status_code=202)
+    def start_detector_attribution(case_id: str, item_id: str, request: StartDetectorAttributionRequest) -> dict:
+        from yolo_attribution_worker import probe_yolo_runtime
+
+        settings = request.model_dump(exclude={"expected_revision", "mask_base64"})
+        if settings["fractions"] not in ([], [0.1, 0.25, 0.5], [0.02, 0.05, 0.1]):
+            raise HTTPException(status_code=422, detail="請選擇標準、較小遮擋比例，或關閉遮擋檢查。")
+        mask = None
+        with app.state.fp_case_lock:
+            case, item, source, run, detection = case_detector_target(case_id, item_id)
+            check_fp_revision(case, request.expected_revision)
+            if detection is None:
+                raise HTTPException(status_code=422, detail="請先選擇外部模型的實際偵測框。")
+            try:
+                profile, asset, config = detector_attribution.checkpoint_profile(app.state.external_model_registry, run)
+                if request.scalar == "class" and config.get("family") != "yolov5":
+                    raise ValueError("只有 YOLOv5 支援在偵測框分數與純類別分數間切換。")
+                if request.mask_base64:
+                    data = decode_fp_image(request.mask_base64)
+                    with Image.open(BytesIO(data)) as image:
+                        if image.format != "PNG" or list(image.size) != source["size"]:
+                            raise ValueError("人工 mask 必須是與完整來源影像同尺寸的 PNG。")
+                    mask = app.state.fp_case_store.ingest(data, "localization-mask.png", "reference")
+                    settings["mask_sha256"] = mask["sha256"]
+            except (OSError, ValueError) as exc:
+                raise HTTPException(status_code=422, detail=str(exc) if isinstance(exc, ValueError) else "無法讀取 PNG mask。") from exc
+        runtime_id = config["runtime_id"]
+        if not probe_yolo_runtime(runtime_id)["installed"]:
+            raise HTTPException(status_code=503, detail="無法啟動所選的固定版本 YOLO 執行環境。")
+        payload = {"case_id": case_id, "item_id": item_id, "target_identity": detector_attribution.target_identity(item, source),
+                   "checkpoint_sha256": asset["sha256"], "runtime_id": runtime_id, "settings": settings}
+        if mask:
+            # The mask is a content-addressed input, not a new case source.
+            payload["mask"] = {key: mask[key] for key in ("asset", "sha256", "size")}
+        compute_key = hashlib.sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        manager = detector_manager()
+        job = manager.submit(detector_attribution.TASK, payload, compute_key, context={"case_id": case_id, "item_id": item_id})
+        return detector_job_view(manager.store, job)
+
+    @app.get(detector_path + "/jobs/{job_id}")
+    def get_detector_attribution_job(case_id: str, item_id: str, job_id: str) -> dict:
+        store, job = load_detector_job(case_id, item_id, job_id)
+        return detector_job_view(store, job)
+
+    @app.post(detector_path + "/jobs/{job_id}/cancel")
+    def cancel_detector_attribution(case_id: str, item_id: str, job_id: str) -> dict:
+        store, _ = load_detector_job(case_id, item_id, job_id)
+        return detector_job_view(store, detector_manager().cancel(job_id))
+
+    @app.post(detector_path + "/jobs/{job_id}/retry", status_code=202)
+    def retry_detector_attribution(case_id: str, item_id: str, job_id: str) -> dict:
+        store, job = load_detector_job(case_id, item_id, job_id)
+        with app.state.fp_case_lock:
+            _, item, source, _, _ = case_detector_target(case_id, item_id)
+            if detector_attribution.target_identity(item, source) != job["payload"]["target_identity"]:
+                raise HTTPException(status_code=409, detail="區域已變更，請依目前所選框重新分析。")
+        try:
+            return detector_job_view(store, detector_manager().retry(job_id))
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail="這項工作目前無法重試。") from exc
+
+    def read_detector_artifact(store, job, result, name):
+        entry = dict(detector_attribution.artifact_entries(job, result)).get(name)
+        if not entry:
+            raise HTTPException(status_code=404, detail="找不到這項歸因資產。")
+        root = store.artifact_dir(job["id"]).resolve()
+        path = (root / entry["path"]).resolve()
+        if not path.is_relative_to(root) or not path.is_file():
+            raise HTTPException(status_code=404, detail="歸因資產已不存在。")
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != entry["sha256"]:
+            raise HTTPException(status_code=409, detail="歸因資產的內容指紋不符。")
+        return data
+
+    @app.get(detector_path + "/jobs/{job_id}/artifacts/{filename:path}")
+    def get_detector_attribution_asset(case_id: str, item_id: str, job_id: str, filename: str,
+                                       opacity: float | None = Query(default=None, ge=0, le=1)) -> Response:
+        store, job = load_detector_job(case_id, item_id, job_id)
+        result = detector_job_result(store, job)
+        data = read_detector_artifact(store, job, result, filename)
+        if filename == "overlay.png" and opacity is not None and opacity != .45:
+            from yolo_attribution import render_overlay
+
+            original = read_detector_artifact(store, job, result, "source.png")
+            maps = read_detector_artifact(store, job, result, "maps.npz")
+            with Image.open(BytesIO(original)) as image, np.load(BytesIO(maps), allow_pickle=False) as arrays:
+                overlay = render_overlay(image.convert("RGB"), arrays["source"], method=result["method"], opacity=opacity)
+                output = BytesIO()
+                overlay.save(output, format="PNG")
+                data = output.getvalue()
+        media = {".png": "image/png", ".json": "application/json"}.get(Path(filename).suffix, "application/octet-stream")
+        return Response(data, media_type=media, headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+    @app.get(detector_path + "/jobs/{job_id}/evidence.zip")
+    def download_detector_attribution_evidence(case_id: str, item_id: str, job_id: str) -> Response:
+        store, job = load_detector_job(case_id, item_id, job_id)
+        result = detector_job_result(store, job)
+        fd, path = tempfile.mkstemp(prefix="lv-detector-", suffix=".zip")
+        output = Path(path)
+        try:
+            with os.fdopen(fd, "wb") as stream, zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
+                for name in result["asset_names"]:
+                    archive.writestr(name, read_detector_artifact(store, job, result, name))
+        except BaseException:
+            output.unlink(missing_ok=True)
+            raise
+        return FileResponse(output, media_type="application/zip", filename=f"{job_id}-evidence.zip",
+                            headers={"Cache-Control": "no-store"}, background=BackgroundTask(output.unlink, missing_ok=True))
+
+    @app.post(detector_path + "/jobs/{job_id}/evidence")
+    def publish_detector_attribution(case_id: str, item_id: str, job_id: str, request: SaveDetectorEvidenceRequest) -> dict:
+        store, job = load_detector_job(case_id, item_id, job_id)
+        result = detector_job_result(store, job, verify_all=True)
+        overlay = read_detector_artifact(store, job, result, "overlay.png")
+        with app.state.fp_case_lock:
+            case = get_fp_case(case_id)
+            check_fp_revision(case, request.expected_revision)
+            try:
+                evidence_id, changed = detector_attribution.attach_case_evidence(case, {**result, "job_id": job_id},
+                                                                               hashlib.sha256(overlay).hexdigest())
+            except (KeyError, ValueError) as exc:
+                raise HTTPException(status_code=409, detail="案件區域已變更；已完成熱圖仍保留於工作紀錄。") from exc
+            saved = save_fp_case(case) if changed else public_case(case)
+        store.mark_published(job_id, case_id=case_id, evidence_id=evidence_id)
+        return {"case": saved, "evidence_id": evidence_id}
 
     @app.post("/api/v1/fp-cases/{case_id}/evaluations", status_code=201)
     def evaluate_fp_case_models(

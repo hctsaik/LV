@@ -50,6 +50,7 @@ import VisualizeLabelingAction from "./VisualizeLabelingAction";
 import SelectionGallery, { useSelectionGallery } from "./SelectionGallery";
 import { useUiLanguage } from "./UiLanguage";
 import type { FalsePositiveCaseLink } from "./FalsePositiveCaseWorkspace";
+import type { DetectorCaseSection } from "./DetectorDiagnosticsWorkspace";
 import CurationJournal from "./CurationJournal";
 import WorkspaceNavigation, { isRunReview, RunReviewNavigation, type WorkerStatus, type Workspace } from "./WorkspaceNavigation";
 import { disagreementColor, disagreementColorscale, projectionAxis, splitSymbol, visibleDisagreementPairs, visualizeAxisTitles, visualizeClassPalette, visualizeSceneTitles } from "./visualizeChartPresentation";
@@ -64,6 +65,7 @@ const LazyClassSimilarityWorkspace = lazy(() => import("./ClassSimilarityWorkspa
 const LazyCurationWorkspace = lazy(() => import("./CurationWorkspace"));
 const LazyEvaluationWorkspace = lazy(() => import("./EvaluationWorkspace"));
 const LazyFalsePositiveCaseWorkspace = lazy(() => import("./FalsePositiveCaseWorkspace"));
+const LazyDetectorDiagnosticsWorkspace = lazy(() => import("./DetectorDiagnosticsWorkspace"));
 const LazyLabelQualityWorkspace = lazy(() => import("./LabelQualityWorkspace"));
 const LazyGroupDiffWorkspace = lazy(() => import("./GroupDiffWorkspace"));
 const dinoDiagnosticHeads: Record<string, number> = { dinov2_vits14: 6, dinov2_vitb14: 12, dinov2_vitl14: 16, dinov2_vitg14: 24 };
@@ -95,10 +97,10 @@ function readInitialCaseLink(): FalsePositiveCaseLink | null {
 
 function replaceCaseLocation(selection: FalsePositiveCaseLink | null) {
   const url = new URL(window.location.href);
-  url.searchParams.delete("diagnostic_case");
-  url.searchParams.delete("diagnostic_item");
   for (const [key, value] of [
     ["inv_case", selection?.caseId], ["inv_source", selection?.sourceId], ["inv_item", selection?.regionId],
+    ["diagnostic_case", selection?.diagnostic ? selection.caseId : undefined],
+    ["diagnostic_item", selection?.diagnostic ? selection.regionId : undefined],
   ] as const) {
     if (value) url.searchParams.set(key, value);
     else url.searchParams.delete(key);
@@ -619,7 +621,8 @@ export default function App() {
   const [classFile, setClassFile] = useState(savedSetup.classFile);
   const [predictionFolder, setPredictionFolder] = useState(savedSetup.predictionFolder);
   const [initialCaseLink, setInitialCaseLink] = useState(readInitialCaseLink);
-  const [activeTool, setActiveTool] = useState<Workspace>(initialCaseLink ? "false_positive" : "visualize");
+  const [detectorCaseLink, setDetectorCaseLink] = useState(initialCaseLink?.diagnostic ? initialCaseLink : null);
+  const [activeTool, setActiveTool] = useState<Workspace>(detectorCaseLink ? "diagnostics" : initialCaseLink ? "false_positive" : "visualize");
   const [feedbackRequest, setFeedbackRequest] = useState(0);
   const [mountedWorkspaces, setMountedWorkspaces] = useState<Set<Workspace>>(() => new Set());
   const groupDiffScrollPosition = useRef(0);
@@ -1986,6 +1989,11 @@ export default function App() {
   function navigateTo(tool: Workspace, section?: "feedback") {
     if (activeTool === "groupdiff" && tool !== "groupdiff") groupDiffScrollPosition.current = window.scrollY;
     if (activeTool === "false_positive" && tool !== activeTool) setInitialCaseLink(null);
+    if (detectorCaseLink && tool !== "diagnostics") {
+      replaceCaseLocation(null);
+      setInitialCaseLink(null);
+      setDetectorCaseLink(null);
+    }
     if (tool === "visualize" && activeTool !== tool && !window.matchMedia(compactSetupQuery).matches) setSetupOpen(true);
     if (section === "feedback") setFeedbackRequest((current) => current + 1);
     else setFeedbackRequest(0);
@@ -1993,6 +2001,25 @@ export default function App() {
       setMountedWorkspaces((current) => current.has(tool) ? current : new Set([...current, tool]));
     }
     setActiveTool(tool);
+  }
+
+  function openDetectorCase(target: FalsePositiveCaseLink) {
+    const link = { ...target, diagnostic: true };
+    replaceCaseLocation(link);
+    setDetectorCaseLink(link);
+    setActiveTool("diagnostics");
+    window.scrollTo(0, 0);
+  }
+
+  function returnToDetectorCase(sourceId?: string, caseSection?: DetectorCaseSection) {
+    if (!detectorCaseLink) return;
+    const { caseId, regionId } = detectorCaseLink;
+    const link = { caseId, regionId, sourceId: sourceId ?? detectorCaseLink.sourceId, caseSection };
+    replaceCaseLocation(link);
+    setInitialCaseLink(link);
+    setDetectorCaseLink(null);
+    setActiveTool("false_positive");
+    window.scrollTo(0, 0);
   }
 
   useEffect(() => {
@@ -2345,7 +2372,7 @@ export default function App() {
       <WorkspaceNavigation active={activeTool} curationCount={curationCount} workerStatus={workerStatus}
         onNavigate={navigateTo} onRetry={retryWorker} onOpenFeedback={() => navigateTo("curation", "feedback")} />
       <div id="lv-workspace-content" className="workspace-content" tabIndex={-1}>
-      {isRunReview(activeTool) && (
+      {isRunReview(activeTool) && !detectorCaseLink && (
         <div className="workspace-review-strip">
           <RunReviewNavigation active={activeTool} canReview={canReviewRun} hasDiagnostics={hasDiagnostics} onNavigate={navigateTo} />
         </div>
@@ -2434,7 +2461,12 @@ export default function App() {
         </div>
       )}
 
-      {activeTool === "diagnostics" ? (
+      {activeTool === "diagnostics" && detectorCaseLink ? (
+        <Suspense fallback={<WorkspaceLoading title={t("External YOLO model diagnostics", "外部 YOLO 模型診斷")} />}>
+          <LazyDetectorDiagnosticsWorkspace key={`${detectorCaseLink.caseId}:${detectorCaseLink.regionId ?? ""}`}
+            caseId={detectorCaseLink.caseId} regionId={detectorCaseLink.regionId} onReturn={returnToDetectorCase} />
+        </Suspense>
+      ) : activeTool === "diagnostics" ? (
         <main className="diagnostics-workspace" aria-labelledby="diagnostics-title">
           <section className="diagnostics-card">
             <div className="eyebrow">{t("MODEL DIAGNOSTICS", "模型診斷")}</div>
@@ -2444,7 +2476,7 @@ export default function App() {
         </main>
       ) : activeTool === "false_positive" ? (
         <Suspense fallback={<WorkspaceLoading title={t("False positive cases", "誤逮案件")} />}>
-          <LazyFalsePositiveCaseWorkspace initialLink={initialCaseLink} onSelectionChange={replaceCaseLocation} />
+          <LazyFalsePositiveCaseWorkspace initialLink={initialCaseLink} onSelectionChange={replaceCaseLocation} onOpenDetectorDiagnostics={openDetectorCase} />
         </Suspense>
       ) : activeTool === "label_quality" && run && currentRunId ? (
         <Suspense fallback={<WorkspaceLoading title={t("Label quality", "標錯偵測／類別混淆")} />}>

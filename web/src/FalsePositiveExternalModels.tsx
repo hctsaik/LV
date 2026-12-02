@@ -1,6 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
+  type ExternalYoloHead,
+  type ExternalYoloInspection,
+  type ExternalYoloRuntimeId,
+  type FalsePositiveExternalAsset,
   type FalsePositiveCase,
   type FalsePositiveExternalProfile,
   type FalsePositiveExternalRun,
@@ -11,6 +15,7 @@ type Props = {
   caseData: FalsePositiveCase;
   selectedSourceId: string;
   onCaseUpdated: (next: FalsePositiveCase) => void;
+  onOpenDetectorDiagnostics?: (target: { regionId: string; sourceId: string }) => void;
 };
 
 type OutputFormat = "classification" | "yolo_v8" | "yolo_v5" | "xyxy";
@@ -36,6 +41,15 @@ const MAIN_CONFIG_KEYS = new Set([
   "model_path", "model_version", "output_format", "class_names", "normal_classes",
   "input_size", "resize", "threshold",
 ]);
+const YOLO_PIN_KEYS = new Set([
+  "runtime_id", "runtime_release", "head_path", "family", "backend", "nms", "output_contract",
+  "output_format", "class_names",
+]);
+
+function checkpointConfig(config: Record<string, unknown>, inspection: ExternalYoloInspection) {
+  return { ...config, ...Object.fromEntries(Object.entries(inspection.default_config).filter(([key]) => YOLO_PIN_KEYS.has(key))),
+    normal_classes: [] };
+}
 
 function splitNames(value: string) {
   return [...new Set(value.split(",").map((name) => name.trim()).filter(Boolean))];
@@ -88,7 +102,7 @@ function modelConfig(input: {
 
 function applyProfile(profile: FalsePositiveExternalProfile) {
   const config = profile.config;
-  const known = new Set([...MAIN_CONFIG_KEYS, ...Object.keys(ADVANCED_DEFAULTS)]);
+  const known = new Set([...MAIN_CONFIG_KEYS, ...Object.keys(ADVANCED_DEFAULTS), ...YOLO_PIN_KEYS]);
   const advanced = Object.fromEntries(Object.entries(config).filter(([key]) => !known.has(key)));
   return {
     name: profile.name,
@@ -128,9 +142,11 @@ function detectionStyle(box: [number, number, number, number]) {
   };
 }
 
-export default function FalsePositiveExternalModels({ caseData, selectedSourceId, onCaseUpdated }: Props) {
+export default function FalsePositiveExternalModels({ caseData, selectedSourceId, onCaseUpdated, onOpenDetectorDiagnostics }: Props) {
   const [profiles, setProfiles] = useState<FalsePositiveExternalProfile[]>([]);
   const [selectedProfileId, setSelectedProfileId] = useState("");
+  const [runRevision, setRunRevision] = useState(0);
+  const [historicalProfile, setHistoricalProfile] = useState<FalsePositiveExternalProfile | null>(null);
   const [sourceId, setSourceId] = useState(selectedSourceId);
   const [profileName, setProfileName] = useState("外部模型");
   const [modelVersion, setModelVersion] = useState("");
@@ -149,10 +165,30 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [modelFile, setModelFile] = useState<File | null>(null);
+  const [gradientFile, setGradientFile] = useState<File | null>(null);
+  const [runtimeId, setRuntimeId] = useState<ExternalYoloRuntimeId>("legacy-8.3.203");
+  const [headPath, setHeadPath] = useState<ExternalYoloHead | "">("");
+  const [runtimeOptions, setRuntimeOptions] = useState<Awaited<ReturnType<typeof api.externalModelRuntimes>>["items"]>([]);
+  const [trustedCheckpoint, setTrustedCheckpoint] = useState(false);
+  const [checkpointDraft, setCheckpointDraft] = useState<{
+    role: "deployment" | "gradient";
+    asset: FalsePositiveExternalAsset;
+    inspection: ExternalYoloInspection;
+  } | null>(null);
   const modelFileRef = useRef<HTMLInputElement>(null);
+  const gradientFileRef = useRef<HTMLInputElement>(null);
   const referenceFileRef = useRef<HTMLInputElement>(null);
 
   const selectedProfile = profiles.find((profile) => profile.id === selectedProfileId) || null;
+  const runProfile = !selectedProfile || !runRevision || runRevision === selectedProfile.revision ? selectedProfile
+    : historicalProfile?.id === selectedProfile.id && historicalProfile.revision === runRevision ? historicalProfile : null;
+  const runCheckpointNeedsInspection = runProfile?.asset.format === "pt" && !runProfile.inspection;
+  const hasCheckpoint = Boolean(modelFile?.name.toLowerCase().endsWith(".pt"));
+  const deploymentIsCheckpoint = hasCheckpoint || (!modelFile && selectedProfile?.asset.format === "pt");
+  const checkpointRole = deploymentIsCheckpoint ? "deployment" : "gradient";
+  const storedCheckpoint = deploymentIsCheckpoint ? selectedProfile?.asset : selectedProfile?.gradient_asset;
+  const checkpointAvailable = Boolean(hasCheckpoint || gradientFile || storedCheckpoint?.format === "pt");
   const selectedSource = caseData.sources.find((source) => source.id === sourceId) || null;
   const activeRun = useMemo(
     () => caseData.external_runs.find((run) => run.id === selectedRunId)
@@ -194,6 +230,26 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
   }, [caseData.id]);
 
   useEffect(() => {
+    if (!checkpointAvailable) return;
+    let active = true;
+    void api.externalModelRuntimes()
+      .then(({ items }) => { if (active) setRuntimeOptions(items); })
+      .catch((reason: unknown) => { if (active) setError(errorMessage(reason)); });
+    return () => { active = false; };
+  }, [checkpointAvailable]);
+
+  useEffect(() => setRunRevision(selectedProfile?.revision || 0), [selectedProfileId, selectedProfile?.revision]);
+
+  useEffect(() => {
+    if (!selectedProfileId || !runRevision || runRevision === selectedProfile?.revision) return;
+    let active = true;
+    void api.externalModelProfile(selectedProfileId, runRevision)
+      .then((profile) => { if (active) setHistoricalProfile(profile); })
+      .catch((reason: unknown) => { if (active) setError(errorMessage(reason)); });
+    return () => { active = false; };
+  }, [selectedProfileId, selectedProfile?.revision, runRevision]);
+
+  useEffect(() => {
     if (caseData.external_runs.length && !caseData.external_runs.some((run) => run.id === selectedRunId)) {
       setSelectedRunId(caseData.external_runs[caseData.external_runs.length - 1].id);
     }
@@ -201,6 +257,12 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
 
   function selectProfile(profileId: string) {
     setSelectedProfileId(profileId);
+    if (modelFileRef.current) modelFileRef.current.value = "";
+    if (gradientFileRef.current) gradientFileRef.current.value = "";
+    setModelFile(null);
+    setGradientFile(null);
+    setTrustedCheckpoint(false);
+    setCheckpointDraft(null);
     const profile = profiles.find((item) => item.id === profileId);
     if (!profile) return;
     const defaults = applyProfile(profile);
@@ -216,31 +278,77 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
     setAdvanced(defaults.advanced);
   }
 
+  async function inspectCheckpoint() {
+    if (!trustedCheckpoint) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const file = deploymentIsCheckpoint ? modelFile : gradientFile;
+      const asset = file ? await api.uploadExternalModelAsset(file) : storedCheckpoint;
+      if (!asset || asset.format !== "pt") throw new Error("請先選擇要檢查的 .pt 檔案。");
+      const { inspection } = await api.inspectExternalModelAsset(asset.sha256, {
+        runtime_id: runtimeId, trusted: true, head_path: headPath || undefined,
+      });
+      setCheckpointDraft({ role: checkpointRole, asset, inspection });
+      if (checkpointRole === "deployment") {
+        const defaults = inspection.default_config;
+        setFormat(defaults.output_format as OutputFormat);
+        setClassNames(Array.isArray(defaults.class_names) ? defaults.class_names.join(", ") : "");
+        setNormalClasses("");
+      }
+      setNotice(`已檢查 ${inspection.family} · ${inspection.runtime_release} · ${inspection.head_path}。請核對現場設定後保存。`);
+    } catch (reason) {
+      setError(errorMessage(reason));
+    } finally {
+      setTrustedCheckpoint(false);
+      setBusy(false);
+    }
+  }
+
   async function saveProfile(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setBusy(true);
     setError("");
     setNotice("");
     try {
-      const config = modelConfig({ modelVersion, format, classNames, normalClasses, width, height, resize, threshold, advanced });
-      const file = modelFileRef.current?.files?.[0];
-      if (!selectedProfile && !file) throw new Error("請先選擇單檔 ONNX 模型。");
-      const asset = file ? await api.uploadExternalModelAsset(file) : null;
+      const baseConfig = modelConfig({ modelVersion, format, classNames, normalClasses, width, height, resize, threshold, advanced });
+      const file = modelFile;
+      if (selectedProfile?.legacy) throw new Error("舊版設定為唯讀；請選擇「建立新模型」並重新匯入。");
+      if (!selectedProfile && !file) throw new Error("請先選擇 ONNX 或 YOLO 模型檔案。");
+      const deployment = checkpointDraft?.role === "deployment" ? checkpointDraft : null;
+      const gradient = checkpointDraft?.role === "gradient" ? checkpointDraft : null;
+      const inspection = deployment?.inspection ?? selectedProfile?.inspection;
+      if ((hasCheckpoint && !deployment) || (gradientFile && !gradient) || (deploymentIsCheckpoint && !inspection)) {
+        throw new Error("請先確認信任來源並檢查要保存的 YOLO checkpoint。");
+      }
+      const config = deploymentIsCheckpoint && inspection ? checkpointConfig(baseConfig, inspection) : baseConfig;
+      const asset = deployment?.asset ?? (file ? await api.uploadExternalModelAsset(file) : null);
+      const pairing = gradient ? {
+        gradient_asset_sha256: gradient.asset.sha256,
+        gradient_config: checkpointConfig({ ...baseConfig, input_name: "", output_name: "", score_activation: "none", coordinates: "pixels" }, gradient.inspection),
+      } : {};
       const profile = selectedProfile
         ? await api.reviseExternalModelProfile(selectedProfile.id, {
           expected_revision: selectedProfile.revision,
           name: profileName,
           asset_sha256: asset?.sha256,
           config,
+          ...pairing,
         })
         : await api.createExternalModelProfile({
           name: profileName,
           asset_sha256: asset!.sha256,
           config,
+          ...pairing,
         });
       setProfiles((current) => [profile, ...current.filter((item) => item.id !== profile.id)]);
       setSelectedProfileId(profile.id);
       if (modelFileRef.current) modelFileRef.current.value = "";
+      if (gradientFileRef.current) gradientFileRef.current.value = "";
+      setModelFile(null);
+      setGradientFile(null);
+      setCheckpointDraft(null);
       setNotice(`模型設定 v${profile.revision} 已保存；儲存設定不會執行推論。`);
     } catch (reason) {
       setError(errorMessage(reason));
@@ -251,7 +359,7 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
 
   async function runModel(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!selectedProfile || !selectedSource) {
+    if (!runProfile || !selectedSource || runCheckpointNeedsInspection) {
       setError("請先選擇模型設定與案件影像來源。");
       return;
     }
@@ -270,8 +378,8 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
       const response = await api.runExternalModel(caseData.id, {
         expected_revision: caseData.revision,
         source_id: selectedSource.id,
-        profile_id: selectedProfile.id,
-        profile_revision: selectedProfile.revision,
+        profile_id: runProfile.id,
+        profile_revision: runProfile.revision,
         reference,
         score_atol: Number(scoreTolerance),
         box_atol: Number(boxTolerance),
@@ -279,6 +387,26 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
       onCaseUpdated(response.case);
       setSelectedRunId(response.run.id);
       setNotice("推論及完整輸出比對已保存為案件證據；結果不會自動寫成區域標籤。");
+    } catch (reason) {
+      setError(errorMessage(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function openDetectorTarget(outputIndex: number, className: string) {
+    if (!activeRun || !onOpenDetectorDiagnostics) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const linked = await api.bindExternalDetectorTarget(caseData.id, activeRun.id, {
+        expected_revision: caseData.revision, output_index: outputIndex, class_name: className,
+      });
+      const region = linked.case.items.find((item) => item.id === linked.item_id);
+      if (!region) throw new Error("找不到已連結的偵測區域，請重新載入案件。");
+      onCaseUpdated(linked.case);
+      onOpenDetectorDiagnostics({ regionId: region.id, sourceId: region.source_id });
     } catch (reason) {
       setError(errorMessage(reason));
     } finally {
@@ -309,10 +437,10 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
   return (
     <section className="fp-card fp-external-card" aria-labelledby="fp-external-title" data-testid="fp-external-models">
       <div className="fp-card-heading">
-        <div><div className="eyebrow">EXTERNAL ONNX MODEL</div><h3 id="fp-external-title">外部模型推論與歷史比對</h3></div>
+        <div><h3 id="fp-external-title">外部模型推論與歷史比對</h3></div>
         <span>{caseData.external_runs.length} 筆推論紀錄</span>
       </div>
-      <p className="fp-boundary-note">只執行明確設定的單張 ONNX 影像輸入契約。匯入模型不會推論；保存設定後仍需明確按下執行。截圖可做本次推論，但不能證明當時部署結果已重現。</p>
+      <p className="fp-boundary-note">支援單檔 ONNX 與已核對的 YOLO checkpoint。截圖可做本次推論，但不能證明當時部署結果已重現。</p>
       {error && <div className="alert alert-error" role="alert" data-testid="fp-external-error">{error}</div>}
       {notice && <div className="alert alert-info" role="status" data-testid="fp-external-notice">{notice}</div>}
 
@@ -324,12 +452,58 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
         <label>保存的模型版本名稱
           <input aria-label="保存的模型版本名稱" value={modelVersion} maxLength={240} disabled={busy} onChange={(event) => setModelVersion(event.target.value)} />
         </label>
-        <label>ONNX 模型檔（最多 1 GiB）
-          <input ref={modelFileRef} aria-label="ONNX 模型檔" type="file" accept=".onnx,application/onnx" disabled={busy} />
+        <label>部署模型檔（ONNX 或 YOLO .pt）
+          <input ref={modelFileRef} aria-label="ONNX 模型檔" type="file" accept=".onnx,.pt,application/onnx" disabled={busy}
+            onChange={(event) => {
+              setModelFile(event.currentTarget.files?.[0] || null);
+              setTrustedCheckpoint(false);
+              setCheckpointDraft(null);
+            }} />
           <small>選擇新檔會用內容 SHA-256 建立新模型身分；留空則只保存目前模型的新設定版本。</small>
         </label>
+        {!deploymentIsCheckpoint && <label>Grad-CAM 模型檔（選填 .pt）
+          <input ref={gradientFileRef} aria-label="Grad-CAM 模型檔" type="file" accept=".pt" disabled={busy}
+            onChange={(event) => {
+              setGradientFile(event.currentTarget.files?.[0] || null);
+              setTrustedCheckpoint(false);
+              setCheckpointDraft(null);
+            }} />
+          <small>保留 ONNX 作為部署推論。這個 checkpoint 只用於對應的偵測歸因。</small>
+        </label>}
+        {checkpointAvailable && <details className="fp-ext-wide" open={hasCheckpoint || Boolean(gradientFile)}>
+          <summary>檢查 YOLO checkpoint</summary>
+          <label>YOLO 執行版本
+            <select aria-label="YOLO 執行版本" value={runtimeId} disabled={busy} onChange={(event) => {
+              setRuntimeId(event.target.value as ExternalYoloRuntimeId);
+              setHeadPath("");
+              setTrustedCheckpoint(false);
+              setCheckpointDraft(null);
+            }}>
+              <option value="legacy-8.3.203">YOLOv5／v8／11 · 8.3.203</option>
+              <option value="modern-8.4.142">YOLO12／26／v8／11 · 8.4.142</option>
+            </select>
+          </label>
+          {runtimeOptions.length > 0 && !runtimeOptions.find((item) => item.id === runtimeId)?.installed &&
+            <p role="status">本機尚未備妥所選的 YOLO 執行版本。</p>}
+          {runtimeId === "modern-8.4.142" && <label>推論 head
+            <select aria-label="YOLO 推論 head" value={headPath} disabled={busy} onChange={(event) => {
+              setHeadPath(event.target.value as ExternalYoloHead | "");
+              setTrustedCheckpoint(false);
+              setCheckpointDraft(null);
+            }}>
+              <option value="">保留 checkpoint 的 head</option>
+              <option value="one_to_many">One-to-many＋NMS</option>
+              <option value="one_to_one">One-to-one（NMS-free）</option>
+            </select>
+          </label>}
+          <label><input type="checkbox" checked={trustedCheckpoint} disabled={busy} onChange={(event) => setTrustedCheckpoint(event.target.checked)} />
+            我信任此 checkpoint 的來源，並允許 LV 載入它進行檢查</label>
+          <button type="button" className="secondary-action" disabled={busy || !trustedCheckpoint || !runtimeOptions.some((item) => item.id === runtimeId && item.installed)}
+            onClick={() => void inspectCheckpoint()}>檢查 YOLO 模型</button>
+          {checkpointDraft && <p>已檢查 {checkpointDraft.inspection.family} · {checkpointDraft.inspection.runtime_release} · {checkpointDraft.inspection.head_path}</p>}
+        </details>}
         <label>輸出契約
-          <select aria-label="外部模型輸出契約" value={format} disabled={busy} onChange={(event) => setFormat(event.target.value as OutputFormat)}>
+          <select aria-label="外部模型輸出契約" value={format} disabled={busy || deploymentIsCheckpoint} onChange={(event) => setFormat(event.target.value as OutputFormat)}>
             <option value="classification">分類 [1,C] / [C]</option>
             <option value="yolo_v8">YOLO 類別分數 [1,4+C,N]</option>
             <option value="yolo_v5">YOLO objectness [1,N,5+C]</option>
@@ -337,7 +511,7 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
           </select>
         </label>
         <label>模型類別順序（逗號分隔）
-          <input aria-label="外部模型類別順序" value={classNames} disabled={busy} onChange={(event) => setClassNames(event.target.value)} />
+          <input aria-label="外部模型類別順序" value={classNames} disabled={busy || deploymentIsCheckpoint} onChange={(event) => setClassNames(event.target.value)} />
         </label>
         <label>正常類別（逗號分隔）
           <input aria-label="外部模型正常類別" value={normalClasses} disabled={busy} onChange={(event) => setNormalClasses(event.target.value)} />
@@ -363,24 +537,39 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
         </label>
         <div className="fp-ext-profile-picker">
           <label>已保存模型設定
-            <select aria-label="已保存外部模型設定" value={selectedProfileId} disabled={busy || profiles.length === 0} onChange={(event) => selectProfile(event.target.value)}>
-              {profiles.length === 0 && <option value="">尚無模型設定</option>}
+            <select aria-label="已保存外部模型設定" value={selectedProfileId} disabled={busy} onChange={(event) => selectProfile(event.target.value)}>
+              <option value="">建立新模型</option>
               {profiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.name} · v{profile.revision} · {shortHash(profile.asset.sha256)}</option>)}
             </select>
           </label>
-          <button type="submit" className="run-button" data-testid="fp-save-external-profile" disabled={busy}>
+          <button type="submit" className="run-button" data-testid="fp-save-external-profile" disabled={busy || Boolean(selectedProfile?.legacy)}>
             {busy ? "正在保存…" : selectedProfile ? "保存新設定版本" : "匯入並保存模型設定"}
           </button>
         </div>
         {selectedProfile && <div className="fp-ext-profile-meta">
           <span>{selectedProfile.asset.name} · {(selectedProfile.asset.size / (1024 * 1024)).toFixed(1)} MiB</span>
           <span>模型 SHA-256 {shortHash(selectedProfile.asset.sha256)}</span>
+          {selectedProfile.inspection && <span>YOLO {selectedProfile.inspection.runtime_release} · {selectedProfile.inspection.head_path}</span>}
+          {selectedProfile.gradient_asset && <span>Grad-CAM · {selectedProfile.gradient_asset.name} · {shortHash(selectedProfile.gradient_asset.sha256)}</span>}
+          {selectedProfile.legacy && <span>舊版設定唯讀，可從既有版本重播。</span>}
           {profileConfigForForm && <span>設定修訂會保留舊版，可供日後前後模型對照。</span>}
         </div>}
       </form>
 
       <form className="fp-ext-run-form" onSubmit={(event) => void runModel(event)}>
         <h4>執行與歷史判定重播</h4>
+        {selectedProfile && selectedProfile.latest_revision > 1 && <label>推論設定版本
+          <select aria-label="外部模型推論設定版本" value={runRevision || selectedProfile.revision} disabled={busy}
+            onChange={(event) => setRunRevision(Number(event.target.value))}>
+            {Array.from({ length: selectedProfile.latest_revision }, (_, index) => selectedProfile.latest_revision - index).map((revision) =>
+              <option key={revision} value={revision}>v{revision}</option>)}
+          </select>
+        </label>}
+        {runProfile && <p>
+          {runProfile.asset.name} · v{runProfile.revision} · {shortHash(runProfile.asset.sha256)}
+          {runProfile.inspection && ` · YOLO ${runProfile.inspection.runtime_release} · ${runProfile.inspection.head_path}`}
+        </p>}
+        {runCheckpointNeedsInspection && <p role="status">這個版本沒有已核對的 YOLO checkpoint，請重新匯入並檢查。</p>}
         <label>推論影像
           <select aria-label="外部模型推論影像" value={sourceId} disabled={busy || caseData.sources.length === 0} onChange={(event) => setSourceId(event.target.value)}>
             {caseData.sources.map((source: FalsePositiveSource) => <option key={source.id} value={source.id}>{source.kind === "original" ? "原圖" : source.kind === "screenshot" ? "截圖" : "參考圖"} · {source.name}</option>)}
@@ -400,7 +589,7 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
           <label>框座標容許誤差（normalized）
             <input aria-label="歷史框座標容許誤差" type="number" min={0} max={0.1} step="0.001" value={boxTolerance} disabled={busy} onChange={(event) => setBoxTolerance(event.target.value)} />
           </label>
-          <button type="submit" className="run-button" data-testid="fp-run-external-model" disabled={busy || !selectedProfile || !selectedSource}>
+          <button type="submit" className="run-button" data-testid="fp-run-external-model" disabled={busy || !runProfile || !selectedSource || runCheckpointNeedsInspection}>
             {busy ? "正在執行…" : "執行外部模型並比對"}
           </button>
         </div>
@@ -443,7 +632,7 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
               <figcaption>原始來源上的最終輸出框</figcaption>
             </figure>
             <figure>
-              <img className="fp-ext-input-preview" src={api.externalModelInputPreviewUrl(caseData.id, activeRun.id)} alt="送入 ONNX 的前處理影像" />
+              <img className="fp-ext-input-preview" src={api.externalModelInputPreviewUrl(caseData.id, activeRun.id)} alt="送入模型的前處理影像" />
               <figcaption>實際模型輸入預覽</figcaption>
             </figure>
           </div>
@@ -453,9 +642,16 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
           </div> : <>
             <p className="fp-ext-detection-summary" data-testid="fp-ext-detection-summary">最終輸出 {activeRun.prediction.detections.length} 個框 · {activeRun.prediction.alarm ? "警報" : "未警報"}</p>
             {!activeRun.prediction.raw_candidates_available && <p className="fp-boundary-note">此模型輸出已包含後處理；沒有 NMS 前候選分數，不會重複執行 NMS。</p>}
-            <div className="fp-ext-table-wrap"><table className="fp-ext-table"><thead><tr><th>類別</th><th>分數</th><th>Normalized box</th><th>輸出索引</th></tr></thead><tbody>
-              {activeRun.prediction.detections.map((row, index) => <tr key={`${row.output_index ?? index}-${index}`}><td>{row.class}</td><td>{row.score.toFixed(5)}</td><td>{row.box.map((value) => value.toFixed(5)).join(", ")}</td><td>{row.output_index ?? "—"}</td></tr>)}
-              {activeRun.prediction.detections.length === 0 && <tr><td colSpan={4}>沒有符合門檻的最終框。</td></tr>}
+            <div className="fp-ext-table-wrap"><table className="fp-ext-table"><thead><tr><th>類別</th><th>分數</th><th>Normalized box</th><th>輸出索引</th>{onOpenDetectorDiagnostics && <th>模型診斷</th>}</tr></thead><tbody>
+              {activeRun.prediction.detections.map((row, index) => {
+                const outputIndex = row.output_index;
+                return <tr key={`${outputIndex ?? index}-${index}`}><td>{row.class}</td><td>{row.score.toFixed(5)}</td><td>{row.box.map((value) => value.toFixed(5)).join(", ")}</td><td>{outputIndex ?? "—"}</td>
+                  {onOpenDetectorDiagnostics && <td>{typeof outputIndex === "number" && Number.isInteger(outputIndex) && outputIndex >= 0
+                    ? <button type="button" className="fp-secondary-button" data-testid={`fp-analyze-detection-${index}`} disabled={busy}
+                      onClick={() => void openDetectorTarget(outputIndex, row.class)}>分析此偵測框</button> : "—"}</td>}
+                </tr>;
+              })}
+              {activeRun.prediction.detections.length === 0 && <tr><td colSpan={onOpenDetectorDiagnostics ? 5 : 4}>沒有符合門檻的最終框。</td></tr>}
             </tbody></table></div>
             {activeRun.prediction.candidate_count !== undefined && <p className="fp-ext-boundary">保留 {activeRun.prediction.candidate_count} 個排序候選；模型輸出 JSON {activeRun.prediction.candidate_json_truncated ? "已截斷" : "完整"}。</p>}
           </>}
