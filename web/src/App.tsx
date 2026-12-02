@@ -2681,10 +2681,10 @@ export default function App() {
                     aria-label={t("Detector class names fallback", "物件偵測類別名稱")}
                     value={classNamesDraft}
                     onChange={(event) => setClassNamesDraft(event.target.value)}
-                    placeholder={t("Used only when classes.txt is unavailable", "缺少 classes.txt 時使用")}
+                    placeholder={t("Comma-separated class names", "類別名稱以逗號分隔")}
                     disabled={busy || objectPolicyTuning}
                   />
-                  <div className="field-note">{t("The selected file takes priority. Without one, use the dataset classes.txt or enter fallback names.", "優先使用選取的類別檔，其次使用資料集的 classes.txt。若兩者皆無，可輸入備用類別名稱。")}</div>
+                  <div className="field-note">{t("LV uses the selected file first, then looks for classes.txt or data.yaml near the first source folder. Enter fallback names if no class file is available.", "優先使用選取的類別檔，再到第一個來源資料夾附近尋找 classes.txt 或 data.yaml。找不到類別檔時會使用手動輸入的名稱。")}</div>
                 </details>
               </>
             )}
@@ -2731,6 +2731,7 @@ export default function App() {
               </li>)}</ul>
             </div>}
             <div className="field-note" id="source-folder-note">{t("Add multiple folders to map them together. Source images stay on this device.", "可加入多個資料夾一起分析，來源影像留在本機。")}</div>
+            {analysisMode === "detector" && <div className="field-note">{t("Images may be in images/ or JPEGImages/, or alongside COCO, VOC, LabelMe, or NDJSON annotations.", "影像可放在 images/ 或 JPEGImages/，也可與 COCO、VOC、LabelMe 或 NDJSON 標註檔放在同一層。")}</div>}
             {(analysisMode === "detector" || run?.mode === "detector") && <>
               <label className="field-label field-label-spaced" htmlFor="prediction-folder">{t("Model predictions folder (optional)", "模型預測資料夾（選填）")}</label>
               <div className="folder-input-row">
