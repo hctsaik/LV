@@ -1706,7 +1706,7 @@ async function uploadFile<T>(path: string, file: File): Promise<T> {
 }
 
 export const api = {
-  health: (signal?: AbortSignal) => request<{ ok: boolean; api_version: string; models_available: number }>("/api/v1/health", { signal }),
+  health: (signal?: AbortSignal) => request<{ ok: boolean; api_version: string; models_available: number; release_commit?: string }>("/api/v1/health", { signal }),
   visualizeSetup: (signal?: AbortSignal) => request<{ managed: boolean; setup: VisualizeSetupPreferences | null }>("/api/v1/visualize/setup", { signal }),
   saveVisualizeSetup: (input: VisualizeSetupPreferences) => request<{ saved: boolean }>("/api/v1/visualize/setup", {
     method: "PUT", body: JSON.stringify(input),

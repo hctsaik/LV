@@ -1445,12 +1445,16 @@ def create_app(
         except Exception:  # a broken model directory must not leak a traceback
             models_available = 0
             model_catalog_ready = False
-        return {
+        result = {
             "ok": True,
             "api_version": API_VERSION,
             "model_catalog_ready": model_catalog_ready,
             "models_available": models_available,
         }
+        release_commit = os.environ.get("LV_RELEASE_COMMIT", "").strip()
+        if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", release_commit):
+            result["release_commit"] = release_commit
+        return result
 
     @app.get("/api/v1/visualize/setup")
     def get_visualize_setup() -> dict:

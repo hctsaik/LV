@@ -158,6 +158,16 @@ def _png_bytes(color: tuple[int, int, int]) -> bytes:
     return buffer.getvalue()
 
 
+def test_health_reports_release_commit_when_configured(monkeypatch, tmp_path):
+    monkeypatch.delenv("LV_RELEASE_COMMIT", raising=False)
+    with _client(monkeypatch, tmp_path) as client:
+        assert "release_commit" not in client.get("/api/v1/health").json()
+        monkeypatch.setenv("LV_RELEASE_COMMIT", "0123456789abcdef" * 2 + "01234567")
+        assert client.get("/api/v1/health").json()["release_commit"] == "0123456789abcdef" * 2 + "01234567"
+        monkeypatch.setenv("LV_RELEASE_COMMIT", "invalid")
+        assert "release_commit" not in client.get("/api/v1/health").json()
+
+
 def test_nativeapp_dynamic_port_is_used_when_lv_port_is_unset(monkeypatch):
     monkeypatch.delenv("LV_WEB_API_PORT", raising=False)
     monkeypatch.setenv("PORT", "49127")
