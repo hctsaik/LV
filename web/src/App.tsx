@@ -205,7 +205,8 @@ function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices,
   onPointerSelect: (index: number, additive: boolean) => void;
   onSelectArea: (indices: number[]) => void;
 }) {
-  const { t } = useUiLanguage();
+  const { language, t } = useUiLanguage();
+  const axisTitles = visualizeAxisTitles[language];
   const clipId = useId();
   const [mode, setMode] = useState<ScatterMode>(disagreement ? "box" : "pan");
   const [viewport, setViewport] = useState<ProjectionViewport | null>(null);
@@ -403,8 +404,8 @@ function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices,
           <line x1={left} x2={right} y1={yAt(tick)} y2={yAt(tick)} className={tick === 0 ? "visualize-zero-line" : "visualize-grid-line"} />
           <text x={left - 8} y={yAt(tick) + 4} textAnchor="end" className="visualize-tick">{yAxis.format(tick)}</text>
         </g>)}
-        <text x={(left + right) / 2} y={height - 12} textAnchor="middle" className="visualize-axis-title">{visualizeAxisTitles[0]}</text>
-        <text x={0} y={0} transform={`translate(15 ${(top + bottom) / 2}) rotate(-90)`} textAnchor="middle" className="visualize-axis-title">{visualizeAxisTitles[1]}</text>
+        <text x={(left + right) / 2} y={height - 12} textAnchor="middle" className="visualize-axis-title">{axisTitles[0]}</text>
+        <text x={0} y={0} transform={`translate(15 ${(top + bottom) / 2}) rotate(-90)`} textAnchor="middle" className="visualize-axis-title">{axisTitles[1]}</text>
         <g clipPath={`url(#${clipId})`}>
           {neighborEdges.map(([a, b]) => <line key={`${a.index}:${b.index}`} data-testid="visualize-disagreement-pair"
             data-left-index={a.index} data-right-index={b.index} className="visualize-disagreement-edge" aria-hidden="true"
@@ -470,11 +471,12 @@ function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices,
   );
 }
 
-function ScatterPlot({ points, classColors, disagreement, selectedIndices, onToggleSelection, onPointerSelect, onSelectArea, dimension, viewKey, clusterCenters, testIdPrefix }: {
+function ScatterPlot({ points, classColors, disagreement, selectedIndices, inspectedIndex, onToggleSelection, onPointerSelect, onSelectArea, dimension, viewKey, clusterCenters, testIdPrefix }: {
   points: EmbeddingPoint[];
   classColors: ReadonlyMap<string, string>;
   disagreement?: LabelDisagreementView;
   selectedIndices: number[];
+  inspectedIndex?: number | null;
   onToggleSelection: (index: number) => void;
   onPointerSelect?: (index: number, additive: boolean) => void;
   onSelectArea: (indices: number[]) => void;
@@ -483,14 +485,16 @@ function ScatterPlot({ points, classColors, disagreement, selectedIndices, onTog
   clusterCenters?: KMeansBlocks["centers"];
   testIdPrefix?: string;
 }) {
-  const { t } = useUiLanguage();
+  const { language, t } = useUiLanguage();
   if (dimension === 3) {
     return (
       <Suspense fallback={<div className="plot-frame plot-loading" role="status">{t("Loading 3D plot…", "正在載入 3D 圖…")}</div>}>
         <LazyScatterPlot3D
           points={points}
           selectedIndices={selectedIndices}
+          inspectedIndex={inspectedIndex}
           onToggleSelection={onToggleSelection}
+          onPointerSelect={onPointerSelect}
           viewKey={viewKey}
           clusterCenters={clusterCenters}
           axisTitles={visualizeSceneTitles}
@@ -517,6 +521,7 @@ function ScatterPlot({ points, classColors, disagreement, selectedIndices, onTog
         onAddSelection={onSelectArea}
         viewKey={viewKey}
         testIdPrefix={testIdPrefix}
+        axisTitles={visualizeAxisTitles[language]}
         classColors={classColors}
         visualizeMain={largeDataset}
         visualizeDisagreement={largeDataset ? disagreement : undefined}
@@ -644,6 +649,7 @@ export default function App() {
   const [diagnosticShowGrid, setDiagnosticShowGrid] = useState(false);
   const diagnosticRequest = useRef(0);
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
+  const [failedPreviewUrl, setFailedPreviewUrl] = useState<string | null>(null);
   const [selectedIndices, setSelectedIndices] = useState<number[]>([]);
   const [rankedViewerContext, setRankedViewerContext] = useState<number[] | null>(null);
   const [rankingMetric, setRankingMetric] = useState<RankingMetric>("outlier");
@@ -1160,10 +1166,14 @@ export default function App() {
   }
 
   function selectMainPlotPoint(index: number, additive: boolean) {
-    const picked = !additive ? [index] : selectedIndices.includes(index)
-      ? selectedIndices.filter((current) => current !== index)
-      : [...selectedIndices, index];
-    selectMainPlotArea(picked);
+    if (!run?.records[index]) return;
+    if (additive) {
+      toggleSelection(index);
+      return;
+    }
+    setRankedViewerContext(null);
+    if (selectedIndices.length !== 1 || selectedIndices[0] !== index) setSelectedIndices([index]);
+    setSelectedIndex(index);
   }
 
   function selectMainPlotArea(indices: number[]) {
@@ -1999,11 +2009,13 @@ export default function App() {
     && currentRunId === diagnosticReference.run_id
     && (diagnosticMethod === "attention" || diagnosticHeadStatus?.status === "ready");
   const showingObjectCrop = run?.unit === "object" && objectImageView === "crop";
-  const canShowAnnotationBoxes = run?.mode === "detector" && run.class_names.length > 0 && !showingObjectCrop;
+  const recordThumbnailSuffix = run?.unit === "object" ? "crop" : "thumbnail";
+  const canShowAnnotationBoxes = run?.mode === "detector" && !showingObjectCrop;
   const showSelectedBox = run?.unit === "object" && !showingObjectCrop && showAnnotationOverlay;
   const selectedImageUrl = selectedRecord && run && currentRunId
     ? `/api/v1/runs/${encodeURIComponent(currentRunId)}/images/${selectedRecord.index}${showingObjectCrop ? "/crop" : canShowAnnotationBoxes && showAnnotationOverlay ? "/overlay" : ""}`
     : "";
+  const imagePreviewFailed = failedPreviewUrl === selectedImageUrl;
   const filteredSelectionCount = useMemo(() => {
     if (!selectedIndices.length) return 0;
     const visible = new Set(plottedRecords.map(({ index }) => index));
@@ -2731,7 +2743,7 @@ export default function App() {
               </li>)}</ul>
             </div>}
             <div className="field-note" id="source-folder-note">{t("Add multiple folders to map them together. Source images stay on this device.", "可加入多個資料夾一起分析，來源影像留在本機。")}</div>
-            {analysisMode === "detector" && <div className="field-note">{t("Images may be in images/ or JPEGImages/, or alongside COCO, VOC, LabelMe, or NDJSON annotations.", "影像可放在 images/ 或 JPEGImages/，也可與 COCO、VOC、LabelMe 或 NDJSON 標註檔放在同一層。")}</div>}
+            {analysisMode === "detector" && <div className="field-note">{t("Select the dataset root. LV can find YOLO splits, match images to same-name TXT files, and read COCO, VOC, LabelMe, or NDJSON annotations.", "請選擇資料集根目錄。LV 可辨識 YOLO 的訓練、驗證與測試子資料夾，配對影像與同名 TXT，也支援 COCO、VOC、LabelMe 或 NDJSON 標註。")}</div>}
             {(analysisMode === "detector" || run?.mode === "detector") && <>
               <label className="field-label field-label-spaced" htmlFor="prediction-folder">{t("Model predictions folder (optional)", "模型預測資料夾（選填）")}</label>
               <div className="folder-input-row">
@@ -2951,6 +2963,7 @@ export default function App() {
                     classColors={plotClassColors}
                     disagreement={disagreement}
                     selectedIndices={selectedIndices}
+                    inspectedIndex={selectedIndex}
                     onToggleSelection={toggleSelection}
                     onPointerSelect={selectMainPlotPoint}
                     onSelectArea={selectMainPlotArea}
@@ -3055,13 +3068,6 @@ export default function App() {
                     {splits.map((split) => <span key={split}><i className={`visualize-legend-symbol ${splitSymbol(split)}`} aria-hidden="true" />{split}</span>)}
                   </div>
                 </div>}
-                {currentRunId && <SelectionGallery runId={currentRunId} unit={run.unit}
-                  records={run.records} selectedIndex={selectedIndex} selectedCount={selectedIndices.length} gallery={selectionGallery}
-                  onOpen={(index) => { setRankedViewerContext(null); setSelectedIndex(index); }}>
-                  {selectedIndices.length > 0 && <VisualizeLabelingAction key={`${currentRunId}-${selectedIndices.join(",")}`} runId={currentRunId}
-                    modelId={activeModelId} indices={selectedIndices} source="selection"
-                    defaultTask={selectionGallery.sort === "outlier" ? "verify" : "relabel"} />}
-                </SelectionGallery>}
                 {currentRunId && <CurationJournal key={currentRunId} runId={currentRunId} selection={selectedIndices}
                   onReselect={(indices) => {
                     setRankedViewerContext(null);
@@ -3086,10 +3092,15 @@ export default function App() {
                       <button className="workspace-secondary" type="button" aria-pressed={!showingObjectCrop} onClick={() => setObjectImageView("source")}>{t("Original image", "原圖")}</button>
                     </div>}
                     <div className="image-preview"><div className="image-stage"><img
+                      key={selectedImageUrl}
                       data-testid="selected-image"
                       src={selectedImageUrl}
                       alt={selectedRecord.filename}
-                    />{showSelectedBox && selectedRecord.bbox && <svg data-testid="selected-object-bbox" aria-label={t("Selected object bounding box", "所選物件框")} viewBox="0 0 1 1" preserveAspectRatio="none"><rect x={selectedRecord.bbox[0] - selectedRecord.bbox[2] / 2} y={selectedRecord.bbox[1] - selectedRecord.bbox[3] / 2} width={selectedRecord.bbox[2]} height={selectedRecord.bbox[3]} /></svg>}</div></div>
+                      hidden={imagePreviewFailed}
+                      onError={() => setFailedPreviewUrl(selectedImageUrl)}
+                      onLoad={() => setFailedPreviewUrl((url) => url === selectedImageUrl ? null : url)}
+                    />{imagePreviewFailed && <p className="image-preview-error" role="alert">{t("Unable to load this image. Check that the source file is still available.", "無法載入這張影像。請確認來源檔案仍可讀取。")}</p>}
+                    {!imagePreviewFailed && showSelectedBox && selectedRecord.bbox && <svg data-testid="selected-object-bbox" aria-label={t("Selected object bounding box", "所選物件框")} viewBox="0 0 1 1" preserveAspectRatio="none"><rect x={selectedRecord.bbox[0] - selectedRecord.bbox[2] / 2} y={selectedRecord.bbox[1] - selectedRecord.bbox[3] / 2} width={selectedRecord.bbox[2]} height={selectedRecord.bbox[3]} /></svg>}</div></div>
                     <div className="image-name" data-testid="selected-image-name" title={selectedRecord.filename}>{selectedRecord.filename}</div>
                     <SourceImagePreview key={selectedImageUrl} src={selectedImageUrl} filename={selectedRecord.filename}
                       box={showSelectedBox ? selectedRecord.bbox : undefined} />
@@ -3208,7 +3219,7 @@ export default function App() {
                                 return (
                                   <article className="similar-result" data-testid="similar-result" data-index={index} key={index}>
                                     <img
-                                      src={`/api/v1/runs/${encodeURIComponent(currentRunId || "")}/images/${index}`}
+                                      src={`/api/v1/runs/${encodeURIComponent(currentRunId || "")}/images/${index}/${recordThumbnailSuffix}`}
                                       alt={record.filename}
                                       loading="lazy"
                                     />
@@ -3250,9 +3261,16 @@ export default function App() {
                       </section>
                     )}
                   </>
-                ) : (
-                  <div className="detail-empty"><div className="image-placeholder" aria-hidden="true">▧</div><p>{t("Open a thumbnail to inspect its full image, annotations, and details.", "點選縮圖即可查看大圖、標註與影像資訊。")}</p></div>
+                ) : !selectionGallery.indices.length && !selectedIndices.length && (
+                  <div className="detail-empty"><div className="image-placeholder" aria-hidden="true">▧</div><p>{t("Select a point to inspect its image and annotations.", "點選散佈圖上的資料點，即可查看影像與標註。")}</p></div>
                 )}
+                {currentRunId && <SelectionGallery runId={currentRunId} unit={run.unit}
+                  records={run.records} selectedIndex={selectedIndex} selectedCount={selectedIndices.length} gallery={selectionGallery}
+                  onOpen={(index) => { setRankedViewerContext(null); setSelectedIndex(index); }}>
+                  {selectedIndices.length > 0 && <VisualizeLabelingAction key={`${currentRunId}-${selectedIndices.join(",")}`} runId={currentRunId}
+                    modelId={activeModelId} indices={selectedIndices} source="selection"
+                    defaultTask={selectionGallery.sort === "outlier" ? "verify" : "relabel"} />}
+                </SelectionGallery>}
               </section>
             </div>
             {currentRunId && <VisualizeReviewTools key={currentRunId + ":" + activeModelId} runId={currentRunId} run={run}
@@ -3385,7 +3403,7 @@ export default function App() {
                                     const record = run.records[index];
                                     return (
                                       <button type="button" className="duplicate-image" key={index} onClick={() => { setRankedViewerContext(null); setSelectedIndex(index); }} title={t(`Open ${record.filename}`, `開啟 ${record.filename}`)}>
-                                        <img src={`/api/v1/runs/${encodeURIComponent(currentRunId || "")}/images/${index}/thumbnail`} alt="" loading="lazy" />
+                                        <img src={`/api/v1/runs/${encodeURIComponent(currentRunId || "")}/images/${index}/${recordThumbnailSuffix}`} alt="" loading="lazy" />
                                         <strong>{record.filename}</strong>
                                         <small>{record.label} · {record.split}</small>
                                       </button>
@@ -3512,7 +3530,7 @@ export default function App() {
                                 onClick={() => openRankedImage(index)}
                               >
                                 <img
-                                  src={`/api/v1/runs/${encodeURIComponent(currentRunId || "")}/images/${index}/thumbnail`}
+                                  src={`/api/v1/runs/${encodeURIComponent(currentRunId || "")}/images/${index}/${recordThumbnailSuffix}`}
                                   alt=""
                                   loading="lazy"
                                 />

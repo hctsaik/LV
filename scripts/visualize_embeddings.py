@@ -9,7 +9,9 @@ from sklearn.decomposition import PCA
 from sklearn.manifold import TSNE
 
 from _utils import available_models, extract_embeddings, load_model
+from label_formats import annotation_image_label
 from safe_io import safe_read_text
+from yolo_layout import detector_image_paths, find_yolo_label
 
 _COLORS = ["#e74c3c", "#f39c12", "#2ecc71", "#9b59b6", "#3498db", "#1abc9c", "#95a5a6"]
 _SYMBOLS = {"train": "circle", "test": "square", "valid": "diamond"}
@@ -19,10 +21,18 @@ def parse_label_file(label_path: Path, class_names: list[str]) -> str:
     """YOLO label → class name | 'mix' | 'unknown'."""
     if not label_path.exists():
         return "unknown"
-    lines = [ln.strip() for ln in safe_read_text(label_path).splitlines() if ln.strip()]
-    if not lines:  # 壞 label(讀不到/空)→ unknown,不崩潰
+    class_ids = set()
+    for line in safe_read_text(label_path).splitlines():
+        fields = line.split()
+        if len(fields) >= 5:
+            try:
+                class_id = int(fields[0])
+            except ValueError:
+                continue
+            if class_id >= 0:
+                class_ids.add(class_id)
+    if not class_ids:
         return "unknown"
-    class_ids = {int(ln.split()[0]) for ln in lines}
     if len(class_ids) > 1:
         return "mix"
     cid = next(iter(class_ids))
@@ -55,43 +65,45 @@ def discover_images_classifier(folders: list[Path], allow_flat: bool = False) ->
     return records
 
 
-def discover_images(folders: list[Path], class_names: list[str]) -> list[dict]:
-    """從指定資料夾列表探索影像（每個資料夾需含 images/（或 VOC 的 JPEGImages/）
-    和 labels/；或帶 COCO JSON／VOC XML／LabelMe／NDJSON 標註的平鋪佈局）。
-    split 名稱取自資料夾名稱（e.g. train, test）。
-    回傳 list of {path, split, label}。
-    """
-    from label_formats import (annotation_image_label,  # 輕量模組(stdlib+PIL)
-                               folder_has_annotations)
+def discover_detector_images(folders: list[Path]) -> tuple[list[dict], list[Path]]:
+    """Return each image once, together with its split and selected dataset root."""
     records = []
+    invalid = []
+    seen = set()
     for folder in folders:
-        images_dir = folder / "images"
-        labels_dir = folder / "labels"
-        split = folder.name
-        if images_dir.exists():
-            base = images_dir
-        elif (folder / "JPEGImages").exists():
-            base = folder / "JPEGImages"  # 經典 VOC 佈局
-        elif folder_has_annotations(folder):
-            base = folder  # 平鋪佈局(COCO/VOC sidecar/LabelMe/NDJSON):影像在根層
-        else:
-            print(f"Warning: {images_dir} not found, skipping")
-            continue
-        for img_path in sorted(
-            p for ext in ("*.jpg", "*.jpeg", "*.png") for p in base.glob(ext)
-        ):
-            label_path = labels_dir / f"{img_path.stem}.txt"
-            if label_path.exists():
-                label = parse_label_file(label_path, class_names)
-            else:  # 無 YOLO txt → 試其他標註(單類=類名/多類=mix/無標=unknown)
-                label = (annotation_image_label(img_path)
-                         or parse_label_file(label_path, class_names))
+        root = folder.resolve()
+        recognized, images = detector_image_paths(root)
+        if not recognized:
+            invalid.append(folder)
+        for path, split in images:
+            resolved = path.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
             records.append({
-                "path": img_path,
+                "path": path,
                 "split": split,
-                "label": label,
+                "dataset_root": root,
+                "label_path": find_yolo_label(path, root),
             })
-    return records
+    return records, invalid
+
+
+def detector_image_label(record: dict, class_names: list[str]) -> str:
+    label_path = record["label_path"]
+    if label_path is not None:
+        return parse_label_file(label_path, class_names)
+    return annotation_image_label(record["path"]) or "unknown"
+
+
+def discover_images(folders: list[Path], class_names: list[str]) -> list[dict]:
+    records, invalid = discover_detector_images(folders)
+    for folder in invalid:
+        print(f"Warning: no supported detector layout in {folder}, skipping")
+    return [
+        {"path": row["path"], "split": row["split"], "label": detector_image_label(row, class_names)}
+        for row in records
+    ]
 
 
 def _label_color_map(labels: list[str]) -> dict[str, str]:

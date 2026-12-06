@@ -17,14 +17,19 @@ from interaction import (
 )
 from safe_io import safe_open_image
 from signal_strength import SIGNAL_UNKNOWN, load_calibration, signal_level_for_image
-from visualize_embeddings import discover_images_classifier
+from visualize_embeddings import discover_detector_images, discover_images_classifier
 
 CoverageMethod = Literal["pca", "tsne", "umap", "lda", "sumap"]
 COVERAGE_SPARSE_PERCENTILE = 80
 
 
 def coverage_has_annotations(folders: Sequence[str]) -> bool:
-    records = discover_images_classifier([Path(folder) for folder in folders if Path(folder).is_dir()], allow_flat=True)
+    roots = [Path(folder) for folder in folders if Path(folder).is_dir()]
+    detector_records, unrecognized = discover_detector_images(roots)
+    for record in detector_records:
+        if record["label_path"] is not None or annotation_boxes_for_image(record["path"]) is not None:
+            return True
+    records = discover_images_classifier(unrecognized, allow_flat=True)
     for record in records[:25]:
         path = Path(record["path"])
         if yolo_label_path_for(path).exists() or annotation_boxes_for_image(path) is not None:

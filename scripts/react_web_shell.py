@@ -133,6 +133,7 @@ from react_visualize import (
     JobCancelled, VisualizationInputError, legacy_object_crop_jpeg, legacy_object_crop_name, run_image_visualization,
 )
 from safe_io import safe_open_image
+from visualize_embeddings import discover_detector_images
 
 API_VERSION = "1"
 logger = logging.getLogger("lv.react_web")
@@ -3491,12 +3492,18 @@ def create_app(
             "policy": ComparisonObjectPolicy.model_validate(profile["policy"]).model_dump(),
         }
 
+    def object_policy_images(folders: list[Path], object_eval) -> list[Path]:
+        records, unrecognized = discover_detector_images(folders)
+        images = [record["path"] for record in records]
+        images.extend(image for folder in unrecognized for image in object_eval.list_images(folder))
+        return list(dict.fromkeys(images))
+
     @app.post("/api/v1/object-policy/profile-match")
     def get_object_policy_profile_match(request: ObjectPolicyProfileMatchRequest) -> dict:
         import object_eval as oe
 
         folders = [Path(folder) for folder in _resolve_request_folders(request)]
-        images = [image for folder in folders for image in oe.list_images(folder)]
+        images = object_policy_images(folders, oe)
         if not images:
             raise HTTPException(
                 status_code=422,
@@ -3521,7 +3528,7 @@ def create_app(
             import object_eval as oe
 
             folders = [Path(folder) for folder in job.request.folders]
-            images = [image for folder in folders for image in oe.list_images(folder)]
+            images = object_policy_images(folders, oe)
             if not images:
                 with app.state.lock:
                     job.state, job.phase, job.message = "failed", "failed", "找不到可用的圖片"
@@ -6841,7 +6848,9 @@ def create_app(
                 raise HTTPException(status_code=404, detail="Image not found")
             path = paths[index]
             class_names = run.get("class_names") or None
-        image = draw_yolo_boxes(path, yolo_label_path_for(path), class_names)
+            label_paths = run.get("_yolo_label_paths")
+            label_path = label_paths[index] if label_paths is not None else yolo_label_path_for(path)
+        image = draw_yolo_boxes(path, label_path, class_names)
         if image is None:
             raise HTTPException(status_code=404, detail="Image is no longer available")
         output = BytesIO()
@@ -6894,7 +6903,7 @@ def create_app(
                 raise HTTPException(status_code=404, detail="Run not found")
             return {
                 key: value for key, value in run.items()
-                if key not in {"image_paths", "_raw_embeddings", "_phashes", "_source_sha256", "_record_manifests"}
+                if key not in {"image_paths", "_raw_embeddings", "_phashes", "_source_sha256", "_record_manifests", "_yolo_label_paths"}
             }
 
     def class_similarity_job_view(job: _ClassSimilarityJob) -> dict:

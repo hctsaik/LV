@@ -26,7 +26,7 @@ export default function SourceImagePreview({ src, filename, box }: {
         setLoadError(false);
         setSize(undefined);
         setOpen(true);
-      }}>{t("Open full-size image", "開啟原圖")}</button>
+      }}>{t("Open full-size image", "放大檢視")}</button>
       <dialog ref={dialog} className="source-preview-dialog" aria-labelledby="source-preview-title" onClose={() => {
         setOpen(false);
         trigger.current?.focus();
@@ -46,7 +46,7 @@ export default function SourceImagePreview({ src, filename, box }: {
             </div>
           </header>
           <div className={`source-preview-viewport${actualSize ? " source-preview-actual" : ""}`} ref={viewport}
-            tabIndex={actualSize ? 0 : -1} role="region" aria-label={t("Full-size image viewport", "原圖檢視區")}>
+            tabIndex={actualSize ? 0 : -1} role="region" aria-label={t("Full-size image viewport", "放大檢視區")}>
             {loadError ? <p role="alert">{t("The source image could not be loaded. Check that it is still available on this device.", "無法載入來源影像。請確認本機檔案仍可讀取。")}</p> : (
               <div className="source-preview-art">
                 <img src={src} alt={filename} onError={() => setLoadError(true)} onLoad={(event) => {

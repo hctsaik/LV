@@ -119,6 +119,7 @@ export default function SelectionGallery({ runId, unit, records, selectedIndex, 
 }) {
   const { t } = useUiLanguage();
   const hasSelection = selectedCount > 0;
+  const objectMode = unit === "object";
   const sorts: Record<GallerySort, string> = {
     spatial: t("Spatial order", "空間順序"), outlier: t("Outlier score", "離群度"),
     disagreement: t("Label disagreement", "標籤分歧"), filename: t("Filename", "檔名"),
@@ -127,11 +128,11 @@ export default function SelectionGallery({ runId, unit, records, selectedIndex, 
   const rankDescription = defaultMetric === "disagreement"
     ? t("Disagreement measures nearby label differences.", "分歧度反映鄰近樣本的標籤差異。")
     : t("Outlier scores measure distance from nearby records.", "離群度反映樣本與鄰近資料的距離。");
-  const selectedLabel = t("Selected image thumbnails", "選取影像縮圖");
+  const selectedLabel = objectMode ? t("Selected object thumbnails", "選取物件縮圖") : t("Selected image thumbnails", "選取影像縮圖");
   const rankedLabel = t("Default ranked thumbnails", "預設排序縮圖");
   return <section className="selection-gallery visualize-thumbnail-gallery" data-testid={hasSelection ? "selection-gallery" : "default-ranking-gallery"} aria-label={hasSelection ? selectedLabel : rankedLabel}>
     <div className="selection-gallery-heading">
-      <strong>{hasSelection ? t("Selected images", "已選取影像") : rankedLabel}</strong>{hasSelection && <span>{selectedCount}</span>}
+      <strong>{hasSelection ? (objectMode ? t("Selected objects", "已選取物件") : t("Selected images", "已選取影像")) : rankedLabel}</strong>{hasSelection && <span>{selectedCount}</span>}
       <label>{hasSelection ? t("Sort selected images", "選取影像排序") : t("Sort image thumbnails", "影像縮圖排序")}
         <select value={sort} onChange={(event) => setSort(event.target.value as GallerySort)}>
           {Object.entries(sorts).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
@@ -158,10 +159,11 @@ export default function SelectionGallery({ runId, unit, records, selectedIndex, 
     {indices.length > 0 ? <div className="selection-gallery-items">
       {indices.map((index) => {
         const record = records[index];
+        const object = record.obj_index == null ? "" : t(` · Object ${record.obj_index + 1}`, `・物件 ${record.obj_index + 1}`);
         return <button type="button" key={index} data-testid={hasSelection ? "selection-thumbnail" : "default-ranking-thumbnail"} data-index={index}
-          aria-label={t(`Open ${record.filename}`, `開啟 ${record.filename}`)} aria-pressed={selectedIndex === index} onClick={() => onOpen(index)}>
-          <img src={`/api/v1/runs/${encodeURIComponent(runId)}/images/${index}/${unit === "object" ? "crop" : "thumbnail"}`} alt="" loading="lazy" />
-          <span title={`${record.label} ｜ ${record.filename}`}>{record.label} ｜ {record.filename}</span>
+          aria-label={t(`Open ${record.filename}`, `開啟 ${record.filename}`) + object} aria-pressed={selectedIndex === index} onClick={() => onOpen(index)}>
+          <img src={`/api/v1/runs/${encodeURIComponent(runId)}/images/${index}/${objectMode ? "crop" : "thumbnail"}`} alt="" loading="lazy" />
+          <span title={`${record.label} ｜ ${record.filename}${object}`}>{record.label}{object} ｜ {record.filename}</span>
         </button>;
       })}
     </div> : hasSelection && <p className="selection-gallery-status">{t("The current split has no selected records.", "目前的資料分割沒有已選取項目。")}</p>}

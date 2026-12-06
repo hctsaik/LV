@@ -26,7 +26,9 @@ function objectDescription(point: EmbeddingPoint) {
 export default function ScatterPlot3D({
   points,
   selectedIndices,
+  inspectedIndex,
   onToggleSelection,
+  onPointerSelect,
   candidatePoints = [],
   selectedCandidateIndices = [],
   onToggleCandidateSelection,
@@ -41,7 +43,9 @@ export default function ScatterPlot3D({
 }: {
   points: EmbeddingPoint[];
   selectedIndices: number[];
+  inspectedIndex?: number | null;
   onToggleSelection: (index: number) => void;
+  onPointerSelect?: (index: number, additive: boolean) => void;
   candidatePoints?: CoverageCandidatePoint[];
   selectedCandidateIndices?: number[];
   onToggleCandidateSelection?: (index: number) => void;
@@ -141,14 +145,17 @@ export default function ScatterPlot3D({
       showlegend: false,
     });
   }
-  if (visualizeClassColors && selectedIndices.length) {
-    const highlighted = points.filter((point) => selected.has(point.index));
+  const highlighted = visualizeClassColors && (selected.size || inspectedIndex != null)
+    ? points.filter((point) => selected.has(point.index) || point.index === inspectedIndex)
+    : [];
+  if (highlighted.length) {
     data.push({
       type: "scatter3d",
       mode: "markers",
       x: highlighted.map((point) => point.x),
       y: highlighted.map((point) => point.y),
       z: highlighted.map((point) => point.z),
+      customdata: highlighted.map((point) => [point.index]),
       marker: { symbol: "circle-open", size: 12, color: "#222222" },
       hoverinfo: "skip",
       showlegend: false,
@@ -210,7 +217,8 @@ export default function ScatterPlot3D({
     const custom = point?.customdata;
     if (!Array.isArray(custom)) return;
     const index = Number(custom[0]);
-    if (point.curveNumber === 1) onToggleCandidateSelection?.(index);
+    if (candidatePoints.length && point.curveNumber === 1) onToggleCandidateSelection?.(index);
+    else if (onPointerSelect) onPointerSelect(index, event.event?.shiftKey ?? false);
     else onToggleSelection(index);
   }
 
