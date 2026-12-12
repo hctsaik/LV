@@ -104,3 +104,53 @@ def cohort_summary(records):
             "unmeasured_targets": len(records) - len(measured),
             "evidence_ids": sorted({r["evidence_id"] for r in eligible}),
             "scope": "Groups are human-declared; repeated boxes/runs are not independent images. Different execution protocols are not pooled. No population efficacy claim."}
+def compare_effort(records):
+    """Compare only uniquely matched, completed measurements with independent review."""
+    grouped, excluded = defaultdict(list), []
+    required = ("study_id", "pair_id", "case_group", "reviewer", "quality_reviewer")
+    numeric = ("active_minutes", "waiting_minutes", "setup_minutes", "quality_errors", "unsupported_claims", "repeated_inputs", "wrong_target_rework", "evidence_returns")
+    for index, record in enumerate(records):
+        why = None
+        if record.get("withdrawn"):
+            why = "measurement withdrawn with audit history retained"
+        elif record.get("schema_version") != 2 or any(not str(record.get(k) or "").strip() for k in required):
+            why = "missing study, pairing or reviewer metadata"
+        elif record.get("condition") not in ("原有流程", "LV 查案流程") or record.get("completed") is not True or record.get("quality_reviewed") is not True:
+            why = "incomplete workflow or quality review"
+        elif str(record["quality_reviewer"]).strip().casefold() == str(record["reviewer"]).strip().casefold():
+            why = "quality review is not independent"
+        elif isinstance(record.get("order"), bool) or record.get("order") not in (1, 2):
+            why = "missing workflow order"
+        else:
+            for key in numeric:
+                value = record.get(key)
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                    why = "invalid or missing measurement"
+                    break
+                if key not in ("active_minutes", "waiting_minutes", "setup_minutes") and value != int(value):
+                    why = "error counts must be integers"
+                    break
+        if why:
+            excluded.append({"index": index, "reason": why})
+            continue
+        key = tuple(str(record[k]).strip() for k in ("study_id", "pair_id", "case_group", "reviewer"))
+        grouped[key].append((index, record))
+    pairs = []
+    for key, entries in grouped.items():
+        baseline = [r for _, r in entries if r["condition"] == "原有流程"]
+        lv = [r for _, r in entries if r["condition"] == "LV 查案流程"]
+        if len(baseline) != 1 or len(lv) != 1 or baseline[0]["order"] == lv[0]["order"]:
+            excluded.extend({"index": i, "reason": "unmatched, duplicate or ambiguous workflow order"} for i, _ in entries)
+            continue
+        a, b = baseline[0], lv[0]
+        pairs.append({"study_id": key[0], "pair_id": key[1], "case_group": key[2], "reviewer": key[3],
+                      "lv_order": b["order"], "active_minutes_difference": a["active_minutes"] - b["active_minutes"],
+                      "waiting_minutes_difference": a["waiting_minutes"] - b["waiting_minutes"],
+                      "baseline": {k: a[k] for k in numeric}, "lv": {k: b[k] for k in numeric},
+                      "quality_not_worse": all(b[k] <= a[k] for k in ("quality_errors", "unsupported_claims", "wrong_target_rework", "evidence_returns"))})
+    return {"schema_version": 1, "status": "observed" if pairs else "insufficient_data", "pairs": pairs,
+            "matched_pairs": len(pairs), "excluded": excluded,
+            "mean_active_minutes_difference": sum(r["active_minutes_difference"] for r in pairs) / len(pairs) if pairs else None,
+            "quality_not_worse_pairs": sum(r["quality_not_worse"] for r in pairs),
+            "order_balanced": bool(pairs) and {r["lv_order"] for r in pairs} == {1, 2},
+            "scope": "Observed matched-case time differences only. Setup, active time, waiting, quality and order are separate; no unmeasured effort-savings claim."}

@@ -143,6 +143,7 @@ def test_anomaly_bank_build_save_and_fresh_worker_load(monkeypatch, tmp_path: Pa
         saved = first_worker.post(f"/api/v1/anomaly/models/{model_id}/save")
         assert saved.status_code == 200, saved.text
         assert saved.json()["model"]["saved"] is True
+        assert saved.json()["model"]["default_model_location"].endswith("/anomaly_model")
         model_dir = tmp_path / "cache" / "react_anomaly_models" / model_id
         assert {"bank.npz", "projection.npz", "fewshot.json", "meta.json", "manifest.json"} <= {
             path.name for path in model_dir.iterdir()
@@ -157,6 +158,10 @@ def test_anomaly_bank_build_save_and_fresh_worker_load(monkeypatch, tmp_path: Pa
         assert loaded.status_code == 200, loaded.text
         assert loaded.json()["model"]["source"] == "loaded"
         assert loaded.json()["model"]["meta"] == built["meta"]
+        by_dataset = reopened_worker.post("/api/v1/anomaly/models/load", json={"training_folder": str(train)})
+        assert by_dataset.status_code == 200, by_dataset.text
+        assert by_dataset.json()["model"]["model_id"] == model_id
+        assert str(train) not in by_dataset.text
         assert reopened_worker.get("/api/v1/anomaly/models").json()["items"][0]["active"] is True
 
     (model_dir / "bank.npz").unlink()

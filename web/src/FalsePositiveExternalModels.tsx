@@ -1,6 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   api,
+  guardInvestigationWorkspace,
+  investigationWorkspaceId,
+  type ExternalModelTrialPublication,
+  type ExternalModelWeightAttachment,
   type ExternalYoloHead,
   type ExternalYoloInspection,
   type ExternalYoloRuntimeId,
@@ -10,11 +14,20 @@ import {
   type FalsePositiveExternalRun,
   type FalsePositiveSource,
 } from "./api";
+import ExternalModelImagePreview from "./ExternalModelImagePreview";
+import FalsePositiveModelTrial from "./FalsePositiveModelTrial";
+type DetectorModelSelection = { id: string; revision?: number };
 
 type Props = {
-  caseData: FalsePositiveCase;
-  selectedSourceId: string;
-  onCaseUpdated: (next: FalsePositiveCase) => void;
+  active?: boolean;
+  caseData?: FalsePositiveCase;
+  cases?: FalsePositiveCase[];
+  workspaceBackup?: ReactNode;
+  openRunId?: string;
+  preferredModel?: DetectorModelSelection;
+  onTrialPublished?: (next: ExternalModelTrialPublication) => void;
+  selectedSourceId?: string;
+  onCaseUpdated?: (next: FalsePositiveCase) => void;
   onOpenDetectorDiagnostics?: (target: { regionId: string; sourceId: string }) => void;
 };
 
@@ -135,14 +148,74 @@ function parityLabel(run: FalsePositiveExternalRun) {
   return "歷史 parity 不可用";
 }
 
-function detectionStyle(box: [number, number, number, number]) {
-  return {
-    left: `${box[0] * 100}%`, top: `${box[1] * 100}%`,
-    width: `${(box[2] - box[0]) * 100}%`, height: `${(box[3] - box[1]) * 100}%`,
-  };
+const noSources: FalsePositiveSource[] = [];
+const noRuns: FalsePositiveExternalRun[] = [];
+const noCases: FalsePositiveCase[] = [];
+
+function ExternalModelMissingWeights({ profileId, revision }: { profileId: string; revision: number }) {
+  const [weights, setWeights] = useState<ExternalModelWeightAttachment[]>([]);
+  const [files, setFiles] = useState<Partial<Record<ExternalModelWeightAttachment["role"], File>>>({});
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void api.externalModelWeightStatus(profileId, revision, controller.signal)
+      .then(({ items }) => { if (!controller.signal.aborted) setWeights(items); })
+      .catch((reason: unknown) => { if (!controller.signal.aborted) setError(errorMessage(reason)); });
+    return () => controller.abort();
+  }, [profileId, revision]);
+
+  async function attach(target: ExternalModelWeightAttachment) {
+    const file = files[target.role];
+    if (!file) return;
+    setPending(true);
+    setError("");
+    setNotice("");
+    try {
+      const checkWorkspace = guardInvestigationWorkspace();
+      const { items } = await api.reattachExternalModelWeight(profileId, revision, target, file);
+      checkWorkspace();
+      setWeights(items);
+      setNotice(`已驗證並補回「${target.asset.name}」至設定 v${revision}。`);
+    } catch (reason) {
+      setError(errorMessage(reason));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  const missing = weights.filter((weight) => !weight.available);
+  if (!missing.length && !notice && !error) return null;
+  return <section aria-label="補回原始模型權重" data-testid="fp-model-missing-weights">
+    {missing.length > 0 && <>
+      <h4>補回原始模型權重</h4>
+      <p>選擇原始檔案。檔案的 SHA-256 相符後，即可恢復設定 v{revision} 使用的權重。</p>
+      {missing.map((weight) => {
+        const label = weight.role === "deployment" ? "部署模型" : "Grad-CAM 模型";
+        return <form key={weight.role} className="fp-ext-profile-form" onSubmit={(event) => { event.preventDefault(); void attach(weight); }}>
+          <label>{label} · {weight.asset.name}
+            <input type="file" aria-label={`${label}原始權重`} data-testid={`fp-model-weight-${weight.role}`} accept={`.${weight.asset.format}`}
+              disabled={pending} onChange={(event) => {
+                const file = event.currentTarget.files?.[0];
+                setFiles((current) => ({ ...current, [weight.role]: file }));
+              }} />
+            <small title={weight.asset.sha256}>SHA-256 {shortHash(weight.asset.sha256)}</small>
+          </label>
+          <button className="secondary-action" type="submit" disabled={pending || !files[weight.role]}
+            data-testid={`fp-restore-model-weight-${weight.role}`}>{pending ? "正在驗證…" : `驗證並補回${label}`}</button>
+        </form>;
+      })}
+    </>}
+    {error && <p className="alert alert-error" role="alert">{error}</p>}
+    {notice && <p className="alert alert-info" role="status">{notice}</p>}
+  </section>;
 }
 
-export default function FalsePositiveExternalModels({ caseData, selectedSourceId, onCaseUpdated, onOpenDetectorDiagnostics }: Props) {
+export default function FalsePositiveExternalModels({ active = true, caseData, cases = noCases,
+  workspaceBackup, openRunId, preferredModel, onTrialPublished, selectedSourceId = "", onCaseUpdated, onOpenDetectorDiagnostics }: Props) {
+  const [includeArchived, setIncludeArchived] = useState(false);
   const [profiles, setProfiles] = useState<FalsePositiveExternalProfile[]>([]);
   const [selectedProfileId, setSelectedProfileId] = useState("");
   const [runRevision, setRunRevision] = useState(0);
@@ -150,6 +223,8 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
   const [sourceId, setSourceId] = useState(selectedSourceId);
   const [profileName, setProfileName] = useState("外部模型");
   const [modelVersion, setModelVersion] = useState("");
+  const [stationName, setStationName] = useState("");
+  const [machineRules, setMachineRules] = useState("");
   const [format, setFormat] = useState<OutputFormat>("classification");
   const [classNames, setClassNames] = useState("good, crack");
   const [normalClasses, setNormalClasses] = useState("good");
@@ -180,6 +255,8 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
   const gradientFileRef = useRef<HTMLInputElement>(null);
   const referenceFileRef = useRef<HTMLInputElement>(null);
 
+  const preferredProfileId = preferredModel?.id;
+  const preferredRevision = preferredModel?.revision;
   const selectedProfile = profiles.find((profile) => profile.id === selectedProfileId) || null;
   const runProfile = !selectedProfile || !runRevision || runRevision === selectedProfile.revision ? selectedProfile
     : historicalProfile?.id === selectedProfile.id && historicalProfile.revision === runRevision ? historicalProfile : null;
@@ -189,32 +266,40 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
   const checkpointRole = deploymentIsCheckpoint ? "deployment" : "gradient";
   const storedCheckpoint = deploymentIsCheckpoint ? selectedProfile?.asset : selectedProfile?.gradient_asset;
   const checkpointAvailable = Boolean(hasCheckpoint || gradientFile || storedCheckpoint?.format === "pt");
-  const selectedSource = caseData.sources.find((source) => source.id === sourceId) || null;
+  const sources = caseData?.sources ?? noSources;
+  const runs = caseData?.external_runs ?? noRuns;
+  const selectedSource = sources.find((source) => source.id === sourceId) || null;
   const activeRun = useMemo(
-    () => caseData.external_runs.find((run) => run.id === selectedRunId)
-      || caseData.external_runs[caseData.external_runs.length - 1]
-      || null,
-    [caseData.external_runs, selectedRunId],
+    () => runs.find((run) => run.id === selectedRunId) || runs[runs.length - 1] || null,
+    [runs, selectedRunId],
   );
   const activeRunSource = activeRun
-    ? caseData.sources.find((source) => source.id === activeRun.source_id) || null
+    ? sources.find((source) => source.id === activeRun.source_id) || null
     : null;
 
   useEffect(() => {
-    setSourceId(selectedSourceId || caseData.sources[0]?.id || "");
-  }, [caseData.id, caseData.sources, selectedSourceId]);
+    if (openRunId) setSelectedRunId(openRunId);
+  }, [openRunId]);
 
   useEffect(() => {
+    setSourceId(selectedSourceId || sources[0]?.id || "");
+  }, [caseData?.id, sources, selectedSourceId]);
+
+  useEffect(() => {
+    if (!active) return;
     let current = true;
-    void api.externalModelProfiles()
+    void api.externalModelProfiles(includeArchived)
       .then(({ items }) => {
         if (!current) return;
         setProfiles(items);
-        if (!selectedProfileId && items[0]) {
-          setSelectedProfileId(items[0].id);
-          const defaults = applyProfile(items[0]);
+        const defaultProfile = preferredProfileId ? items.find(({ id }) => id === preferredProfileId) : items[0];
+        if (!items.some(({ id }) => id === selectedProfileId) && defaultProfile) {
+          setSelectedProfileId(defaultProfile.id);
+          const defaults = applyProfile(defaultProfile);
           setProfileName(defaults.name);
           setModelVersion(defaults.modelVersion);
+          setStationName(defaultProfile.metadata?.station_name ?? "");
+          setMachineRules(defaultProfile.metadata?.machine_rules ?? "");
           setFormat(defaults.format);
           setClassNames(defaults.classNames);
           setNormalClasses(defaults.normalClasses);
@@ -227,7 +312,7 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
       })
       .catch((reason: unknown) => { if (current) setError(errorMessage(reason)); });
     return () => { current = false; };
-  }, [caseData.id]);
+  }, [active, caseData?.id, includeArchived, preferredProfileId]);
 
   useEffect(() => {
     if (!checkpointAvailable) return;
@@ -238,7 +323,10 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
     return () => { active = false; };
   }, [checkpointAvailable]);
 
-  useEffect(() => setRunRevision(selectedProfile?.revision || 0), [selectedProfileId, selectedProfile?.revision]);
+  useEffect(() => {
+    const requestedRevision = selectedProfileId === preferredProfileId ? preferredRevision : undefined;
+    setRunRevision(requestedRevision ?? selectedProfile?.revision ?? 0);
+  }, [selectedProfileId, selectedProfile?.revision, preferredProfileId, preferredRevision]);
 
   useEffect(() => {
     if (!selectedProfileId || !runRevision || runRevision === selectedProfile?.revision) return;
@@ -250,10 +338,10 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
   }, [selectedProfileId, selectedProfile?.revision, runRevision]);
 
   useEffect(() => {
-    if (caseData.external_runs.length && !caseData.external_runs.some((run) => run.id === selectedRunId)) {
-      setSelectedRunId(caseData.external_runs[caseData.external_runs.length - 1].id);
+    if (runs.length && !runs.some((run) => run.id === selectedRunId)) {
+      setSelectedRunId(runs[runs.length - 1].id);
     }
-  }, [caseData.external_runs, selectedRunId]);
+  }, [runs, selectedRunId]);
 
   function selectProfile(profileId: string) {
     setSelectedProfileId(profileId);
@@ -264,7 +352,9 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
     setTrustedCheckpoint(false);
     setCheckpointDraft(null);
     const profile = profiles.find((item) => item.id === profileId);
-    if (!profile) return;
+    if (!profile) { setStationName(""); setMachineRules(""); return; }
+    setStationName(profile.metadata?.station_name ?? "");
+    setMachineRules(profile.metadata?.machine_rules ?? "");
     const defaults = applyProfile(profile);
     setProfileName(defaults.name);
     setModelVersion(defaults.modelVersion);
@@ -284,9 +374,11 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
     setError("");
     setNotice("");
     try {
+      const checkWorkspace = guardInvestigationWorkspace();
       const file = deploymentIsCheckpoint ? modelFile : gradientFile;
       const asset = file ? await api.uploadExternalModelAsset(file) : storedCheckpoint;
       if (!asset || asset.format !== "pt") throw new Error("請先選擇要檢查的 .pt 檔案。");
+      checkWorkspace();
       const { inspection } = await api.inspectExternalModelAsset(asset.sha256, {
         runtime_id: runtimeId, trusted: true, head_path: headPath || undefined,
       });
@@ -312,9 +404,9 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
     setError("");
     setNotice("");
     try {
+      const checkWorkspace = guardInvestigationWorkspace();
       const baseConfig = modelConfig({ modelVersion, format, classNames, normalClasses, width, height, resize, threshold, advanced });
       const file = modelFile;
-      if (selectedProfile?.legacy) throw new Error("舊版設定為唯讀；請選擇「建立新模型」並重新匯入。");
       if (!selectedProfile && !file) throw new Error("請先選擇 ONNX 或 YOLO 模型檔案。");
       const deployment = checkpointDraft?.role === "deployment" ? checkpointDraft : null;
       const gradient = checkpointDraft?.role === "gradient" ? checkpointDraft : null;
@@ -324,6 +416,7 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
       }
       const config = deploymentIsCheckpoint && inspection ? checkpointConfig(baseConfig, inspection) : baseConfig;
       const asset = deployment?.asset ?? (file ? await api.uploadExternalModelAsset(file) : null);
+      checkWorkspace();
       const pairing = gradient ? {
         gradient_asset_sha256: gradient.asset.sha256,
         gradient_config: checkpointConfig({ ...baseConfig, input_name: "", output_name: "", score_activation: "none", coordinates: "pixels" }, gradient.inspection),
@@ -332,12 +425,14 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
         ? await api.reviseExternalModelProfile(selectedProfile.id, {
           expected_revision: selectedProfile.revision,
           name: profileName,
+          metadata: { station_name: stationName, machine_rules: machineRules },
           asset_sha256: asset?.sha256,
           config,
           ...pairing,
         })
         : await api.createExternalModelProfile({
           name: profileName,
+          metadata: { station_name: stationName, machine_rules: machineRules },
           asset_sha256: asset!.sha256,
           config,
           ...pairing,
@@ -359,7 +454,7 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
 
   async function runModel(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!runProfile || !selectedSource || runCheckpointNeedsInspection) {
+    if (!caseData || !runProfile || !selectedSource || runCheckpointNeedsInspection) {
       setError("請先選擇模型設定與案件影像來源。");
       return;
     }
@@ -384,7 +479,7 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
         score_atol: Number(scoreTolerance),
         box_atol: Number(boxTolerance),
       });
-      onCaseUpdated(response.case);
+      onCaseUpdated?.(response.case);
       setSelectedRunId(response.run.id);
       setNotice("推論及完整輸出比對已保存為案件證據；結果不會自動寫成區域標籤。");
     } catch (reason) {
@@ -395,7 +490,7 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
   }
 
   async function openDetectorTarget(outputIndex: number, className: string) {
-    if (!activeRun || !onOpenDetectorDiagnostics) return;
+    if (!caseData || !activeRun || !onOpenDetectorDiagnostics) return;
     setBusy(true);
     setError("");
     setNotice("");
@@ -405,7 +500,7 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
       });
       const region = linked.case.items.find((item) => item.id === linked.item_id);
       if (!region) throw new Error("找不到已連結的偵測區域，請重新載入案件。");
-      onCaseUpdated(linked.case);
+      onCaseUpdated?.(linked.case);
       onOpenDetectorDiagnostics({ regionId: region.id, sourceId: region.source_id });
     } catch (reason) {
       setError(errorMessage(reason));
@@ -415,7 +510,7 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
   }
 
   async function exportRun(formatValue: "json" | "zip") {
-    if (!activeRun) return;
+    if (!caseData || !activeRun) return;
     setBusy(true);
     setError("");
     try {
@@ -430,27 +525,85 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
     }
   }
 
+  async function updateProfileAvailability(archived: boolean) {
+    if (!selectedProfile) return;
+    setBusy(true);
+    setError("");
+    try {
+      const profile = await api.updateExternalModelLibrary(selectedProfile.id, {
+        expected_revision: selectedProfile.latest_revision, archived, name: profileName,
+      });
+      if (archived && !includeArchived) {
+        setProfiles((current) => current.filter(({ id }) => id !== profile.id));
+        selectProfile("");
+      } else {
+        setProfiles((current) => current.map((item) => item.id === profile.id ? profile : item));
+      }
+      setNotice(archived ? "模型已封存，原有案件仍可讀取歷史版本。" : "模型名稱與可用狀態已保存。");
+    } catch (reason) {
+      setError(errorMessage(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const profileConfig = selectedProfile?.config;
   const profileConfigForForm = selectedProfile && profileName === selectedProfile.name
     && modelVersion === String(profileConfig?.model_version || "");
 
   return (
-    <section className="fp-card fp-external-card" aria-labelledby="fp-external-title" data-testid="fp-external-models">
+    <section className="fp-card fp-external-card" aria-labelledby={caseData ? "fp-external-title" : "fp-model-library-title"} data-testid={caseData ? "fp-external-models" : "fp-model-library"}>
       <div className="fp-card-heading">
-        <div><h3 id="fp-external-title">外部模型推論與歷史比對</h3></div>
-        <span>{caseData.external_runs.length} 筆推論紀錄</span>
+        {caseData
+          ? <><h3 id="fp-external-title">外部模型推論與歷史比對</h3><span>{runs.length} 筆推論紀錄</span></>
+          : <h2 id="fp-model-library-title">我的模型</h2>}
       </div>
-      <p className="fp-boundary-note">支援單檔 ONNX 與已核對的 YOLO checkpoint。截圖可做本次推論，但不能證明當時部署結果已重現。</p>
+      <p className="fp-boundary-note">{caseData
+        ? "支援單檔 ONNX 與已核對的 YOLO checkpoint。截圖可做本次推論，但不能證明當時部署結果已重現。"
+        : "上傳一次、跨案件選用。部署模型與對應的 Grad-CAM 模型保留各自身分。"}</p>
       {error && <div className="alert alert-error" role="alert" data-testid="fp-external-error">{error}</div>}
       {notice && <div className="alert alert-info" role="status" data-testid="fp-external-notice">{notice}</div>}
 
-      <form className="fp-ext-profile-form" onSubmit={(event) => void saveProfile(event)}>
-        <h4>模型設定</h4>
+      {!caseData && <>
+        {workspaceBackup}
+        <label><input type="checkbox" checked={includeArchived} disabled={busy}
+          onChange={(event) => setIncludeArchived(event.target.checked)} /> 顯示已封存模型</label>
+        <label>選擇模型
+          <select aria-label="已保存外部模型設定" value={selectedProfileId} disabled={busy} onChange={(event) => selectProfile(event.target.value)}>
+            <option value="">建立新模型</option>
+            {profiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.name} · v{profile.revision}{profile.archived ? " · 已封存" : ""}</option>)}
+          </select>
+        </label>
+        {selectedProfile && <details>
+          <summary>管理模型</summary>
+          <p>設定版本 v{selectedProfile.latest_revision} · {selectedProfile.asset.name} · SHA-256 {shortHash(selectedProfile.asset.sha256)}</p>
+          <label>顯示名稱
+            <input value={profileName} maxLength={240} disabled={busy || selectedProfile.archived}
+              onChange={(event) => setProfileName(event.target.value)} />
+          </label>
+          <div className="fp-ext-downloads">
+            {!selectedProfile.archived && <button type="button" className="fp-secondary-button" disabled={busy || !profileName.trim()}
+              onClick={() => void updateProfileAvailability(false)}>儲存名稱</button>}
+            <button type="button" className="fp-secondary-button" disabled={busy}
+              onClick={() => void updateProfileAvailability(!selectedProfile.archived)}>{selectedProfile.archived ? "恢復模型" : "封存模型"}</button>
+          </div>
+        </details>}
+        {!selectedProfile?.archived && <details
+          open={!selectedProfileId || selectedProfileId === preferredProfileId || undefined}>
+          <summary>{selectedProfileId ? "修改現場設定（建立新版本）" : "匯入／補入模型"}</summary>
+          <form className="fp-ext-profile-form" onSubmit={(event) => void saveProfile(event)}>
         <label>設定名稱
           <input aria-label="外部模型設定名稱" value={profileName} maxLength={240} disabled={busy} onChange={(event) => setProfileName(event.target.value)} />
         </label>
         <label>保存的模型版本名稱
           <input aria-label="保存的模型版本名稱" value={modelVersion} maxLength={240} disabled={busy} onChange={(event) => setModelVersion(event.target.value)} />
+        </label>
+        <label>產線／站點名稱
+          <input value={stationName} maxLength={240} disabled={busy} onChange={(event) => setStationName(event.target.value)} />
+        </label>
+        <label className="fp-ext-wide">機台後續判定規則（不知道可留空）
+          <textarea value={machineRules} maxLength={4000} disabled={busy} onChange={(event) => setMachineRules(event.target.value)} />
+          <small>此欄為使用者提供、尚未驗證的現場描述。</small>
         </label>
         <label>部署模型檔（ONNX 或 YOLO .pt）
           <input ref={modelFileRef} aria-label="ONNX 模型檔" type="file" accept=".onnx,.pt,application/onnx" disabled={busy}
@@ -536,13 +689,7 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
           <small>可設定 RGB/BGR、NCHW/NHWC、scale/mean/std、score activation、座標單位、NMS、max detections 與 input/output 名稱。不得填本機模型路徑。</small>
         </label>
         <div className="fp-ext-profile-picker">
-          <label>已保存模型設定
-            <select aria-label="已保存外部模型設定" value={selectedProfileId} disabled={busy} onChange={(event) => selectProfile(event.target.value)}>
-              <option value="">建立新模型</option>
-              {profiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.name} · v{profile.revision} · {shortHash(profile.asset.sha256)}</option>)}
-            </select>
-          </label>
-          <button type="submit" className="run-button" data-testid="fp-save-external-profile" disabled={busy || Boolean(selectedProfile?.legacy)}>
+          <button type="submit" className="run-button" data-testid="fp-save-external-profile" disabled={busy}>
             {busy ? "正在保存…" : selectedProfile ? "保存新設定版本" : "匯入並保存模型設定"}
           </button>
         </div>
@@ -551,13 +698,34 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
           <span>模型 SHA-256 {shortHash(selectedProfile.asset.sha256)}</span>
           {selectedProfile.inspection && <span>YOLO {selectedProfile.inspection.runtime_release} · {selectedProfile.inspection.head_path}</span>}
           {selectedProfile.gradient_asset && <span>Grad-CAM · {selectedProfile.gradient_asset.name} · {shortHash(selectedProfile.gradient_asset.sha256)}</span>}
-          {selectedProfile.legacy && <span>舊版設定唯讀，可從既有版本重播。</span>}
+          {selectedProfile.legacy && <span>舊版設定會保留；修改設定會建立新版本。</span>}
           {profileConfigForForm && <span>設定修訂會保留舊版，可供日後前後模型對照。</span>}
         </div>}
-      </form>
+          </form>
+        </details>}
+        {selectedProfile && <label>設定版本
+          <select aria-label="設定版本" value={runRevision || selectedProfile.revision} disabled={busy}
+            onChange={(event) => setRunRevision(Number(event.target.value))}>
+            {Array.from({ length: selectedProfile.latest_revision }, (_, index) => selectedProfile.latest_revision - index)
+              .map((revision) => <option key={revision} value={revision}>v{revision}</option>)}
+          </select>
+        </label>}
+        {active && runProfile && <ExternalModelMissingWeights key={`${investigationWorkspaceId()}:${runProfile.id}:${runProfile.revision}`}
+          profileId={runProfile.id} revision={runProfile.revision} />}
+        {selectedProfile && !selectedProfile.archived && onTrialPublished &&
+          <FalsePositiveModelTrial key={selectedProfile.id} active={active} profileId={selectedProfile.id}
+            profile={runProfile} cases={cases} onPublished={onTrialPublished} />}
+      </>}
 
-      <form className="fp-ext-run-form" onSubmit={(event) => void runModel(event)}>
+      {caseData && <form className="fp-ext-run-form" onSubmit={(event) => void runModel(event)}>
         <h4>執行與歷史判定重播</h4>
+        <label>已保存模型設定
+          <select aria-label="已保存外部模型設定" value={selectedProfileId} disabled={busy} onChange={(event) => selectProfile(event.target.value)}>
+            <option value="">請選擇已保存設定</option>
+            {profiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.name} · v{profile.revision}</option>)}
+          </select>
+        </label>
+        {!profiles.length && <p>可在「我的模型」上傳並核對部署模型。</p>}
         {selectedProfile && selectedProfile.latest_revision > 1 && <label>推論設定版本
           <select aria-label="外部模型推論設定版本" value={runRevision || selectedProfile.revision} disabled={busy}
             onChange={(event) => setRunRevision(Number(event.target.value))}>
@@ -593,9 +761,9 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
             {busy ? "正在執行…" : "執行外部模型並比對"}
           </button>
         </div>
-      </form>
+      </form>}
 
-      {caseData.external_runs.length > 0 && <section className="fp-ext-results" data-testid="fp-external-results">
+      {caseData && caseData.external_runs.length > 0 && <section className="fp-ext-results" data-testid="fp-external-results">
         <div className="fp-ext-results-heading">
           <label>外部推論紀錄
             <select aria-label="外部推論紀錄" value={activeRun?.id || ""} disabled={busy} onChange={(event) => setSelectedRunId(event.target.value)}>
@@ -621,21 +789,9 @@ export default function FalsePositiveExternalModels({ caseData, selectedSourceId
             <div><dt>輸出 tensor</dt><dd>{activeRun.output_shape.join(" × ")} · {shortHash(activeRun.output_sha256)}</dd></div>
           </dl>
           {activeRun.parity.status !== "matched" && <p className="fp-ext-boundary">本機新推論不會自我認證為當時部署結果；只有原圖 hash、部署來源聲明、記錄時間、契約及完整輸出相符時才標示相符。</p>}
-          <div className="fp-ext-result-grid">
-            <figure>
-              <div className="fp-ext-image-stage" style={{ aspectRatio: activeRunSource ? `${activeRunSource.size[0]} / ${activeRunSource.size[1]}` : "4 / 3" }}>
-                <img src={api.falsePositiveSourceImageUrl(caseData.id, activeRun.source_id)} alt="外部模型原始輸入" />
-                {activeRun.prediction.detections.map((detection, index) => <span key={`${detection.output_index ?? index}-${index}`} className="fp-ext-detection-box" style={detectionStyle(detection.box)}>
-                  <small>{detection.class} {detection.score.toFixed(3)}</small>
-                </span>)}
-              </div>
-              <figcaption>原始來源上的最終輸出框</figcaption>
-            </figure>
-            <figure>
-              <img className="fp-ext-input-preview" src={api.externalModelInputPreviewUrl(caseData.id, activeRun.id)} alt="送入模型的前處理影像" />
-              <figcaption>實際模型輸入預覽</figcaption>
-            </figure>
-          </div>
+          <ExternalModelImagePreview sourceUrl={api.falsePositiveSourceImageUrl(caseData.id, activeRun.source_id)}
+            inputUrl={api.externalModelInputPreviewUrl(caseData.id, activeRun.id)}
+            size={activeRunSource?.size} detections={activeRun.prediction.detections} />
           {activeRun.prediction.task === "classification" ? <div className="fp-ext-classification" data-testid="fp-external-classification">
             <strong>{activeRun.prediction.class} · {activeRun.prediction.score?.toFixed(5)} · {activeRun.prediction.decision === "abstain" ? "拒判" : activeRun.prediction.alarm ? "警報" : "未警報"}</strong>
             <div>{Object.entries(activeRun.prediction.scores || {}).map(([label, score]) => <span key={label}>{label}: {score.toFixed(5)}</span>)}</div>

@@ -10,6 +10,7 @@ import logging
 import math
 import mimetypes
 import os
+import stat
 import re
 import tempfile
 import threading
@@ -24,7 +25,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from io import BytesIO, StringIO
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Callable, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -35,7 +36,7 @@ from sklearn.decomposition import PCA
 from starlette.background import BackgroundTask
 from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.staticfiles import StaticFiles
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from _utils import (
     available_models,
@@ -60,7 +61,7 @@ from interaction import (
 )
 from curation_store import CurationStore, CurationStoreError, curation_item_id
 from react_visualize_setup import VisualizeSetup, VisualizeSetupStore
-from fp_case_store import FalsePositiveCaseStore, public_case, utc_now as fp_case_utc_now
+from fp_case_store import MAX_IMAGE_BYTES as MAX_CASE_IMAGE_BYTES, FalsePositiveCaseStore, public_case, utc_now as fp_case_utc_now
 from fp_external_models import ExternalModelRegistry, MAX_MODEL_BYTES
 from fp_external_runtime import Runtime as ExternalOnnxRuntime, compare_reference as compare_external_reference
 import react_detector_attribution as detector_attribution
@@ -68,6 +69,7 @@ import react_detector_batch as detector_batch
 import react_detector_heatmap_region as detector_heatmap_region
 import react_case_comparison as case_comparison
 import react_case_evaluation as case_evaluation
+import react_model_trial as model_trial
 import react_case_experiment as case_experiment
 from fp_case_region_revision import case_region_revision_router
 from fp_reference_datasets import ReferenceDatasetRegistry, reference_dataset_router
@@ -147,7 +149,7 @@ from class_similarity_threshold import (
     workload_curve as class_similarity_workload_curve,
 )
 from react_visualize import (
-    JobCancelled, VisualizationInputError, legacy_object_crop_jpeg, legacy_object_crop_name, run_image_visualization,
+    JobCancelled, VisualizationInputError, _verified_source_image, legacy_object_crop_jpeg, legacy_object_crop_name, run_image_visualization,
 )
 from safe_io import is_readable_image, safe_open_image
 from visualize_embeddings import discover_detector_images
@@ -481,6 +483,15 @@ class CreateDiagnosticExplanationRequest(BaseModel):
     display_mode: Literal["signed", "positive"] = "signed"
 
 
+class FalsePositiveSourceInput(BaseModel):
+    source_kind: Literal["original", "screenshot"]
+    source_name: str | None = Field(default=None, min_length=1, max_length=512)
+    source_base64: str | None = Field(default=None, min_length=1, max_length=70_000_000)
+    local_image_path: str | None = Field(default=None, min_length=1, max_length=4096)
+    source_folder: str | None = Field(default=None, min_length=1, max_length=4096)
+    source_folder_grant_id: str | None = Field(default=None, min_length=1, max_length=256)
+
+
 class CreateFalsePositiveCaseRequest(BaseModel):
     source_name: str = Field(min_length=1, max_length=512)
     source_kind: Literal["original", "screenshot"]
@@ -534,6 +545,40 @@ class ImportFalsePositivePredictionsRequest(BaseModel):
     source_id: str = Field(min_length=1, max_length=64)
     filename: str = Field(min_length=1, max_length=512)
     content: str = Field(min_length=1, max_length=2_000_000)
+
+
+class RecordFalsePositiveEffortRequest(BaseModel):
+    expected_revision: int = Field(ge=1)
+    minutes: float = Field(ge=0, le=1_000_000, allow_inf_nan=False)
+    mode: Literal["add", "set"]
+    note: str = Field(default="", max_length=4000)
+
+
+class FalsePositiveEffortMeasurementRequest(BaseModel):
+    expected_revision: int = Field(ge=1)
+    study_id: str = Field(default="", max_length=240)
+    pair_id: str = Field(default="", max_length=240)
+    case_group: str = Field(default="", max_length=240)
+    reviewer: str = Field(default="", max_length=240)
+    quality_reviewer: str = Field(default="", max_length=240)
+    setup_minutes: float = Field(default=0, ge=0, le=1_000_000, allow_inf_nan=False)
+    active_minutes: float = Field(default=0, ge=0, le=1_000_000, allow_inf_nan=False)
+    waiting_minutes: float = Field(default=0, ge=0, le=1_000_000, allow_inf_nan=False)
+    repeated_inputs: int = Field(default=0, ge=0, le=100000)
+    wrong_target_rework: int = Field(default=0, ge=0, le=100000)
+    evidence_returns: int = Field(default=0, ge=0, le=100000)
+    quality_errors: int = Field(default=0, ge=0, le=100000)
+    unsupported_claims: int = Field(default=0, ge=0, le=100000)
+    condition: Literal["原有流程", "LV 查案流程"]
+    order: Literal[1, 2]
+    completed: bool = False
+    quality_reviewed: bool = False
+
+
+class FalsePositiveEffortCorrectionRequest(BaseModel):
+    expected_revision: int = Field(ge=1)
+    withdrawn: bool
+    reason: str = Field(min_length=1, max_length=4000)
 
 
 class ReviewFalsePositiveRegionRequest(BaseModel):
@@ -602,6 +647,7 @@ class ReturnFalsePositiveReviewBatchRequest(BaseModel):
 
 
 class CreateExternalModelProfileRequest(BaseModel):
+    metadata: dict | None = None
     name: str = Field(min_length=1, max_length=240)
     asset_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     config: dict
@@ -857,7 +903,9 @@ class AnomalyPrelabelExportRequest(AnomalyPrelabelRequest):
 
 
 class LoadAnomalyModelRequest(BaseModel):
-    model_id: str = Field(min_length=1, max_length=64)
+    model_id: str | None = Field(default=None, min_length=1, max_length=64)
+    training_folder: str | None = Field(default=None, min_length=1, max_length=4096)
+    folder_grant_id: str | None = Field(default=None, min_length=1, max_length=256)
 
 
 class ImportLegacyBankRequest(BaseModel):
@@ -865,7 +913,14 @@ class ImportLegacyBankRequest(BaseModel):
     folder_grant_id: str | None = Field(default=None, min_length=1, max_length=256)
 
 
+class UpdateExternalModelLibraryRequest(BaseModel):
+    expected_revision: int = Field(ge=1)
+    name: str = Field(min_length=1, max_length=240)
+    archived: bool
+
+
 class ReviseExternalModelProfileRequest(BaseModel):
+    metadata: dict | None = None
     expected_revision: int = Field(ge=1)
     name: str | None = Field(default=None, max_length=240)
     asset_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
@@ -882,6 +937,13 @@ class RunExternalModelRequest(BaseModel):
     reference: dict | None = None
     score_atol: float = Field(default=0.001, ge=0.0, le=0.1)
     box_atol: float = Field(default=0.001, ge=0.0, le=0.1)
+
+
+class CreateExternalModelTrialRequest(BaseModel):
+    profile_revision: int = Field(ge=1)
+    case_id: str | None = Field(default=None, min_length=1, max_length=64)
+    source_id: str | None = Field(default=None, min_length=1, max_length=64)
+    image: FalsePositiveSourceInput | None = None
 
 
 class RunFalsePositiveEvaluationRequest(BaseModel):
@@ -1451,6 +1513,7 @@ def create_app(
     case_search_model_provider: Callable[[], tuple[dict, Callable]] | None = None,
     anomaly_model_builder: Callable | None = None,
     anomaly_scorer: Callable | None = None,
+    _investigation: tuple | None = None,
 ) -> FastAPI:
     catalog = model_catalog or available_models
     has_custom_model_loader = model_loader is not None
@@ -1474,6 +1537,8 @@ def create_app(
             manager = getattr(application.state, "detector_job_manager", None)
             if manager is not None:
                 manager.close()
+            if _investigation is None:
+                workspaces.close()
 
     app = FastAPI(title="VisualLatent Local API", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.worker_instance_id = uuid.uuid4().hex
@@ -1531,15 +1596,27 @@ def create_app(
     # Streamlit keeps this cart only for the current session. The event log is
     # durable for exports during this worker lifetime, but must not be replayed
     # when a new worker starts.
-    app.state.curation_store.clear()
+    if _investigation is None:
+        app.state.curation_store.clear()
     app.state.curation_mode_snapshots = {}
-    app.state.fp_case_store = FalsePositiveCaseStore()
+    from react_investigation_workspace import InvestigationWorkspaces, InvestigationWorkspaceDispatch, investigation_workspace_router
+    app.state.fp_case_store = FalsePositiveCaseStore(_investigation[1] if _investigation else None)
+    workspaces = _investigation[0] if _investigation else InvestigationWorkspaces(app.state.fp_case_store.root)
     app.state.reference_dataset_registry = ReferenceDatasetRegistry(app.state.fp_case_store)
     app.include_router(reference_dataset_router(app.state.reference_dataset_registry))
     app.include_router(reference_evaluation_router(app.state.reference_dataset_registry))
     app.state.external_model_registry = ExternalModelRegistry(app.state.fp_case_store.root)
     app.state.case_search_model_provider = case_search_model_provider
     app.state.fp_case_lock = threading.RLock()
+    app.include_router(investigation_workspace_router(workspaces, app.state.fp_case_store, app.state.fp_case_lock))
+    if _investigation is None:
+        app.add_middleware(
+            InvestigationWorkspaceDispatch,
+            workspaces=workspaces,
+            factory=lambda root: create_app(case_search_model_provider=case_search_model_provider, _investigation=(workspaces, root)),
+        )
+    from react_investigation_reply import reply_router
+    app.include_router(reply_router(app))
     app.include_router(reference_dataset_intake_router(app.state.reference_dataset_registry, app.state.fp_case_lock))
     app.include_router(case_region_revision_router(app.state.fp_case_store, app.state.fp_case_lock))
     app.state.lock = threading.RLock()
@@ -1651,11 +1728,49 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=422, detail="影像內容不是有效的 Base64") from exc
 
+    def read_fp_image(request: FalsePositiveSourceInput) -> tuple[bytes, str]:
+        if request.source_base64 is not None:
+            if not request.source_name or request.local_image_path is not None or request.source_folder is not None or request.source_folder_grant_id is not None:
+                raise ValueError("上傳來源須包含檔名與圖片內容，並且只能選擇一種來源。")
+            return decode_fp_image(request.source_base64), request.source_name
+        if not request.local_image_path or request.source_name is not None:
+            raise ValueError("請上傳圖片，或填寫本機圖片路徑。")
+
+        local_path = request.local_image_path.strip()
+        if os.environ.get("NATIVEAPP_APP_ID", "").strip():
+            if not request.source_folder or not request.source_folder_grant_id:
+                raise _folder_permission_error(403, "FOLDER_GRANT_REQUIRED", "請先在 NativeApp 選擇包含影像的資料夾。")
+            if not local_path or local_path in {".", ".."} or "/" in local_path or "\\" in local_path:
+                raise ValueError("請填寫所選資料夾內的圖片檔名。")
+            root = _resolve_nativeapp_folder_list([request.source_folder], [request.source_folder_grant_id])[0]
+            path = Path(root) / local_path
+        else:
+            if request.source_folder or request.source_folder_grant_id:
+                raise ValueError("本機瀏覽器請直接填寫完整的圖片路徑。")
+            path = Path(local_path).expanduser()
+            if not path.is_absolute():
+                raise ValueError("請填寫完整的本機圖片路徑。")
+
+        try:
+            # A selected NativeApp folder authorizes regular files directly inside it.
+            if request.source_folder and path.is_symlink():
+                raise ValueError("請選擇資料夾內的實際圖片檔案。")
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+            if request.source_folder:
+                flags |= getattr(os, "O_NOFOLLOW", 0)
+            with os.fdopen(os.open(path, flags), "rb") as source:
+                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                    raise ValueError("本機圖片路徑須指向一般檔案。")
+                data = source.read(MAX_CASE_IMAGE_BYTES + 1)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError("無法讀取本機圖片，請確認路徑與讀取權限。") from exc
+        return data, path.name
+
     @app.get("/api/v1/fp-cases")
     def list_fp_cases() -> dict:
         with app.state.fp_case_lock:
             cases = app.state.fp_case_store.list()
-        rows = [public_case(case) for case in cases]
+        rows = [public_case(model_trial.case_with_legacy_runs(case)) for case in cases]
         return {"items": rows, "total": len(rows)}
 
     @app.post("/api/v1/fp-cases", status_code=201)
@@ -1682,7 +1797,40 @@ def create_app(
     @app.get("/api/v1/fp-cases/{case_id}")
     def get_fp_case_route(case_id: str) -> dict:
         with app.state.fp_case_lock:
-            return public_case(get_fp_case(case_id))
+            return public_case(model_trial.case_with_legacy_runs(get_fp_case(case_id)))
+
+    @app.get("/api/v1/fp-cases/{case_id}/effort")
+    def compare_fp_effort(case_id: str) -> dict:
+        from explanation_validation import compare_effort
+        with app.state.fp_case_lock:
+            return compare_effort(get_fp_case(case_id)["effort_measurements"])
+
+    @app.post("/api/v1/fp-cases/{case_id}/effort")
+    def record_fp_effort(case_id: str, request: RecordFalsePositiveEffortRequest) -> dict:
+        with app.state.fp_case_lock:
+            case = get_fp_case(case_id)
+            check_fp_revision(case, request.expected_revision)
+            app.state.fp_case_store.record_effort(case, request.minutes, request.mode, request.note.strip())
+            return save_fp_case(case)
+
+    @app.post("/api/v1/fp-cases/{case_id}/effort/measurements")
+    def record_fp_effort_measurement(case_id: str, request: FalsePositiveEffortMeasurementRequest) -> dict:
+        with app.state.fp_case_lock:
+            case = get_fp_case(case_id)
+            check_fp_revision(case, request.expected_revision)
+            app.state.fp_case_store.record_effort_measurement(case, request.model_dump(exclude={"expected_revision"}))
+            return save_fp_case(case)
+
+    @app.patch("/api/v1/fp-cases/{case_id}/effort/measurements/{index}")
+    def correct_fp_effort_measurement(case_id: str, index: int, request: FalsePositiveEffortCorrectionRequest) -> dict:
+        with app.state.fp_case_lock:
+            case = get_fp_case(case_id)
+            check_fp_revision(case, request.expected_revision)
+            try:
+                app.state.fp_case_store.correct_effort_measurement(case, index, request.withdrawn, request.reason)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            return save_fp_case(case)
 
     @app.patch("/api/v1/fp-cases/{case_id}/reported-context")
     def update_fp_report_context(case_id: str, request: UpdateFalsePositiveReportContextRequest) -> dict:
@@ -2164,9 +2312,7 @@ def create_app(
             return {"case": save_fp_case(staged), "applied": applied,
                     "counts": fp_case_review_counts(staged["candidates"]), "training_ready_images": 0}
 
-    @app.post("/api/v1/external-model-assets", status_code=201)
-    async def upload_external_model_asset(filename: str, request: Request) -> dict:
-        """Store uploaded bytes by content hash, without inspecting checkpoints."""
+    async def stage_external_model_asset(filename: str, request: Request, staging_dir: Path, publish: Callable[[Path], dict]) -> dict:
         format_name = "PyTorch" if filename.lower().endswith(".pt") else "ONNX"
         size_message = f"{format_name} 檔案超過 1 GiB 匯入上限"
         content_length = request.headers.get("content-length")
@@ -2178,10 +2324,9 @@ def create_app(
                 if isinstance(exc, HTTPException):
                     raise
                 raise HTTPException(status_code=400, detail="Content-Length 格式無效") from exc
-        registry = app.state.external_model_registry
         staged = None
         try:
-            fd, staged_name = tempfile.mkstemp(prefix=".upload-", suffix=".tmp", dir=registry.assets)
+            fd, staged_name = tempfile.mkstemp(prefix=".upload-", suffix=".tmp", dir=staging_dir)
             staged = Path(staged_name)
             total = 0
             with os.fdopen(fd, "wb") as stream:
@@ -2192,8 +2337,7 @@ def create_app(
                     stream.write(chunk)
                 stream.flush()
                 os.fsync(stream.fileno())
-            asset = registry.ingest_file(staged, filename)
-            return {key: asset[key] for key in ("sha256", "name", "format", "size", "created_at")}
+            return publish(staged)
         except HTTPException:
             raise
         except ValueError as exc:
@@ -2201,6 +2345,41 @@ def create_app(
         finally:
             if staged is not None:
                 staged.unlink(missing_ok=True)
+
+    @app.post("/api/v1/external-model-assets", status_code=201)
+    async def upload_external_model_asset(filename: str, request: Request) -> dict:
+        """Store uploaded bytes by content hash, without inspecting checkpoints."""
+        registry = app.state.external_model_registry
+        asset = await stage_external_model_asset(filename, request, registry.assets, lambda staged: registry.ingest_file(staged, filename))
+        return {key: asset[key] for key in ("sha256", "name", "format", "size", "created_at")}
+
+    @app.get("/api/v1/external-model-assets/reattach")
+    def external_model_attachment_status(profile_id: str, revision: Annotated[int, Query(ge=1)]) -> dict:
+        try:
+            items = app.state.external_model_registry.attachment_status(profile_id, revision)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"items": items}
+
+    @app.post("/api/v1/external-model-assets/reattach", status_code=201)
+    async def reattach_external_model_asset(
+        request: Request, filename: str, profile_id: str, revision: Annotated[int, Query(ge=1)],
+        role: Literal["deployment", "gradient"], sha256: Annotated[str, Query(pattern=r"^[0-9a-f]{64}$")],
+    ) -> dict:
+        registry = app.state.external_model_registry
+        try:
+            asset, destination = registry.prepare_reattachment(profile_id, revision, role, sha256)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc) if isinstance(exc, ValueError) else "模型資料夾無法寫入") from exc
+
+        def publish(staged: Path) -> dict:
+            try:
+                registry.reattach_file(staged, filename, asset, destination)
+            except OSError as exc:
+                raise HTTPException(status_code=422, detail="無法寫入模型權重。請確認工作區可寫入。") from exc
+            return {"items": registry.attachment_status(profile_id, revision)}
+
+        return await stage_external_model_asset(filename, request, destination.parent, publish)
 
     @app.get("/api/v1/external-model-runtimes")
     def list_external_model_runtimes() -> dict:
@@ -2231,8 +2410,8 @@ def create_app(
         return {"inspection": inspection}
 
     @app.get("/api/v1/external-model-profiles")
-    def list_external_model_profiles() -> dict:
-        return {"items": app.state.external_model_registry.list()}
+    def list_external_model_profiles(include_archived: bool = False) -> dict:
+        return {"items": app.state.external_model_registry.list(include_archived=include_archived)}
 
     @app.get("/api/v1/external-model-profiles/{profile_id}")
     def get_external_model_profile(profile_id: str, revision: int | None = Query(default=None, ge=1)) -> dict:
@@ -2247,6 +2426,7 @@ def create_app(
             profile = app.state.external_model_registry.create(
                 request.name, request.asset_sha256, request.config,
                 gradient_asset_sha256=request.gradient_asset_sha256, gradient_config=request.gradient_config,
+                metadata=request.metadata,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -2266,6 +2446,17 @@ def create_app(
                 config=request.config,
                 gradient_asset_sha256=request.gradient_asset_sha256,
                 gradient_config=request.gradient_config,
+                metadata=request.metadata,
+            )
+        except ValueError as exc:
+            status = 404 if "找不到" in str(exc) else 409 if "另一個視窗" in str(exc) else 422
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+
+    @app.patch("/api/v1/external-model-profiles/{profile_id}/library")
+    def update_external_model_library(profile_id: str, request: UpdateExternalModelLibraryRequest) -> dict:
+        try:
+            return app.state.external_model_registry.update_library(
+                profile_id, request.expected_revision, name=request.name, archived=request.archived,
             )
         except ValueError as exc:
             status = 404 if "找不到" in str(exc) else 409 if "另一個視窗" in str(exc) else 422
@@ -2384,14 +2575,133 @@ def create_app(
              detector_batch.TASK: "react_detector_batch:schedule",
              case_comparison.TASK: "react_case_comparison:work",
              case_evaluation.TASK: "react_case_evaluation:work",
-             case_experiment.TASK: "react_case_experiment:work"},
+             case_experiment.TASK: "react_case_experiment:work",
+             model_trial.TASK: "react_model_trial:work"},
             runtime_selector=lambda task, payload, root: (
-                None if task in {case_comparison.TASK, case_evaluation.TASK, case_experiment.TASK}
+                None if task in {case_comparison.TASK, case_evaluation.TASK, case_experiment.TASK, model_trial.TASK}
                 else detector_batch.runtime_for_task(task, payload, root)
             ),
         )
         app.state.detector_job_manager = manager
         return manager
+
+    trial_path = "/api/v1/external-model-profiles/{profile_id}/trials"
+
+    def trial_job_view(job):
+        payload = job["payload"]
+        publication = job["publication"]
+        return {
+            "id": job["id"], "state": job["state"], "progress": job["progress"], "created_at": job["created_at"],
+            "profile_revision": payload["profile_revision"], "case_id": payload.get("case_id"),
+            "source": public_case(payload["source"]),
+            "published_case_id": publication.get("case_id") if publication["state"] == "published" else None,
+            "error": "試跑未完成，請確認原圖、模型檔與執行環境後重試。" if job["state"] == "failed" else None,
+        }
+
+    def get_trial_job(profile_id, trial_id):
+        store = detector_manager().store
+        try:
+            job = store.get(trial_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail="找不到此模型的試跑紀錄。") from exc
+        if not model_trial.matches_profile(job, profile_id):
+            raise HTTPException(status_code=404, detail="找不到此模型的試跑紀錄。")
+        return store, job
+
+    @app.get(trial_path)
+    def list_model_trials(profile_id: str) -> dict:
+        store = detector_manager().store
+        return {"items": [trial_job_view(job) for job in store.list() if model_trial.matches_profile(job, profile_id)]}
+
+    @app.post(trial_path, status_code=202)
+    def create_model_trial(profile_id: str, request: CreateExternalModelTrialRequest) -> dict:
+        registry = app.state.external_model_registry
+        case_store = app.state.fp_case_store
+        try:
+            if registry.get(profile_id, request.profile_revision).get("archived"):
+                raise ValueError("請先恢復已封存的模型")
+            registry.runtime_config(profile_id, request.profile_revision)
+            if request.case_id and request.source_id and request.image is None:
+                case = get_fp_case(request.case_id)
+                source = next((row for row in case["sources"] if row["id"] == request.source_id), None)
+                if source is None:
+                    raise HTTPException(status_code=404, detail="找不到案件影像來源")
+                case_store.image_path(source)
+            elif not request.case_id and not request.source_id and request.image is not None and request.image.source_kind == "original":
+                data, name = read_fp_image(request.image)
+                source = case_store.ingest(data, name, "original")
+            else:
+                raise ValueError("請選擇一張試跑原圖或既有案件影像。")
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        payload = {"profile_id": profile_id, "profile_revision": request.profile_revision,
+                   "case_id": request.case_id, "source": source}
+        key = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+        job = detector_manager().submit(model_trial.TASK, payload, key, context={"case_id": request.case_id})
+        return trial_job_view(job)
+
+    @app.get(trial_path + "/{trial_id}/result")
+    def get_model_trial_result(profile_id: str, trial_id: str) -> dict:
+        store, job = get_trial_job(profile_id, trial_id)
+        try:
+            return public_case(model_trial.trial_result(store, job))
+        except (KeyError, OSError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail="試跑結果尚未完成或結果檔案缺失。") from exc
+
+    @app.get(trial_path + "/{trial_id}/{artifact_name}.png")
+    def get_model_trial_image(profile_id: str, trial_id: str, artifact_name: str) -> Response:
+        store, job = get_trial_job(profile_id, trial_id)
+        name = artifact_name + ".png"
+        if job["state"] != "succeeded" or name not in model_trial.PREVIEWS:
+            raise HTTPException(status_code=404, detail="找不到試跑影像。")
+        try:
+            data = model_trial.read_preview(store, job, name)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="找不到試跑影像。") from exc
+        except (KeyError, OSError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail="試跑影像缺失或內容已變更。") from exc
+        return Response(data, media_type="image/png", headers={
+            "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+        })
+
+    @app.post(trial_path + "/{trial_id}/cancel")
+    def cancel_model_trial(profile_id: str, trial_id: str) -> dict:
+        store, _job = get_trial_job(profile_id, trial_id)
+        return trial_job_view(store.cancel(trial_id))
+
+    @app.post(trial_path + "/{trial_id}/retry", status_code=202)
+    def retry_model_trial(profile_id: str, trial_id: str) -> dict:
+        store, job = get_trial_job(profile_id, trial_id)
+        try:
+            return trial_job_view(model_trial.retry(store, job, app.state.fp_case_store, app.state.external_model_registry))
+        except (KeyError, OSError, ValueError) as exc:
+            detail = ("無法重試舊版試跑；請確認原始圖片、保存的設定版本及模型權重。"
+                      if job["task"] == model_trial.LEGACY_TASK else "只能重試失敗、已取消或中斷的試跑。")
+            raise HTTPException(status_code=409, detail=detail) from exc
+
+    @app.post(trial_path + "/{trial_id}/publish")
+    def publish_model_trial(profile_id: str, trial_id: str) -> dict:
+        store, job = get_trial_job(profile_id, trial_id)
+        if job["state"] != "succeeded":
+            raise HTTPException(status_code=409, detail="請先等候試跑完成。")
+        with app.state.fp_case_lock:
+            publication = store.get(trial_id)["publication"]
+            try:
+                if publication["state"] == "published":
+                    case = app.state.fp_case_store.load(publication["case_id"])
+                else:
+                    case = model_trial.publish(app.state.fp_case_store, store, job)
+                if job["task"] == model_trial.LEGACY_TASK:
+                    original = model_trial.trial_result(store, job)["run"]
+                    run = next(row for row in case["external_runs"]
+                               if all(row.get(key) == original.get(key) for key in ("id", "source_id", "source_context_id", "contract_id")))
+                else:
+                    run = next(row for row in case["external_runs"] if row.get("trial_job_id") == trial_id)
+            except (KeyError, OSError, StopIteration, ValueError) as exc:
+                raise HTTPException(status_code=409, detail="無法讀取或保存試跑案件；請確認原影像與工作結果完整。") from exc
+            if publication["state"] != "published":
+                store.mark_published(trial_id, case_id=case["id"], evidence_id=run["evidence_id"])
+            return {"case": public_case(model_trial.case_with_legacy_runs(case)), "run_id": run["id"], "source_id": run["source_id"]}
 
     experiment_jobs_path = "/api/v1/fp-cases/{case_id}/experiment-jobs"
     experiments_path = "/api/v1/fp-cases/{case_id}/experiments"
@@ -3162,7 +3472,11 @@ def create_app(
         case_root = (app.state.fp_case_store.root / "external" / case_id).resolve()
         run_root = Path(str(run.get("artifact_dir", ""))).resolve()
         if not run_root.is_relative_to(case_root):
-            raise HTTPException(status_code=409, detail="推論證據位置無效")
+            try:
+                run_root = model_trial.recorded_case_artifacts(app.state.fp_case_store, case, run)
+                run = next(row for row in model_trial.case_with_legacy_runs(case)["external_runs"] if row["id"] == run_id)
+            except (KeyError, OSError, ValueError) as exc:
+                raise HTTPException(status_code=409, detail="推論證據位置無效") from exc
         return case, run, run_root
 
     @app.get("/api/v1/fp-cases/{case_id}/external-runs/{run_id}/input-preview.png")
@@ -3967,12 +4281,13 @@ def create_app(
 
         try:
             workspace = resolve_fewshot_monitor_location(request)
+            public_workspace = (request.workspace_dir or "") if os.environ.get("NATIVEAPP_APP_ID", "").strip() else str(workspace["path"])
             if not (workspace["path"] / "profile.yaml").exists():
-                return {"monitor": None, "workspace_dir": str(workspace["path"])}
+                return {"monitor": None, "workspace_dir": public_workspace}
             profile = load_scoped_fewshot_monitor_profile(workspace)
             return {
                 "monitor": register_fewshot_monitor(workspace, profile["k"]),
-                "workspace_dir": str(workspace["path"]),
+                "workspace_dir": public_workspace,
             }
         except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, yaml.YAMLError) as exc:
             raise HTTPException(status_code=422, detail="無法讀回監看設定，請確認工作區、樣本集及目標資料夾相符") from exc
@@ -4204,6 +4519,7 @@ def create_app(
                 prefer_class_names=job.request.prefer_class_names,
                 label_overrides=label_overrides,
                 object_label_overrides=object_label_overrides,
+                snapshot_object_crops=True,
                 object_policy=(
                     job.request.object_policy.model_dump()
                     if job.request.object_policy is not None else None
@@ -6042,6 +6358,8 @@ def create_app(
             if bundle is None:
                 raise HTTPException(status_code=404, detail="目前 worker 沒有此模型；請重新載入已保存模型")
             selected_folders = bundle.get("_selected_folders", [])
+            if selected_folders and not bundle.get("_legacy_model_path_sha256"):
+                bundle["_default_training_folder"] = selected_folders[0]
         try:
             saved = save_bundle(model_id, bundle, selected_folders)
         except ValueError as exc:
@@ -6078,9 +6396,19 @@ def create_app(
 
     @app.post("/api/v1/anomaly/models/load")
     def load_anomaly_model(request: LoadAnomalyModelRequest) -> dict:
-        from react_anomaly import load_bundle
+        from react_anomaly import load_bundle, load_dataset_anomaly_model
+        if bool(request.model_id) == bool(request.training_folder):
+            raise HTTPException(status_code=422, detail="請選擇模型版本或訓練資料夾。")
+        with app.state.lock:
+            if has_active_job():
+                raise HTTPException(status_code=409, detail="請等目前工作完成後再切換模型")
         try:
-            bundle, view = load_bundle(request.model_id)
+            if request.training_folder:
+                [folder] = _resolve_nativeapp_folder_list([request.training_folder], [request.folder_grant_id])
+                bundle, view, display = load_dataset_anomaly_model(folder)
+                view["default_model_location"] = display
+            else:
+                bundle, view = load_bundle(request.model_id)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="找不到完整的已保存模型") from exc
         except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
@@ -6089,8 +6417,8 @@ def create_app(
             if has_active_job():
                 raise HTTPException(status_code=409, detail="請等目前工作完成後再切換模型")
             app.state.anomaly_models.clear()
-            app.state.anomaly_models[request.model_id] = bundle
-            app.state.current_anomaly_model_id = request.model_id
+            app.state.anomaly_models[view["model_id"]] = bundle
+            app.state.current_anomaly_model_id = view["model_id"]
             app.state.anomaly_runs.clear()
             app.state.current_anomaly_run_id = None
         return {"model": view}
@@ -6134,7 +6462,7 @@ def create_app(
     def public_coverage_run(run: dict) -> dict:
         return {
             key: value for key, value in run.items()
-            if key not in {"image_paths", "explicit_class_names"}
+            if key not in {"image_paths", "explicit_class_names", "_object_crop_paths", "_source_sha256"}
         }
 
     def coverage_attribute_axes(
@@ -6207,6 +6535,7 @@ def create_app(
                     class_names=job.request.class_names,
                     prefer_class_names=bool(job.request.class_names),
                     coverage_discovery=True,
+                    snapshot_object_crops=unit == "object",
                     object_policy=(job.request.object_policy.model_dump() if job.request.object_policy is not None else None),
                     model_loader=loader,
                     object_model_loader=object_loader,
@@ -6335,6 +6664,8 @@ def create_app(
                     "dimension": job.request.dimension,
                     "records": records,
                     "image_paths": result["image_paths"],
+                    "_object_crop_paths": result.get("_object_crop_paths"),
+                    "_source_sha256": result.get("_source_sha256", []),
                     "points": points,
                     "embedding_shape": result["embedding_shape"],
                     "k": k,
@@ -6456,6 +6787,7 @@ def create_app(
 
             records: list[dict] = []
             image_paths: list[Path] = []
+            crop_paths: list[Path] = []
             embedding_batches: list[np.ndarray] = []
             class_names_by_index: list[list[str]] = []
             image_hashes: list[str] = []
@@ -6493,6 +6825,7 @@ def create_app(
                         coverage_discovery=True,
                         coverage_candidate_discovery=True,
                         coverage_candidate_recursive=candidate_recursive,
+                        snapshot_object_crops=run["unit"] == "object",
                         object_policy=run.get("object_policy"),
                         model_loader=loader,
                         object_model_loader=object_loader,
@@ -6531,6 +6864,7 @@ def create_app(
                                for index, record in enumerate(result["records"])
                 )
                 image_paths.extend(Path(path) for path in result["image_paths"])
+                crop_paths.extend(result.get("_object_crop_paths", []))
                 class_names_by_index.extend([result.get("class_names", [])] * len(result["records"]))
                 image_hashes.extend(hashes)
                 folder_indices.extend([folder_index] * len(result["records"]))
@@ -6551,6 +6885,7 @@ def create_app(
                 "model_id": run["model_id"],
                 "records": records,
                 "image_paths": image_paths,
+                "_object_crop_paths": crop_paths if run["unit"] == "object" else None,
                 "class_names_by_index": class_names_by_index,
                 "image_hashes": image_hashes,
                 "folder_indices": folder_indices,
@@ -7294,6 +7629,8 @@ def create_app(
             path = paths[index]
         return coverage_thumbnail(
             path, run["records"][index], run["unit"], full_context, run.get("class_names", []),
+            run.get("_object_crop_paths"), run.get("_source_sha256"), index,
+            run["records"], paths,
         )
 
     def coverage_scatter_worklist(run_id: str, request: CoverageRankedCandidatesRequest) -> tuple[dict, dict, dict, list[int]]:
@@ -7443,16 +7780,49 @@ def create_app(
             record = candidate_set["records"][index]
             unit = candidate_set["unit"]
             class_names = candidate_set["class_names_by_index"][index]
-        return coverage_thumbnail(path, record, unit, full_context, class_names)
+        return coverage_thumbnail(path, record, unit, full_context, class_names,
+                                  candidate_set.get("_object_crop_paths"), candidate_set.get("image_hashes"), index,
+                                  candidate_set["records"], paths)
 
     def coverage_thumbnail(
         path: Path, record: dict, unit: str, full_context: bool, class_names: list[str],
+        crop_paths: list[Path] | None = None, source_hashes: list[str] | None = None, index: int = 0,
+        records: list[dict] | None = None, image_paths: list[Path] | None = None,
     ) -> Response:
         original = unit == "object" and full_context
-        thumbnail = draw_yolo_boxes(path, yolo_label_path_for(path), class_names) if original else safe_open_image(path)
+        if original and crop_paths is not None:
+            try:
+                if not source_hashes:
+                    raise VisualizationInputError("SOURCE_CHANGED", "缺少影像來源紀錄。")
+                thumbnail = _verified_source_image(path, source_hashes[index])
+            except (VisualizationInputError, IndexError) as exc:
+                raise HTTPException(status_code=409, detail="原始影像已變更或無法讀取，請重新分析。") from exc
+            # Draw the annotations used by this analysis, not a subsequently
+            # modified label file (or a same-named file in another folder).
+            draw = ImageDraw.Draw(thumbnail)
+            width, height = thumbnail.size
+            for item, source_path in zip(records or [], image_paths or []):
+                if Path(source_path) != Path(path) or not item.get("bbox"):
+                    continue
+                cx, cy, bw, bh = item["bbox"]
+                x0, y0 = (cx - bw / 2) * width, (cy - bh / 2) * height
+                x1, y1 = (cx + bw / 2) * width, (cy + bh / 2) * height
+                draw.rectangle([x0, y0, x1, y1], outline="#e74c3c", width=2)
+                draw.text((x0 + 2, max(0, y0 - 12)), str(item.get("label") or "?"), fill="#e74c3c")
+        if unit == "object" and not original and crop_paths is not None:
+            try:
+                crop_path = Path(crop_paths[index])
+                content = crop_path.read_bytes()
+            except (OSError, IndexError) as exc:
+                raise HTTPException(status_code=404, detail="分析時的物件裁圖已無法讀取。") from exc
+            if hashlib.sha256(content).hexdigest() != crop_path.stem:
+                raise HTTPException(status_code=409, detail="物件裁圖快取已損毀。")
+            thumbnail = safe_open_image(BytesIO(content))
+        elif not (original and crop_paths is not None):
+            thumbnail = draw_yolo_boxes(path, yolo_label_path_for(path), class_names) if original else safe_open_image(path)
         if thumbnail is None:
             raise HTTPException(status_code=404, detail="找不到原始影像。")
-        if unit == "object" and not original:
+        if unit == "object" and not original and crop_paths is None:
             bbox = record.get("bbox")
             if bbox is not None:
                 width, height = thumbnail.size
@@ -7487,6 +7857,7 @@ def create_app(
                 job.request.folders_b,
                 job.request.model_id,
                 unit=job.request.unit,
+                snapshot_object_crops=job.request.unit == "object" and not job.request.tune_only,
                 class_names=job.request.class_names,
                 tune_only=job.request.tune_only,
                 object_policy=(
@@ -7518,7 +7889,7 @@ def create_app(
         except ComparisonInputError as exc:
             with app.state.lock:
                 job.state, job.phase, job.message = "failed", "failed", exc.code
-                job.error = {"code": exc.code, "message": str(exc), "request_id": job.job_id}
+                job.error = {"code": exc.code, "message": str(exc), "request_id": job.job_id, **exc.detail}
         except FileNotFoundError:
             with app.state.lock:
                 job.state, job.phase, job.message = "failed", "failed", "MODEL_UNAVAILABLE"
@@ -7984,10 +8355,21 @@ def create_app(
             path = paths[index]
             bbox = comparison[f"records_{side}"][index]["bbox"] if crop else None
             policy = comparison.get("policy")
+            crop_paths = comparison.get(f"_object_crop_paths_{side}")
+            source_hashes = comparison.get(f"_source_hashes_{side}")
         if crop:
             if bbox is None or policy is None:
                 raise HTTPException(status_code=404, detail="Object crop not found")
-            content = legacy_object_crop_jpeg(safe_open_image(path), bbox, policy["pad"])
+            if crop_paths is not None:
+                try:
+                    crop_path = Path(crop_paths[index])
+                    content = crop_path.read_bytes()
+                except (OSError, IndexError) as exc:
+                    raise HTTPException(status_code=404, detail="分析時的物件裁圖已無法讀取。") from exc
+                if hashlib.sha256(content).hexdigest() != crop_path.stem:
+                    raise HTTPException(status_code=409, detail="物件裁圖快取已損毀。")
+            else:
+                content = legacy_object_crop_jpeg(safe_open_image(path), bbox, policy["pad"])
             if content is None:
                 raise HTTPException(status_code=404, detail="Object crop is no longer available")
             return Response(content=content, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
@@ -7995,6 +8377,8 @@ def create_app(
             content = path.read_bytes()
         except OSError as exc:
             raise HTTPException(status_code=404, detail="Image is no longer available") from exc
+        if source_hashes and hashlib.sha256(content).hexdigest() != source_hashes[index]:
+            raise HTTPException(status_code=409, detail="原始影像已變更，請重新分析。")
         media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         return Response(content=content, media_type=media_type, headers={"Cache-Control": "no-store"})
 
@@ -8038,7 +8422,30 @@ def create_app(
             class_names = run.get("class_names") or None
             label_paths = run.get("_yolo_label_paths")
             label_path = label_paths[index] if label_paths is not None else yolo_label_path_for(path)
-        image = draw_yolo_boxes(path, label_path, class_names)
+            snapshot_object = run.get("_object_crop_paths") is not None
+            source_hashes = run.get("_source_sha256") or []
+            records = list(run.get("records") or [])
+            image_paths = list(paths)
+        if snapshot_object:
+            try:
+                image = _verified_source_image(path, source_hashes[index])
+            except (VisualizationInputError, IndexError) as exc:
+                raise HTTPException(status_code=409, detail="原始影像已變更或無法讀取，請重新分析。") from exc
+            # Use the boxes belonging to this run, even if its source labels
+            # were subsequently edited. The verified image is the same bytes
+            # that were checked against the run's source digest.
+            draw = ImageDraw.Draw(image)
+            width, height = image.size
+            for item, source_path in zip(records, image_paths):
+                if Path(source_path) != Path(path) or not item.get("bbox"):
+                    continue
+                cx, cy, bw, bh = item["bbox"]
+                x0, y0 = (cx - bw / 2) * width, (cy - bh / 2) * height
+                x1, y1 = (cx + bw / 2) * width, (cy + bh / 2) * height
+                draw.rectangle([x0, y0, x1, y1], outline="#e74c3c", width=2)
+                draw.text((x0 + 2, max(0, y0 - 12)), str(item.get("label") or "?"), fill="#e74c3c")
+        else:
+            image = draw_yolo_boxes(path, label_path, class_names)
         if image is None:
             raise HTTPException(status_code=404, detail="Image is no longer available")
         output = BytesIO()
@@ -8057,8 +8464,18 @@ def create_app(
                 raise HTTPException(status_code=404, detail="找不到指定的裁切物件")
             record = run["records"][index]
             path = run["image_paths"][index]
+            crop_paths = run.get("_object_crop_paths")
             pad = float((run.get("object_policy") or {}).get("pad", 0.12))
-        content = legacy_object_crop_jpeg(safe_open_image(path), record["bbox"], pad)
+        if crop_paths is not None:
+            try:
+                crop_path = Path(crop_paths[index])
+                content = crop_path.read_bytes()
+            except (IndexError, OSError) as exc:
+                raise HTTPException(status_code=404, detail="分析時的物件裁圖已無法讀取，請重新分析。") from exc
+            if hashlib.sha256(content).hexdigest() != crop_path.stem:
+                raise HTTPException(status_code=409, detail="物件裁圖快取已損毀，請重新分析。")
+        else:
+            content = legacy_object_crop_jpeg(safe_open_image(path), record["bbox"], pad)
         if content is None:
             raise HTTPException(status_code=404, detail="原始影像已無法讀取")
         return Response(content=content, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
@@ -8091,7 +8508,7 @@ def create_app(
                 raise HTTPException(status_code=404, detail="Run not found")
             return {
                 key: value for key, value in run.items()
-                if key not in {"image_paths", "_raw_embeddings", "_phashes", "_source_sha256", "_record_manifests", "_yolo_label_paths"}
+                if key not in {"image_paths", "_raw_embeddings", "_phashes", "_source_sha256", "_record_manifests", "_yolo_label_paths", "_object_crop_paths"}
             }
 
     def class_similarity_job_view(job: _ClassSimilarityJob) -> dict:
@@ -9255,6 +9672,7 @@ def create_app(
                     payload.update({
                         "classes": classes, "predicted_class": str(predicted[0]),
                         "predicted_probability": float(confidence[0]),
+                        "probability_calibrated": stored_head.get("temperature") is not None,
                         "class_probabilities": [
                             {"class_name": name, "probability": float(probabilities[0][index])}
                             for index, name in enumerate(classes)
@@ -11353,7 +11771,7 @@ def create_app(
     @app.post("/api/v1/runs/{run_id}/text-search.csv")
     def export_text_search(run_id: str, request: TextSearchRequest) -> Response:
         run, indices, _distances = text_search_result(run_id, request)
-        paths: list[Path] = run["image_paths"]
+        paths: list[Path] = run.get("_object_crop_paths") or run["image_paths"]
         records = [
             {**record, "path": paths[index]}
             for index, record in enumerate(run["records"])
@@ -11716,12 +12134,18 @@ def create_app(
             if index < 0 or index >= len(paths):
                 raise HTTPException(status_code=404, detail="Image not found")
             path = paths[index]
+            expected = (run.get("_source_sha256") or [])[index] if run.get("_object_crop_paths") is not None else None
         try:
             content = path.read_bytes()
         except OSError as exc:
             raise HTTPException(status_code=404, detail="Image is no longer available") from exc
+        if expected and hashlib.sha256(content).hexdigest() != expected:
+            raise HTTPException(status_code=409, detail="原始影像已變更，請重新分析。")
         media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         return Response(content=content, media_type=media_type, headers={"Cache-Control": "no-store"})
+
+    from react_investigation_work_log import work_log_router
+    app.include_router(work_log_router(app, detector_batch_view, get_fp_case))
 
     static_dir = Path(__file__).resolve().parent.parent / "web" / "dist"
     if static_dir.is_dir():

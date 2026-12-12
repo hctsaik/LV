@@ -11,6 +11,8 @@ const primaryTools: Tool[] = [
   { id: "visualize", label: "Visualize", zhLabel: "資料探索", description: "Map an image collection and inspect each source.", zhDescription: "投影特徵並檢視來源影像。" },
   { id: "compare", label: "Compare", zhLabel: "資料分布比較", description: "Measure overall drift between two datasets.", zhDescription: "比較 A／B 兩組資料的整體與逐類別分布。" },
   { id: "coverage", label: "Coverage", zhLabel: "完整度熱力圖", description: "Find sparse regions and missing examples.", zhDescription: "查看屬性缺格、稀疏盲區與補洞候選。" },
+  { id: "diagnostics", label: "Model diagnostics", zhLabel: "模型診斷", description: "Inspect model explanations for a selected image.", zhDescription: "檢視選取影像的模型解釋。" },
+  { id: "false_positive", label: "False-positive cases", zhLabel: "誤逮案件", description: "Investigate cases and review evidence.", zhDescription: "調查案件並覆核證據。" },
   { id: "anomaly", label: "Anomaly detection", zhLabel: "瑕疵偵測", description: "Score defects against a bank of normal samples.", zhDescription: "建立正常樣本庫並依異常分數覆核。", testId: "open-anomaly-bank" },
   { id: "fewshot", label: "Search by example", zhLabel: "以樣搜樣", description: "Find similar images or labeled objects.", zhDescription: "用樣本集搜尋相似影像或物件。", testId: "open-fewshot-samples" },
   { id: "groupdiff", label: "Image differences", zhLabel: "差異探索", description: "Locate changes within aligned images.", zhDescription: "對照對齊的 Good／Bad 影像，定位差異區域。", testId: "open-groupdiff" },

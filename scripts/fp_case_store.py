@@ -29,6 +29,7 @@ CASE_DEFAULTS = {
     "improvement_status": "not_evaluated",
     "effort_minutes": 0.0,
     "effort_log": [],
+    "effort_measurements": [],
     "external_runs": [],
     "experiments": [],
     "evaluations": [],
@@ -170,6 +171,7 @@ class FalsePositiveCaseStore:
             "improvement_status": "not_evaluated",
             "effort_minutes": 0.0,
             "effort_log": [],
+            "effort_measurements": [],
             "evidence": [{
                 "id": "e_" + uuid.uuid4().hex[:12],
                 "role": "reported_output",
@@ -326,6 +328,23 @@ class FalsePositiveCaseStore:
         case.clear()
         case.update(staged)
         return added
+
+    def record_effort(self, case: dict, minutes: float, mode: str, note: str) -> None:
+        total = minutes + (case["effort_minutes"] if mode == "add" else 0)
+        case["effort_minutes"] = round(total, 3)
+        case["effort_log"].append({"at": utc_now(), "minutes": minutes, "mode": mode, "note": note})
+
+    def record_effort_measurement(self, case: dict, measurement: dict) -> None:
+        case["effort_measurements"].append({**measurement, "schema_version": 2, "at": utc_now(), "case_minutes": case["effort_minutes"]})
+
+    def correct_effort_measurement(self, case: dict, index: int, withdrawn: bool, reason: str) -> None:
+        if index < 0 or index >= len(case["effort_measurements"]):
+            raise ValueError("找不到工時測量紀錄")
+        if not reason.strip():
+            raise ValueError("請填寫測量修正原因")
+        record = case["effort_measurements"][index]
+        record["withdrawn"] = withdrawn
+        record.setdefault("corrections", []).append({"at": utc_now(), "action": "撤回" if withdrawn else "恢復", "reason": reason.strip()})
 
     def review_region(self, case: dict, item_id: str, verdict: str, reviewer: str, reason: str) -> dict:
         if verdict not in VERDICTS:

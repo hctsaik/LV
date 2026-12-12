@@ -31,7 +31,7 @@ function projectionTrace(type: "scatter" | "scattergl", points: AnomalyProjectio
 type AnomalyMarkSelection = (indices: number[], verdict: "good" | "bad") => void;
 
 function ScoreScatter({ run, filters, onQueueCandidates, onMarkSelection, training = false, disabled = false }: {
-  run: Pick<AnomalyRun, "run_id" | "revision">;
+  run: Pick<AnomalyRun, "run_id" | "revision"> & Partial<Pick<AnomalyRun, "score_mode">>;
   filters: AnomalyObjectFilters;
   onQueueCandidates?: (indices: number[]) => void;
   onMarkSelection: AnomalyMarkSelection;
@@ -43,6 +43,7 @@ function ScoreScatter({ run, filters, onQueueCandidates, onMarkSelection, traini
   const [result, setResult] = useState<AnomalyProjection | null>(null);
   const [error, setError] = useState("");
   const [inspectedIndex, setInspectedIndex] = useState<number | null>(null);
+  const [heatmapFailedIndex, setHeatmapFailedIndex] = useState<number | null>(null);
   const [selection, setSelection] = useState<number[]>([]);
   const [selectionRevision, setSelectionRevision] = useState(1);
   const [selectionNotice, setSelectionNotice] = useState("");
@@ -56,7 +57,12 @@ function ScoreScatter({ run, filters, onQueueCandidates, onMarkSelection, traini
     const request = training ? api.anomalyTrainingProjection(runId, controller.signal)
       : api.anomalyRunProjection(runId, revision, filters, controller.signal);
     void request.then((value) => {
-      if (!controller.signal.aborted) setResult(value);
+      if (!controller.signal.aborted) {
+        setResult(value);
+        const matching = value.points.filter((point) => point.matches_filter);
+        setInspectedIndex(matching.reduce<AnomalyProjectionPoint | undefined>((best, point) =>
+          !best || point.score > best.score ? point : best, undefined)?.index ?? null);
+      }
     }).catch((reason: unknown) => {
       if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "無法載入異常分數散點圖。");
     });
@@ -173,7 +179,10 @@ function ScoreScatter({ run, filters, onQueueCandidates, onMarkSelection, traini
           </figure>)}
         </div>}
         {inspected && <figure className="anomaly-projected-preview" data-testid={training ? "anomaly-training-projected-preview" : "anomaly-projected-preview"}>
-          <img src={training ? api.anomalyTrainingObjectImageUrl(runId, inspected.index) : api.anomalyObjectImageUrl(runId, inspected.index, "preview")} alt={`${inspected.filename} 物件裁切`} />
+          <img src={training ? api.anomalyTrainingObjectImageUrl(runId, inspected.index) : api.anomalyObjectImageUrl(runId, inspected.index, run.score_mode === "patch" && heatmapFailedIndex !== inspected.index ? "heatmap" : "preview")} alt={`${inspected.filename} 物件預覽`} onError={() => {
+            if (!training && run.score_mode === "patch") setHeatmapFailedIndex(inspected.index);
+          }} />
+          {heatmapFailedIndex === inspected.index && <p role="status">無法產生此物件的異常熱圖，顯示裁切影像。</p>}
           <figcaption><strong>{inspected.filename}</strong><span>{inspected.label || "未命名類別"} · 物件 {inspected.obj_index + 1} · {verdictLabel(inspected.verdict)} · 異常分數 {inspected.score.toFixed(3)}</span></figcaption>
         </figure>}
       </>}
@@ -355,7 +364,7 @@ function MethodComparison({ run, draftConfirmed }: { run: AnomalyRun; draftConfi
     {current && !stats && <p role="status">沒有共同的人工確認樣本可比較。</p>}
     {stats && <div role="status">
       <strong>{stats.verdict === "inconclusive" ? "看不出差異" : `${stats.verdict === "a_better" ? "A" : "B"} 的錯誤率較低`}</strong>
-      <p>共同樣本 {stats.n} · 單位 {stats.n_units} · p = {stats.p.toPrecision(4)} · 錯誤率差 {(Math.abs(stats.mean_diff) * 100).toFixed(1)} 個百分點</p>
+      <p>共同樣本 {stats.n} · 單位 {stats.n_units} · p = {stats.p.toPrecision(4)} · α = {stats.alpha} · 勝率 {(stats.win_rate * 100).toFixed(1)}% · 平手 {stats.n_ties} · 錯誤率差 {(Math.abs(stats.mean_diff) * 100).toFixed(1)} 個百分點</p>
       {stats.reasons.length > 0 && <p>{stats.reasons.join("、")}</p>}
       {current && (current.only_a + current.only_b + current.dropped > 0) && <p>已排除僅 A {current.only_a}、僅 B {current.only_b}、無效 {current.dropped} 項。</p>}
       <small>{t(stats.method, stats.method.replace(" permutation", "置換檢定").replace("Monte Carlo", "蒙地卡羅"))}</small>

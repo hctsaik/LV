@@ -1,0 +1,105 @@
+.fp-investigation-workspace.fp-case-workspace {
+  display: block;
+  max-width: 1600px;
+  margin-inline: auto;
+  padding: 26px clamp(20px, 5vw, 80px) 48px;
+  background: #fff;
+}
+.fp-investigation-workspace .fp-investigation-navigation {
+  display: flex;
+  flex-wrap: wrap;
+  margin: 0 0 22px;
+  gap: 0;
+}
+.fp-investigation-navigation button {
+  padding: 7px 14px;
+  min-height: 37px;
+  background: #fff;
+  border: 1px solid #dee0e6;
+  color: #313641;
+  font: inherit;
+  font-size: 14px;
+}
+.fp-investigation-navigation button + button { margin-inline-start: -1px; }
+.fp-investigation-navigation button:first-child { border-radius: 7px 0 0 7px; }
+.fp-investigation-navigation button:last-child { border-radius: 0 7px 7px 0; }
+.fp-investigation-navigation button[aria-pressed="true"] {
+  border-color: #d82e37;
+  color: #a5222a;
+  background: #fff5f5;
+  z-index: 1;
+}
+.fp-investigation-heading h1 { margin: 0 0 6px; color: #292d36; font-size: clamp(22px, 2vw, 30px); }
+.fp-investigation-heading p { margin: 0 0 18px; color: #525969; }
+.fp-investigation-panel[hidden] { display: none; }
+.fp-investigation-workspace .fp-create-card,
+.fp-investigation-workspace .fp-case-filters,
+.fp-investigation-workspace .fp-case-picker,
+.fp-investigation-workspace .fp-case-effort { margin-bottom: 14px; }
+.fp-case-picker { display: grid; gap: 5px; }
+.fp-case-picker select, .fp-job-log select {
+  width: 100%;
+  padding: 8px;
+  min-height: 37px;
+  border: 1px solid #d9dde4;
+  border-radius: 7px;
+  background: #f0f2f6;
+  color: #1a273a;
+}
+.fp-case-triage { margin-bottom: 14px; }
+.fp-case-triage p { margin: 0 0 10px; font-size: .875rem; }
+.fp-case-triage [role="group"] { display: flex; flex-wrap: wrap; gap: 8px; }
+.fp-case-triage button { min-height: 36px; font-size: .875rem; }
+.fp-investigation-workspace .fp-card { box-shadow: none; }
+.fp-investigation-workspace .fp-case-effort form { border-top: 1px solid #e6e8ee; margin-top: 14px; padding-top: 10px; }
+.fp-investigation-workspace .fp-external-card > label { display: block; margin: 12px 0; }
+.fp-investigation-workspace .fp-external-card > details { margin: 10px 0; }
+.fp-investigation-workspace .fp-external-card > details > summary { cursor: pointer; }
+.fp-investigation-workspace .fp-job-log progress { width: min(400px, 100%); margin: 12px 0; }
+.fp-investigation-workspace .fp-case-effort pre { max-height: 22rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.fp-model-trial { margin-top: 18px; padding-top: 14px; border-top: 1px solid #e6e8ee; }
+.fp-model-trial h3 { margin: 0 0 10px; }
+.fp-model-trial-result { margin-top: 14px; }
+.fp-model-trial-result label { display: grid; gap: 5px; }
+.fp-model-trial-result progress { margin-right: 10px; }
+.fp-restored-workspace-banner, .fp-workspace-backup {
+  border: 1px solid #d9dde4;
+  border-radius: 8px;
+  padding: 12px 15px;
+}
+.fp-restored-workspace-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin-bottom: 14px;
+  background: #f5f8fd;
+}
+.fp-restored-workspace-banner p, .fp-workspace-backup-content p { margin: 0; }
+.fp-workspace-backup summary { font-weight: 600; }
+.fp-workspace-backup-content { display: grid; gap: 15px; margin-block-start: 14px; }
+.fp-workspace-backup-content section, .fp-workspace-backup-ready, .fp-workspace-restore-success {
+  display: grid;
+  justify-items: start;
+  gap: 10px;
+}
+.fp-workspace-backup-checkbox { display: flex; gap: 8px; align-items: baseline; }
+.fp-workspace-restore { border-top: 1px solid #e6e8ee; padding-block-start: 14px; }
+.fp-workspace-restore-upload { display: grid; gap: 6px; max-width: 100%; }
+.fp-workspace-restore-upload input { min-width: 0; max-width: 100%; }
+.fp-workspace-backup a.fp-secondary-button { text-decoration: none; }
+.fp-workspace-restore-success {
+  border-radius: 7px;
+  padding: 12px;
+  color: #205940;
+  background: #edf8f1;
+}
+.fp-work-log-result { margin-top: 16px; padding-top: 12px; border-top: 1px solid #e6e8ee; }
+.fp-work-log-result h3 { margin: 0 0 8px; }
+.fp-job-technical-details { margin-top: 12px; }
+.fp-job-technical-details pre { max-height: 24rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.fp-work-log-candidates { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0; }
+.fp-work-log-candidates figure { margin: 0; width: 128px; }
+.fp-work-log-candidates img { display: block; width: 100%; height: 94px; object-fit: contain; background: #f4f6f8; border-radius: 6px; }
+.fp-work-log-candidates figcaption { overflow-wrap: anywhere; font-size: .85rem; }

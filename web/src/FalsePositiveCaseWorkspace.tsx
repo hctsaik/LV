@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import "./falsePositiveCaseIntake.css";
+import "./falsePositiveInvestigation.css";
 import DetectorAttributionBatch from "./DetectorAttributionBatch";
 import {
   api,
@@ -9,6 +11,11 @@ import {
   type FalsePositiveSource,
 } from "./api";
 import FalsePositiveCaseReport from "./FalsePositiveCaseReport";
+import FalsePositiveCaseEffort from "./FalsePositiveCaseEffort";
+import FalsePositiveWorkLog from "./FalsePositiveWorkLog";
+import InvestigationWorkspaceBackup, { InvestigationWorkspaceBanner } from "./InvestigationWorkspaceBackup";
+import { investigationBackupApi } from "./investigationBackupApi";
+import { investigationWorkspaceId } from "./api";
 import FalsePositiveReviewBatches from "./FalsePositiveReviewBatches";
 import FalsePositiveExternalModels from "./FalsePositiveExternalModels";
 import FalsePositiveExperiment from "./FalsePositiveExperiment";
@@ -114,8 +121,31 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
   onSelectionChange: (selection: FalsePositiveCaseLink | null) => void;
   onOpenDetectorDiagnostics: (target: FalsePositiveCaseLink) => void;
 }) {
+  const workspaceId = investigationWorkspaceId();
+  const [workspaceStatus, setWorkspaceStatus] = useState<"checking" | "ready" | "invalid">("checking");
+  useEffect(() => {
+    if (!workspaceId) return;
+    const controller = new AbortController();
+    void investigationBackupApi.workspace(controller.signal).then((workspace) => {
+      if (!controller.signal.aborted) setWorkspaceStatus(workspace.workspace_id === workspaceId ? "ready" : "invalid");
+    }).catch(() => { if (!controller.signal.aborted) setWorkspaceStatus("invalid"); });
+    return () => controller.abort();
+  }, [workspaceId]);
+  function switchWorkspace(nextWorkspace: string | null, caseId?: string | null) {
+    const url = new URL(window.location.href);
+    if (nextWorkspace) url.searchParams.set("inv_workspace", nextWorkspace);
+    else url.searchParams.delete("inv_workspace");
+    url.searchParams.set("inv_view", "cases");
+    for (const key of ["inv_case", "inv_source", "inv_item", "diagnostic_case", "diagnostic_item"]) url.searchParams.delete(key);
+    if (caseId) url.searchParams.set("inv_case", caseId);
+    window.location.assign(url.href);
+  }
   const [openBatchCase, setOpenBatchCase] = useState("");
+  const [workLogOpen, setWorkLogOpen] = useState(false);
+  const [modelLibraryOpen, setModelLibraryOpen] = useState(false);
   const [cases, setCases] = useState<FalsePositiveCase[]>([]);
+  const [caseQuery, setCaseQuery] = useState("");
+  const [replyFilter, setReplyFilter] = useState<"" | "draft" | "replied">("");
   const [selectedCase, setSelectedCase] = useState<FalsePositiveCase | null>(null);
   const [selectedSourceId, setSelectedSourceId] = useState("");
   const [selectedRegionId, setSelectedRegionId] = useState("");
@@ -157,6 +187,11 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
   const experimentRef = useRef<HTMLDivElement>(null);
   const canChooseFolder = Boolean(window.cimHost?.chooseFile);
   const selectedCaseId = selectedCase?.id;
+  const visibleCases = useMemo(() => {
+    const query = caseQuery.trim().toLocaleLowerCase();
+    return cases.filter((item) => (!replyFilter || item.reply_status === replyFilter)
+      && (!query || `${item.title} ${item.description}`.toLocaleLowerCase().includes(query)));
+  }, [cases, caseQuery, replyFilter]);
   const activeCaseRef = useRef(selectedCaseId);
   activeCaseRef.current = selectedCaseId;
 
@@ -732,11 +767,15 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
         <h1 id="fp-case-title">誤逮案件</h1>
         <p>保存外部報案來源，逐區域覆核並保留每次案件版本。</p>
         <button type="button" className="fp-new-case-button" disabled={busy} onClick={showNewCaseForm}>＋ 建立案件</button>
-        <div className="fp-case-list-heading">案件列表 <span>{cases.length}</span></div>
+        <div className="fp-case-list-heading">案件列表 <span>{visibleCases.length} / {cases.length}</span></div>
+        <label>搜尋案件名稱或描述<input type="search" value={caseQuery} onChange={(event) => setCaseQuery(event.target.value)} /></label>
+        <label>回覆狀態<select value={replyFilter} onChange={(event) => setReplyFilter(event.target.value as typeof replyFilter)}>
+          <option value="">全部</option><option value="draft">待回覆</option><option value="replied">已回覆</option>
+        </select></label>
         {loading ? <p className="fp-muted">載入案件…</p> : cases.length === 0 ? (
           <p className="fp-muted">尚無已保存案件。</p>
         ) : <div className="fp-case-list" aria-label="案件導航">
-          {cases.map((item) => (
+          {visibleCases.map((item) => (
             <button
               type="button"
               key={item.id}
@@ -756,11 +795,34 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
       </aside>
 
       <section className="fp-case-main">
+        {workspaceId && <InvestigationWorkspaceBanner status={workspaceStatus} onReturn={() => switchWorkspace(null)} />}
         {error && <div className="alert alert-error" data-testid="fp-case-error" role="alert">{error}</div>}
         {notice && <div className="alert alert-info" data-testid="fp-case-notice" role="status">{notice}</div>}
         <details className="fp-card fp-reference-library">
           <summary>調查資料庫</summary>
           <ReferenceDatasetLibrary datasets={referenceDatasets} onDatasetSaved={datasetsLoaded} />
+        </details>
+        <InvestigationWorkspaceBackup onOpen={(result) => switchWorkspace(result.workspace_id, result.first_case_id)} />
+        <details className="fp-card" onToggle={(event) => setModelLibraryOpen(event.currentTarget.open)}>
+          <summary>外部模型庫與圖片試跑</summary>
+          <FalsePositiveExternalModels active={modelLibraryOpen} cases={cases}
+            onTrialPublished={(result) => {
+              selectOpenedCase(result.case, { caseId: result.case.id, sourceId: result.source_id });
+              void refreshCases();
+            }} />
+        </details>
+        <details className="fp-card" onToggle={(event) => setWorkLogOpen(event.currentTarget.open)}>
+          <summary>跨案件工作紀錄</summary>
+          <FalsePositiveWorkLog active={workLogOpen} cases={cases} onCaseUpdated={acceptCaseUpdate}
+            onOpenCase={(caseId, step, target) => {
+              void api.falsePositiveCase(caseId).then((opened) => {
+                selectOpenedCase(opened, { caseId, sourceId: target.sourceId, regionId: target.itemId });
+                window.requestAnimationFrame(() => {
+                  const section = step === "comparison" ? comparisonRef.current : step === "models" ? modelsRef.current : null;
+                  section?.scrollIntoView({ block: "start" });
+                });
+              }).catch((reason: unknown) => setError(errorMessage(reason)));
+            }} />
         </details>
 
         {!selectedCase ? (
@@ -811,6 +873,7 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
               </div>
               <button type="button" className="fp-secondary-button" onClick={() => void reloadCase()} disabled={busy}>重新載入案件</button>
             </header>
+            <FalsePositiveCaseEffort key={selectedCase.id} caseData={selectedCase} onSaved={acceptCaseUpdate} />
             <FalsePositiveReportedContext key={selectedCase.id} value={selectedCase} onSaved={acceptCaseUpdate} />
             <details className="fp-card fp-reference-library">
               <summary>補入多張圖片／匯入紀錄</summary>
@@ -1025,6 +1088,8 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
               <FalsePositiveExternalModels
                 key={selectedCase.id}
                 caseData={selectedCase}
+                cases={cases}
+                onTrialPublished={(result) => { selectOpenedCase(result.case, { caseId: result.case.id, sourceId: result.source_id }); void refreshCases(); }}
                 selectedSourceId={selectedSource?.id || ""}
                 onCaseUpdated={(next) => {
                   setSelectedCase(next);

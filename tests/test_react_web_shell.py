@@ -1292,6 +1292,19 @@ def test_case_lv_web_03_obj_01_object_coverage_filters_keep_global_alignment(
         assert image.size == (64, 64)
         red = np.asarray(image).astype(int)
         assert (red[:, :, 0] - red[:, :, 1]).max() > 85
+        # The full-image overlay must describe this run, even if its label
+        # file is subsequently edited or removed.
+        from interaction import yolo_label_path_for
+        snapshot_source = client.app.state.coverage_runs[job["run_id"]]["image_paths"][0]
+        snapshot_label = yolo_label_path_for(snapshot_source)
+        label_bytes = snapshot_label.read_bytes()
+        try:
+            snapshot_label.write_text("0 0.1 0.1 0.1 0.1\n")
+            assert client.get(f"/api/v1/coverage/runs/{job['run_id']}/images/0/thumbnail?full_context=true").content == preview.content
+            snapshot_label.unlink()
+            assert client.get(f"/api/v1/coverage/runs/{job['run_id']}/images/0/thumbnail?full_context=true").content == preview.content
+        finally:
+            snapshot_label.write_bytes(label_bytes)
 
         beta_response = client.post(
             f"/api/v1/coverage/runs/{job['run_id']}/object-view",
@@ -1320,6 +1333,16 @@ def test_case_lv_web_03_obj_01_object_coverage_filters_keep_global_alignment(
             json={"confidence_min": 0.9, "confidence_max": 0.1},
         )
         assert invalid.status_code == 422
+        path = next(path for folder in folders for path in (folder / "images").glob(run["records"][0]["filename"]))
+        original_content = path.read_bytes()
+        try:
+            Image.new("RGB", (64, 64), (0, 255, 0)).save(path)
+            assert client.get(f"/api/v1/coverage/runs/{job['run_id']}/images/0/thumbnail").content == thumbnail.content
+            assert client.get(f"/api/v1/coverage/runs/{job['run_id']}/images/0/thumbnail?full_context=true").status_code == 409
+            path.unlink()
+            assert client.get(f"/api/v1/coverage/runs/{job['run_id']}/images/0/thumbnail").content == thumbnail.content
+        finally:
+            path.write_bytes(original_content)
 
     assert source_hashes == {
         path: hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -1569,6 +1592,14 @@ def test_case_lv_web_03_ref_01_candidate_pool_reference_and_class_name_alignment
         assert next(point["block_id"] for point in block["main_points"] if point["index"] == 0) == block_id
         block_preview = client.get(f"/api/v1/coverage/runs/{run_id}/candidates/0/thumbnail?full_context=true")
         assert Image.open(BytesIO(block_preview.content)).size == (64, 64)
+        from interaction import yolo_label_path_for
+        candidate_label = yolo_label_path_for(app.state.coverage_candidates[run_id]["image_paths"][0])
+        label_bytes = candidate_label.read_bytes()
+        try:
+            candidate_label.write_text("0 0.1 0.1 0.1 0.1\n")
+            assert client.get(f"/api/v1/coverage/runs/{run_id}/candidates/0/thumbnail?full_context=true").content == block_preview.content
+        finally:
+            candidate_label.write_bytes(label_bytes)
         block_curation = client.post(f"/api/v1/coverage/runs/{run_id}/candidates/curation", json={
             "indices": [0], "source": "objcov_backfill", "block_view_id": block["block_view_id"],
             "scores": {"0": 100}, "reason": "An untrusted caller cannot alter block provenance",
@@ -1588,6 +1619,15 @@ def test_case_lv_web_03_ref_01_candidate_pool_reference_and_class_name_alignment
         with Image.open(candidate_path) as original:
             crop = legacy_object_crop_jpeg(original, block["work_records"][0]["bbox"], 0.12)
         assert journal[0]["items"][0]["sha256"] == hashlib.sha256(crop).hexdigest()
+
+        candidate_source = Path(candidate_path)
+        source_bytes = candidate_source.read_bytes()
+        Image.new("RGB", (64, 64), (1, 2, 3)).save(candidate_source)
+        assert client.get(f"/api/v1/coverage/runs/{run_id}/candidates/0/thumbnail").content == thumbnail.content
+        assert client.get(f"/api/v1/coverage/runs/{run_id}/candidates/0/thumbnail?full_context=true").status_code == 409
+        candidate_source.unlink()
+        assert client.get(f"/api/v1/coverage/runs/{run_id}/candidates/0/thumbnail").content == thumbnail.content
+        candidate_source.write_bytes(source_bytes)
 
     for path, digest in {**main_hashes, **candidate_hashes}.items():
         assert hashlib.sha256(Path(path).read_bytes()).hexdigest() == digest
@@ -2986,6 +3026,7 @@ def test_text_search_ranks_yolo_object_crops(monkeypatch, tmp_path):
         assert csv_response.status_code == 200
         rows = list(csv.reader(csv_response.text.splitlines()))
         assert [int(row[0]) for row in rows[1:]] == [item["index"] for item in results]
+        assert all(Path(row[2]).is_file() and Path(row[2]).suffix == ".jpg" for row in rows[1:])
         selected = results[0]
         added = client.post(f"/api/v1/runs/{run_id}/curation/items", json={
             "indices": [selected["index"]], "source": "search",
@@ -2993,6 +3034,32 @@ def test_text_search_ranks_yolo_object_crops(monkeypatch, tmp_path):
         })
         assert added.status_code == 201, added.text
         assert added.json()["items"][0]["index"] == selected["index"]
+        # Both boxes remain tied to the original analysis after a label edit.
+        overlay_url = f"/api/v1/runs/{run_id}/images/{indices[0]}/overlay"
+        overlay = client.get(overlay_url)
+        assert overlay.status_code == 200
+        label_path = folders[0] / "labels" / "02.txt"
+        labels_before = label_path.read_bytes()
+        label_path.write_text("0 0.1 0.1 0.1 0.1\n", encoding="utf-8")
+        try:
+            assert client.get(overlay_url).content == overlay.content
+            assert client.get(f"/api/v1/runs/{run_id}/images/{indices[1]}/overlay").content == overlay.content
+        finally:
+            label_path.write_bytes(labels_before)
+        source = folders[0] / "images" / "02.png"
+        Image.new("RGB", (32, 32), (255, 255, 0)).save(source)
+        assert [client.get(f"/api/v1/runs/{run_id}/images/{i}/crop").content for i in indices] == [r.content for r in crops]
+        assert client.get(f"/api/v1/runs/{run_id}/images/{indices[0]}").status_code == 409
+        assert client.get(f"/api/v1/runs/{run_id}/images/{indices[0]}/overlay").status_code == 409
+        next_job = _run_custom(client, {
+            "folders": [str(folder) for folder in folders], "mode": "detector", "unit": "object",
+            "model_ids": ["chinese-clip-fixture"], "methods": ["pca"],
+        })
+        assert next_job["state"] == "completed", next_job
+        assert client.get(f"/api/v1/runs/{next_job['run_id']}/images/{indices[0]}/crop").content != crops[0].content
+        assert client.get(f"/api/v1/runs/{run_id}/images/{indices[0]}/crop").content == crops[0].content
+        source.unlink()
+        assert [client.get(f"/api/v1/runs/{run_id}/images/{i}/crop").content for i in indices] == [r.content for r in crops]
 
 
 def test_case_lv_web_01_od_01_whole_image_detector_taxonomy_and_models(

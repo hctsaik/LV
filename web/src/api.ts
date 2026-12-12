@@ -99,7 +99,7 @@ export type JobStatus = {
   message: string;
   run_id: string | null;
   result?: ObjectPolicyAutotuneResult | null;
-  error: { code: string; message: string; request_id: string } | null;
+  error: { code: string; message: string; request_id: string; only_in_a?: string[]; only_in_b?: string[] } | null;
   can_cancel: boolean;
 };
 
@@ -141,6 +141,8 @@ export type AnomalyModel = {
   source: "built" | "saved" | "loaded";
   saved: boolean;
   active?: boolean;
+  default_model_location?: string;
+  default_location_unavailable?: boolean;
   saved_at: number | null;
   built_at: number | null;
   training_available?: boolean;
@@ -615,6 +617,7 @@ export type DiagnosticExplanationResult = DiagnosticExplanationView & {
   classes: string[];
   predicted_class: string | null;
   predicted_probability: number | null;
+  probability_calibrated?: boolean;
   class_probabilities: { class_name: string; probability: number }[];
   source_sha256: string;
   input_size: [number, number];
@@ -1571,6 +1574,11 @@ export type FalsePositiveBatch = {
 export type ExternalYoloRuntimeId = "legacy-8.3.203" | "modern-8.4.142";
 export type ExternalYoloHead = "one_to_many" | "one_to_one";
 export type FalsePositiveExternalAsset = { sha256: string; name: string; format: "onnx" | "pt"; size: number };
+export type ExternalModelWeightAttachment = {
+  role: "deployment" | "gradient";
+  asset: FalsePositiveExternalAsset;
+  available: boolean;
+};
 export type ExternalYoloInspection = {
   model_sha256: string;
   runtime_id: ExternalYoloRuntimeId;
@@ -1596,6 +1604,8 @@ export type FalsePositiveExternalProfile = {
   inspection?: ExternalYoloInspection | null;
   gradient_inspection?: ExternalYoloInspection | null;
   legacy?: boolean;
+  archived?: boolean;
+  metadata?: { station_name?: string; machine_rules?: string };
 };
 
 export type FalsePositiveExternalRun = {
@@ -1635,6 +1645,23 @@ export type FalsePositiveExternalRun = {
   parity: { status: "matched" | "mismatched" | "unavailable"; reasons: string[]; score_atol: number; box_atol: number };
   evidence_id: string;
 };
+
+export type ExternalModelTrial = {
+  id: string;
+  state: "queued" | "running" | "succeeded" | "failed" | "cancelled" | "interrupted";
+  progress: number;
+  created_at: string;
+  profile_revision: number;
+  case_id: string | null;
+  source: FalsePositiveSource;
+  published_case_id: string | null;
+  error: string | null;
+};
+export type ExternalModelTrialResult = {
+  run: Omit<FalsePositiveExternalRun, "case_id" | "evidence_id">;
+  source: FalsePositiveSource;
+};
+export type ExternalModelTrialPublication = { case: FalsePositiveCase; run_id: string; source_id: string };
 
 export type DetectorAttributionSettings = {
   method: "positive" | "signed";
@@ -1744,6 +1771,20 @@ export type FalsePositiveTrainingExport = {
   evidence_id: string;
 };
 
+export type FalsePositiveEffortMeasurement = {
+  study_id: string; pair_id: string; case_group: string; reviewer: string; quality_reviewer: string;
+  setup_minutes: number; active_minutes: number; waiting_minutes: number;
+  repeated_inputs: number; wrong_target_rework: number; evidence_returns: number;
+  quality_errors: number; unsupported_claims: number;
+  condition: "原有流程" | "LV 查案流程"; order: 1 | 2; completed: boolean; quality_reviewed: boolean;
+};
+export type FalsePositiveEffortComparison = {
+  pairs: Array<{ study_id: string; pair_id: string; case_group: string; reviewer: string;
+    active_minutes_difference: number; waiting_minutes_difference: number; quality_not_worse: boolean }>;
+  matched_pairs: number; excluded: Array<{ index: number; reason: string }>;
+  mean_active_minutes_difference: number | null; quality_not_worse_pairs: number; order_balanced: boolean;
+};
+
 export type FalsePositiveCase = {
   schema_version: number;
   id: string;
@@ -1765,6 +1806,9 @@ export type FalsePositiveCase = {
   cause_status: "unknown" | "hypothesis";
   improvement_status: string;
   effort_minutes: number;
+  reply_revisions?: Array<{ text: string; evidence_ids: string[]; image_ids: string[]; relations: Record<string, "support" | "opposition" | "pending">; reply_status?: "draft" | "replied"; created_at: string; reply_snapshot?: { sha256: string } }>;
+  effort_log?: Array<{ at: string; minutes: number; mode: "add" | "set"; note: string }>;
+  effort_measurements?: Array<Partial<FalsePositiveEffortMeasurement> & { at?: string; withdrawn?: boolean; corrections?: Array<{ at: string; action: string; reason: string }> }>;
   external: {
     model_id: string;
     threshold: string;
@@ -1775,6 +1819,13 @@ export type FalsePositiveCase = {
 };
 
 export type FalsePositiveCasesResponse = { items: FalsePositiveCase[]; total: number };
+
+export type FalsePositiveSourceInput = {
+  source_kind: "original" | "screenshot";
+} & (
+  | { source_name: string; source_base64: string }
+  | { local_image_path: string; source_folder?: string; source_folder_grant_id?: string }
+);
 
 const grantErrorZh: Record<string, string> = {
   NATIVEAPP_HOST_UNAVAILABLE: "無法連線到 NativeApp 的資料夾授權服務。請重新開啟 LV 並選取資料夾。",
@@ -1806,9 +1857,34 @@ function detectorAttributionPath(caseId: string, itemId: string, jobId?: string)
   return jobId ? `${region}/jobs/${encodeURIComponent(jobId)}` : region;
 }
 
-export async function request<T>(path: string, init?: RequestInit): Promise<T> {
+const investigationApi = /^\/api\/v1\/(?:fp-cases|fp-case-work-log|fp-reference-datasets|external-model-assets|external-model-profiles|external-model-runtimes|investigation)(?:\/|[?]|$)/;
+export type FalsePositiveWorkLogItem = {
+  id: string; case_id: string | null; item_id: string | null; created_at: string; progress: number;
+  source_id: string | null; profile_id: string | null; legacy: boolean; can_change: boolean; requires_folders: boolean; error: string | null;
+  task: "inference" | "trial" | "inspection" | "comparison" | "evaluation" | "experiment" | "batch" | "attribution";
+  state: "queued" | "running" | "succeeded" | "failed" | "cancelled" | "interrupted";
+  publication: "not_published" | "published" | "conflict";
+};
+export type FalsePositiveWorkLogDetail = {
+  item: FalsePositiveWorkLogItem; result: Record<string, unknown>; artifacts: Array<{ id: string; label: string }>;
+};
+export function investigationWorkspaceId() {
+  return new URLSearchParams(window.location.search).get("inv_workspace");
+}
+export function guardInvestigationWorkspace() {
+  const startingWorkspace = investigationWorkspaceId();
+  return () => {
+    if (startingWorkspace !== investigationWorkspaceId()) throw new Error("已切換工作區。請回原工作區重新送出這項操作。");
+  };
+}
+export function localApiUrl(path: string) {
   const base = window.NATIVEAPP_LOCAL_API || "";
-  const response = await fetch(base + path, {
+  const workspace = investigationWorkspaceId();
+  return base + path + (investigationApi.test(path) && workspace
+    ? `${path.includes("?") ? "&" : "?"}inv_workspace=${encodeURIComponent(workspace)}` : "");
+}
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(localApiUrl(path), {
     ...init,
     headers: { "Content-Type": "application/json", ...init?.headers },
   });
@@ -1832,7 +1908,7 @@ async function requestLabelingHandoff<T extends { handoff_id: string }>(path: st
 }
 
 async function uploadFile<T>(path: string, file: File): Promise<T> {
-  const response = await fetch((window.NATIVEAPP_LOCAL_API || "") + path, {
+  const response = await fetch(localApiUrl(path), {
     method: "POST",
     headers: { "Content-Type": "application/octet-stream" },
     body: file,
@@ -1843,6 +1919,11 @@ async function uploadFile<T>(path: string, file: File): Promise<T> {
     throw localApiError(body, `${action}（${response.status}）`);
   }
   return body as T;
+}
+
+function externalModelTrialPath(profileId: string, trialId?: string) {
+  const profile = "/api/v1/external-model-profiles/" + encodeURIComponent(profileId) + "/trials";
+  return trialId ? profile + "/" + encodeURIComponent(trialId) : profile;
 }
 
 export const api = {
@@ -2020,6 +2101,10 @@ export const api = {
   loadAnomalyModel: (modelId: string) => request<{ model: AnomalyModel }>(
     "/api/v1/anomaly/models/load",
     { method: "POST", body: JSON.stringify({ model_id: modelId }) },
+  ),
+  loadDatasetAnomalyModel: (folder: string, folderGrantId?: string | null) => request<{ model: AnomalyModel }>(
+    "/api/v1/anomaly/models/load",
+    { method: "POST", body: JSON.stringify({ training_folder: folder, folder_grant_id: folderGrantId }) },
   ),
   importAnomalyModel: (folder: string, folderGrantId?: string) => request<{ model: AnomalyModel }>(
     "/api/v1/anomaly/models/import",
@@ -2795,7 +2880,25 @@ export const api = {
   curationThumbnailUrl: (itemId: string) =>
     (window.NATIVEAPP_LOCAL_API || "") + "/api/v1/curation/items/" + encodeURIComponent(itemId) + "/thumbnail",
   falsePositiveCases: () => request<FalsePositiveCasesResponse>("/api/v1/fp-cases"),
-  externalModelProfiles: () => request<{ items: FalsePositiveExternalProfile[] }>("/api/v1/external-model-profiles"),
+  falsePositiveWorkLog: () => request<{ items: FalsePositiveWorkLogItem[] }>("/api/v1/fp-case-work-log"),
+  falsePositiveWorkLogDetail: (jobId: string, signal?: AbortSignal) =>
+    request<FalsePositiveWorkLogDetail>("/api/v1/fp-case-work-log/" + encodeURIComponent(jobId), { signal }),
+  falsePositiveWorkLogArtifactUrl: (jobId: string, artifact: string) =>
+    localApiUrl("/api/v1/fp-case-work-log/" + encodeURIComponent(jobId) + "/artifacts/" + encodeURIComponent(artifact)),
+  falsePositiveEffort: (caseId: string) => request<FalsePositiveEffortComparison>("/api/v1/fp-cases/" + encodeURIComponent(caseId) + "/effort"),
+  recordFalsePositiveEffort: (caseId: string, input: { expected_revision: number; minutes: number; mode: "add" | "set"; note: string }) =>
+    request<FalsePositiveCase>("/api/v1/fp-cases/" + encodeURIComponent(caseId) + "/effort", { method: "POST", body: JSON.stringify(input) }),
+  measureFalsePositiveEffort: (caseId: string, input: FalsePositiveEffortMeasurement & { expected_revision: number }) =>
+    request<FalsePositiveCase>("/api/v1/fp-cases/" + encodeURIComponent(caseId) + "/effort/measurements", { method: "POST", body: JSON.stringify(input) }),
+  correctFalsePositiveMeasurement: (caseId: string, index: number, input: { expected_revision: number; withdrawn: boolean; reason: string }) =>
+    request<FalsePositiveCase>("/api/v1/fp-cases/" + encodeURIComponent(caseId) + "/effort/measurements/" + index, { method: "PATCH", body: JSON.stringify(input) }),
+  externalModelProfiles: (includeArchived = false) =>
+    request<{ items: FalsePositiveExternalProfile[] }>("/api/v1/external-model-profiles" + (includeArchived ? "?include_archived=true" : "")),
+  updateExternalModelLibrary: (profileId: string, input: { expected_revision: number; archived: boolean; name: string }) =>
+    request<FalsePositiveExternalProfile>("/api/v1/external-model-profiles/" + encodeURIComponent(profileId) + "/library", {
+      method: "PATCH", body: JSON.stringify(input),
+    }),
+
   externalModelProfile: (profileId: string, revision: number) => request<FalsePositiveExternalProfile>(
     "/api/v1/external-model-profiles/" + encodeURIComponent(profileId) + `?revision=${revision}`),
   externalModelRuntimes: () => request<{ items: Array<{
@@ -2803,6 +2906,14 @@ export const api = {
   }> }>("/api/v1/external-model-runtimes"),
   uploadExternalModelAsset: (file: File) => uploadFile<FalsePositiveExternalAsset & { created_at: string }>(
     "/api/v1/external-model-assets?filename=" + encodeURIComponent(file.name), file),
+  externalModelWeightStatus: (profileId: string, revision: number, signal?: AbortSignal) =>
+    request<{ items: ExternalModelWeightAttachment[] }>("/api/v1/external-model-assets/reattach?" + new URLSearchParams({
+      profile_id: profileId, revision: String(revision),
+    }), { signal }),
+  reattachExternalModelWeight: (profileId: string, revision: number, target: ExternalModelWeightAttachment, file: File) =>
+    uploadFile<{ items: ExternalModelWeightAttachment[] }>("/api/v1/external-model-assets/reattach?" + new URLSearchParams({
+      profile_id: profileId, revision: String(revision), role: target.role, sha256: target.asset.sha256, filename: file.name,
+    }), file),
   inspectExternalModelAsset: (sha256: string, input: {
     runtime_id: ExternalYoloRuntimeId; trusted: boolean; head_path?: ExternalYoloHead;
   }) => request<{ inspection: ExternalYoloInspection }>(
@@ -2813,6 +2924,7 @@ export const api = {
   ),
   createExternalModelProfile: (input: {
     name: string; asset_sha256: string; config: Record<string, unknown>;
+    metadata?: { station_name: string; machine_rules: string };
     gradient_asset_sha256?: string; gradient_config?: Record<string, unknown>;
   }) => request<FalsePositiveExternalProfile>("/api/v1/external-model-profiles", {
     method: "POST",
@@ -2820,6 +2932,7 @@ export const api = {
   }),
   reviseExternalModelProfile: (profileId: string, input: {
     expected_revision: number; name?: string; asset_sha256?: string; config?: Record<string, unknown>;
+    metadata?: { station_name: string; machine_rules: string };
     gradient_asset_sha256?: string; gradient_config?: Record<string, unknown>;
   }) => request<FalsePositiveExternalProfile>(
     "/api/v1/external-model-profiles/" + encodeURIComponent(profileId), {
@@ -2827,6 +2940,19 @@ export const api = {
       body: JSON.stringify(input),
     },
   ),
+  externalModelTrials: (profileId: string) =>
+    request<{ items: ExternalModelTrial[] }>(externalModelTrialPath(profileId)),
+  createExternalModelTrial: (profileId: string, input: { profile_revision: number } &
+    ({ case_id: string; source_id: string } | { image: FalsePositiveSourceInput })) =>
+    request<ExternalModelTrial>(externalModelTrialPath(profileId), { method: "POST", body: JSON.stringify(input) }),
+  externalModelTrialResult: (profileId: string, trialId: string) =>
+    request<ExternalModelTrialResult>(externalModelTrialPath(profileId, trialId) + "/result"),
+  externalModelTrialPreviewUrl: (profileId: string, trialId: string, kind: "source" | "model_input") =>
+    localApiUrl(externalModelTrialPath(profileId, trialId) + "/" + kind + ".png"),
+  updateExternalModelTrial: (profileId: string, trialId: string, action: "cancel" | "retry") =>
+    request<ExternalModelTrial>(externalModelTrialPath(profileId, trialId) + "/" + action, { method: "POST" }),
+  publishExternalModelTrial: (profileId: string, trialId: string) =>
+    request<ExternalModelTrialPublication>(externalModelTrialPath(profileId, trialId) + "/publish", { method: "POST" }),
   runExternalModel: (caseId: string, input: {
     expected_revision: number; source_id: string; profile_id: string; profile_revision: number;
     reference?: Record<string, unknown>; score_atol: number; box_atol: number;
@@ -2862,10 +2988,10 @@ export const api = {
       },
     ),
   detectorAttributionArtifactUrl: (caseId: string, itemId: string, jobId: string, fileName: string, opacity?: number) =>
-    (window.NATIVEAPP_LOCAL_API || "") + detectorAttributionPath(caseId, itemId, jobId)
-      + "/artifacts/" + encodeURIComponent(fileName) + (opacity === undefined ? "" : `?opacity=${opacity}`),
+    localApiUrl(detectorAttributionPath(caseId, itemId, jobId)
+      + "/artifacts/" + encodeURIComponent(fileName) + (opacity === undefined ? "" : `?opacity=${opacity}`)),
   detectorAttributionEvidenceZipUrl: (caseId: string, itemId: string, jobId: string) =>
-    (window.NATIVEAPP_LOCAL_API || "") + detectorAttributionPath(caseId, itemId, jobId) + "/evidence.zip",
+    localApiUrl(detectorAttributionPath(caseId, itemId, jobId) + "/evidence.zip"),
   detectorAssessment: (caseId: string, itemId: string, jobId: string) =>
     request<DetectorAssessment>(detectorAttributionPath(caseId, itemId, jobId) + "/assessment"),
   setDetectorQuestion: (caseId: string, itemId: string, jobId: string, input: {
@@ -2886,8 +3012,8 @@ export const api = {
       method: "POST", body: JSON.stringify(input),
     }),
   externalModelInputPreviewUrl: (caseId: string, runId: string) =>
-    (window.NATIVEAPP_LOCAL_API || "") + "/api/v1/fp-cases/" + encodeURIComponent(caseId)
-      + "/external-runs/" + encodeURIComponent(runId) + "/input-preview.png",
+    localApiUrl("/api/v1/fp-cases/" + encodeURIComponent(caseId)
+      + "/external-runs/" + encodeURIComponent(runId) + "/input-preview.png"),
   externalModelEvidence: (caseId: string, runId: string) => requestGetBlob(
     "/api/v1/fp-cases/" + encodeURIComponent(caseId) + "/external-runs/"
       + encodeURIComponent(runId) + "/evidence.json",
@@ -3116,18 +3242,18 @@ export const api = {
       },
     ),
   falsePositiveCandidateImageUrl: (caseId: string, candidateId: string) =>
-    (window.NATIVEAPP_LOCAL_API || "") + "/api/v1/fp-cases/" + encodeURIComponent(caseId)
-      + "/candidates/" + encodeURIComponent(candidateId) + "/image",
+    localApiUrl("/api/v1/fp-cases/" + encodeURIComponent(caseId)
+      + "/candidates/" + encodeURIComponent(candidateId) + "/image"),
   falsePositiveSourceImageUrl: (caseId: string, sourceId: string) =>
-    (window.NATIVEAPP_LOCAL_API || "") + "/api/v1/fp-cases/" + encodeURIComponent(caseId)
-      + "/sources/" + encodeURIComponent(sourceId) + "/image",
+    localApiUrl("/api/v1/fp-cases/" + encodeURIComponent(caseId)
+      + "/sources/" + encodeURIComponent(sourceId) + "/image"),
   falsePositiveSearchImageUrl: (caseId: string, searchId: string, resultId: string) =>
-    (window.NATIVEAPP_LOCAL_API || "") + "/api/v1/fp-cases/" + encodeURIComponent(caseId)
-      + "/searches/" + encodeURIComponent(searchId) + "/results/" + encodeURIComponent(resultId) + "/image",
+    localApiUrl("/api/v1/fp-cases/" + encodeURIComponent(caseId)
+      + "/searches/" + encodeURIComponent(searchId) + "/results/" + encodeURIComponent(resultId) + "/image"),
 };
 
 async function requestBlob(path: string, body: unknown): Promise<Blob> {
-  const response = await fetch((window.NATIVEAPP_LOCAL_API || "") + path, {
+  const response = await fetch(localApiUrl(path), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -3140,7 +3266,7 @@ async function requestBlob(path: string, body: unknown): Promise<Blob> {
 }
 
 async function requestGetBlob(path: string): Promise<Blob> {
-  const response = await fetch((window.NATIVEAPP_LOCAL_API || "") + path);
+  const response = await fetch(localApiUrl(path));
   if (!response.ok) {
     const payload = await response.json().catch(() => null);
     throw localApiError(payload, document.documentElement.lang === "en" ? "Could not export the results." : "無法匯出結果。");

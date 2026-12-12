@@ -29,6 +29,87 @@ def saved_anomaly_model_dir(model_id: str) -> Path:
     return cache_root() / "react_anomaly_models" / model_id
 
 
+
+def dataset_anomaly_model_slot(training_folder: str) -> tuple[Path, str]:
+    from object_eval import dataset_cache_dir
+
+    folder = Path(training_folder).expanduser().resolve(strict=True)
+    if not folder.is_dir():
+        raise ValueError("訓練位置不是資料夾")
+    slot = dataset_cache_dir(folder, "anomaly_model")
+    directory = slot.parent.resolve()
+    root = cache_root()
+    if not directory.is_relative_to(root) or directory.is_relative_to(folder):
+        raise ValueError("模型暫存目錄必須在資料集之外的應用程式快取")
+    target = directory / slot.name
+    return target, ".lv_cache/" + target.relative_to(root).as_posix()
+
+
+def _dataset_slot_snapshot(slot: Path) -> Path:
+    snapshot = slot.resolve(strict=True)
+    if snapshot.parent != slot.parent / ".lv-model-versions":
+        raise ValueError("模型暫存目錄位置無效")
+    saved_anomaly_model_dir(snapshot.name)
+    return snapshot
+
+
+def _snapshot_matches_saved_model(snapshot: Path) -> bool:
+    manifest = snapshot / "manifest.json"
+    if manifest.is_symlink() or not manifest.is_file():
+        return False
+    return json.loads(manifest.read_text(encoding="utf-8")).get("model_id") == snapshot.name
+
+
+def publish_dataset_anomaly_model(model_id: str, training_folder: str) -> str | None:
+    slot, display = dataset_anomaly_model_slot(training_folder)
+    package = saved_anomaly_model_dir(model_id)
+    previous = None
+    if slot.is_symlink():
+        previous = _dataset_slot_snapshot(slot)
+        if not _snapshot_matches_saved_model(previous):
+            return None
+    elif slot.exists():
+        return None
+    slot.parent.mkdir(parents=True, exist_ok=True)
+    snapshots = slot.parent / ".lv-model-versions"
+    if snapshots.is_symlink():
+        raise ValueError("模型暫存目錄位置無效")
+    snapshots.mkdir(exist_ok=True)
+    snapshot = snapshots / model_id
+    with tempfile.TemporaryDirectory(prefix=".model-link-", dir=slot.parent) as stage:
+        link = Path(stage) / slot.name
+        # Streamlit can write to this path. Keep that compatibility copy
+        # independent from the immutable ID-addressed React package.
+        staged_package = Path(stage) / "package"
+        shutil.copytree(package, staged_package)
+        os.replace(staged_package, snapshot)
+        try:
+            link.symlink_to(os.path.relpath(snapshot, slot.parent), target_is_directory=True)
+            os.replace(link, slot)
+        except OSError:
+            shutil.rmtree(snapshot, ignore_errors=True)
+            raise
+    if previous is not None:
+        shutil.rmtree(previous, ignore_errors=True)
+    return display
+
+
+def load_dataset_anomaly_model(training_folder: str) -> tuple[dict, dict, str]:
+    slot, display = dataset_anomaly_model_slot(training_folder)
+    snapshot = _dataset_slot_snapshot(slot) if slot.is_symlink() else None
+    if snapshot and _snapshot_matches_saved_model(snapshot):
+        bundle, view = load_bundle(snapshot.name)
+    else:
+        # Existing Streamlit directories are read as-is, without modifying their packages.
+        bundle = load_legacy_bundle(snapshot or slot)
+        model_id = "am_" + os.urandom(8).hex()
+        saved = save_bundle(model_id, bundle, [training_folder])
+        view = _view(model_id, bundle, source="loaded", saved_at=saved["saved_at"])
+    bundle["_default_training_folder"] = training_folder
+    return bundle, view, display
+
+
+
 def scan_anomaly_candidates(model_dir: Path, targets: list[Path], objective: str, k: int, reference, *, resume: bool, progress) -> dict:
     from al_batch import run_batched
     from anomaly_bank_store import load_bank
@@ -797,7 +878,17 @@ def save_bundle(model_id: str, bundle: dict, selected_folders=(), *, destination
             json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8"
         )
         os.replace(staged, destination)
-        return _view(model_id, bundle, source="saved", saved_at=saved_at)
+        view = _view(model_id, bundle, source="saved", saved_at=saved_at)
+        if destination == saved_anomaly_model_dir(model_id) and bundle.get("_default_training_folder"):
+            try:
+                display = publish_dataset_anomaly_model(model_id, bundle["_default_training_folder"])
+            except (OSError, ValueError):
+                display = None
+            if display:
+                view["default_model_location"] = display
+            else:
+                view["default_location_unavailable"] = True
+        return view
     except Exception:
         shutil.rmtree(staged, ignore_errors=True)
         raise

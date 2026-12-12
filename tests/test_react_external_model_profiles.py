@@ -72,7 +72,7 @@ def test_onnx_deployment_can_pair_distinct_gradient_checkpoint_without_changing_
         registry.runtime_config(profile["id"], 1, gradient=True)
 
 
-def test_legacy_model_registry_is_read_only_and_missing_inspection_fails_closed(tmp_path):
+def test_legacy_model_registry_keeps_old_database_and_versions_while_allowing_updates(tmp_path):
     registry = ExternalModelRegistry(tmp_path)
     asset = registry.ingest(b"legacy checkpoint fixture", "detector.pt")
     legacy = tmp_path / "models"
@@ -97,6 +97,11 @@ def test_legacy_model_registry_is_read_only_and_missing_inspection_fails_closed(
     assert registry.runtime_config("model_legacy", 2)["model_path"].startswith(str(legacy_assets))
     with pytest.raises(ValueError, match="未完成受信任的檢查"):
         registry.runtime_config("model_legacy", 1)
-    with pytest.raises(ValueError, match="唯讀"):
-        registry.revise("model_legacy", 2)
+    revised = registry.revise("model_legacy", 2)
+    assert revised["revision"] == 3 and revised["legacy"]
+    assert registry.get("model_legacy", 2)["revision"] == 2
+    registry.update_library("model_legacy", 3, name="已更名", archived=True)
+    assert not registry.list()
+    restored = registry.update_library("model_legacy", 3, name="已更名", archived=False)
+    assert restored["name"] == "已更名" and not restored["archived"]
     assert path.read_bytes() == before

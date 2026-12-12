@@ -1,4 +1,4 @@
-import { request, type FalsePositiveCase, type FalsePositiveEvaluationJob, type FalsePositiveRegion } from "./api";
+import { localApiUrl, request, type FalsePositiveCase, type FalsePositiveEvaluationJob, type FalsePositiveRegion } from "./api";
 
 export type ExperimentMode = "brightness" | "occlusion";
 export type ExperimentRoi = FalsePositiveRegion["roi"];
@@ -84,5 +84,5 @@ export const falsePositiveExperimentApi = {
   publish: (caseId: string, jobId: string) =>
     request<PublishedExperiment>(`${jobPath(caseId, jobId)}/publish`, { method: "POST" }),
   artifact: (caseId: string, id: string, filename: string, published: boolean) =>
-    `${window.NATIVEAPP_LOCAL_API || ""}${published ? experimentPath(caseId, id) : jobPath(caseId, id)}/artifacts/${encodeURIComponent(filename)}`,
+    localApiUrl(`${published ? experimentPath(caseId, id) : jobPath(caseId, id)}/artifacts/${encodeURIComponent(filename)}`),
 };

@@ -1,4 +1,4 @@
-import { request } from "./api";
+import { localApiUrl, request } from "./api";
 
 const path = "/api/v1/fp-reference-datasets";
 
@@ -35,7 +35,6 @@ export type ReferenceDatasetPreview = ReferenceDatasetContents & { preview_id: s
 
 const previewPath = (previewId: string) => `${path}/previews/${encodeURIComponent(previewId)}`;
 const datasetPath = (datasetId: string) => `${path}/${encodeURIComponent(datasetId)}`;
-const apiBase = () => window.NATIVEAPP_LOCAL_API || "";
 
 export const referenceDatasetApi = {
   list: () => request<{ items: ReferenceDatasetSummary[] }>(path),
@@ -44,7 +43,7 @@ export const referenceDatasetApi = {
     const body = new FormData();
     files.forEach((file) => body.append("files", file, file.webkitRelativePath || file.name));
     body.append("options", JSON.stringify(options));
-    const response = await fetch(`${apiBase()}${path}/previews`, { method: "POST", body });
+    const response = await fetch(localApiUrl(`${path}/previews`), { method: "POST", body });
     const data = await response.json().catch(() => null);
     if (!response.ok) {
       const fallback = document.documentElement.lang === "en" ? "Dataset import failed" : "無法匯入資料集";
@@ -57,7 +56,7 @@ export const referenceDatasetApi = {
     request<ReferenceDataset>(previewPath(previewId), { method: "POST", body: JSON.stringify({ name }) }),
   discard: (previewId: string) => request<null>(previewPath(previewId), { method: "DELETE" }),
   previewImage: (previewId: string, imageId: string) =>
-    `${apiBase()}${previewPath(previewId)}/images/${encodeURIComponent(imageId)}`,
+    localApiUrl(`${previewPath(previewId)}/images/${encodeURIComponent(imageId)}`),
   datasetImage: (datasetId: string, imageId: string) =>
-    `${apiBase()}${datasetPath(datasetId)}/images/${encodeURIComponent(imageId)}`,
+    localApiUrl(`${datasetPath(datasetId)}/images/${encodeURIComponent(imageId)}`),
 };

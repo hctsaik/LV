@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type FalsePositiveCase, type FalsePositiveClaim } from "./api";
+import FalsePositiveReplyEditor from "./FalsePositiveReplyEditor";
 
 const claimKinds: Array<{ value: FalsePositiveClaim["kind"]; label: string }> = [
   { value: "fact", label: "確認事實" },
@@ -192,6 +193,7 @@ export default function FalsePositiveCaseReport({ caseData, onCaseUpdated }: Pro
           {editingId && <button type="button" className="fp-secondary-button" disabled={busy} onClick={cancelEdit}>取消編輯</button>}
         </div>
       </form>
+      <FalsePositiveReplyEditor caseData={caseData} onCaseUpdated={onCaseUpdated} />
     </section>
   );
 }

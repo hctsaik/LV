@@ -259,7 +259,11 @@ export default function AnomalyBankWorkspace({ active, models, connected, curati
     try {
       const result = await api.saveAnomalyModel(activeModel.model_id);
       setActiveModel(result.model);
-      setNotice("模型及人工標記已儲存，可在下次開啟時載入。");
+      setNotice(result.model.default_model_location
+        ? `模型及人工標記已儲存，並關聯至訓練資料夾（${result.model.default_model_location}）。`
+        : result.model.default_location_unavailable
+          ? "模型已儲存至模型清單，但無法更新資料集暫存位置；請從清單載入。"
+          : "模型及人工標記已儲存，可在下次開啟時載入。");
       await refreshModels();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "無法儲存模型。");
@@ -280,8 +284,8 @@ export default function AnomalyBankWorkspace({ active, models, connected, curati
     } finally { setWorking(false); }
   }
 
-  async function load(source: "saved" | "legacy" = "saved") {
-    const folder = legacyModelFolder.trim();
+  async function load(source: "saved" | "legacy" | "dataset" = "saved") {
+    const folder = source === "dataset" ? splitLines(foldersText)[0] || "" : legacyModelFolder.trim();
     if (source === "saved" ? !selectedSavedId : !folder) return;
     setWorking(true);
     setError("");
@@ -289,6 +293,7 @@ export default function AnomalyBankWorkspace({ active, models, connected, curati
     try {
       if (run && Object.keys(draftConfirmed).length) await api.preserveAnomalyReviewDraft(run.run_id, run.revision, draftConfirmed);
       const result = source === "saved" ? await api.loadAnomalyModel(selectedSavedId)
+        : source === "dataset" ? await api.loadDatasetAnomalyModel(folder, api.folderGrantIds([folder])[0])
         : await api.importAnomalyModel(folder, api.folderGrantIds([folder])[0] || undefined);
       setActiveModel(result.model);
       setSelectedSavedId(result.model.model_id);
@@ -298,7 +303,7 @@ export default function AnomalyBankWorkspace({ active, models, connected, curati
       setPrelabelClasses(result.model.summary.eligible_classes);
       setDraftConfirmed({});
       setSelectedCuration(new Set());
-      setNotice(source === "legacy" ? "已匯入舊版模型並將副本保存在 LV_CACHE_DIR。原始模型資料夾未變更。"
+      setNotice(source === "dataset" ? "已載入此訓練資料夾對應的模型。" : source === "legacy" ? "已匯入舊版模型並將副本保存在 LV_CACHE_DIR。原始模型資料夾未變更。"
         : "已從 LV_CACHE_DIR 載入模型；建模時的模型、解析度、分數依據與語義已鎖定。");
       await refreshModels();
     } catch (reason) {
@@ -784,6 +789,8 @@ export default function AnomalyBankWorkspace({ active, models, connected, curati
       <section className="anomaly-card" aria-labelledby="anomaly-persist-title">
         <h2 id="anomaly-persist-title">儲存或載入模型</h2>
         <p>儲存模型和人工標記，下次開啟時即可載入。</p>
+        <p>儲存時會關聯第一個訓練資料夾，下次重新選擇該資料夾即可載入對應模型。</p>
+        <button type="button" className="secondary-action" data-testid="anomaly-load-dataset-model" disabled={working || scoreWorking || !connected || !splitLines(foldersText).length} onClick={() => void load("dataset")}>載入此訓練資料夾的模型</button>
         <div className="anomaly-persist-controls">
           <label>已保存模型
             <select aria-label="已保存瑕疵偵測模型" data-testid="anomaly-saved-model" value={selectedSavedId} disabled={working || scoreWorking || savedModels.filter((item) => item.saved).length === 0} onChange={(event) => setSelectedSavedId(event.target.value)}>
@@ -871,6 +878,9 @@ export default function AnomalyBankWorkspace({ active, models, connected, curati
           <div><strong>{run.auroc === null ? "—" : run.auroc.toFixed(3)}</strong><span>確認標籤 AUROC</span></div>
           <small>結果 {run.run_id.slice(0, 12)} · {t("bank SHA-256", "參考庫 SHA-256")} {run.model_bank_sha256.slice(0, 16)}… · {t("revision", "評分版本")} {run.revision} · 已對應 {run.fewshot_aligned} 筆人工標記</small>
         </div>}
+        {run && run.skipped_count > 0 && <p className="alert alert-warning" role="status">已略過 {run.skipped_count} 張無法讀取的影像。</p>}
+        {run && run.n_objects > 0 && run.n_bad === run.n_objects && run.confirmed_count === 0 && !Object.values(draftConfirmed).some(Boolean) &&
+          <p className="alert alert-warning" role="status">全部物件都判為可疑，門檻尚未經人工確認校準。可框選確定正常的物件並套用標註，重新估計門檻。</p>}
       </section>
 
       {run && <AnomalyPatchPredictions key={`${run.run_id}-${run.revision}`} run={run} disabled={!connected || working || scoreWorking}

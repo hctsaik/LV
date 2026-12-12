@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import tempfile
 from collections.abc import Callable, Sequence
 from io import BytesIO
 from pathlib import Path
@@ -256,6 +258,43 @@ def legacy_object_crop_jpeg(image: Image.Image | None, bbox: Sequence[float], pa
         return None
 
 
+def _verified_source_image(path: Path, expected_sha: str) -> Image.Image:
+    try:
+        digest = hashlib.sha256()
+        with path.open("rb") as source, tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as copy:
+            while chunk := source.read(1024 * 1024):
+                digest.update(chunk)
+                copy.write(chunk)
+            if digest.hexdigest() != expected_sha:
+                raise VisualizationInputError("SOURCE_CHANGED", "影像在分析期間已變更，請重新開始分析。")
+            copy.seek(0)
+            image = safe_open_image(copy)
+            if image is None:
+                raise VisualizationInputError("SOURCE_CHANGED", "影像在分析期間無法讀取，請重新開始分析。")
+            return image
+    except OSError as exc:
+        raise VisualizationInputError("SOURCE_CHANGED", "影像在分析期間無法讀取，請重新開始分析。") from exc
+
+
+def _store_object_crop(content: bytes, cache_dir: Path) -> Path:
+    destination = cache_dir / (hashlib.sha256(content).hexdigest() + ".jpg")
+    temporary = None
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        if destination.is_file() and destination.read_bytes() == content:
+            return destination
+        with tempfile.NamedTemporaryFile(dir=cache_dir, prefix=".crop-", delete=False) as output:
+            temporary = Path(output.name)
+            output.write(content)
+        os.replace(temporary, destination)
+        return destination
+    except OSError as exc:
+        raise VisualizationInputError("CROP_CACHE_FAILED", "無法保存物件裁圖，請檢查快取空間與權限。") from exc
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def run_image_visualization(
     folders: Sequence[str | Path],
     model_name: str | None = None,
@@ -272,6 +311,7 @@ def run_image_visualization(
     object_policy: dict | None = None,
     label_overrides: dict[str, str] | None = None,
     object_label_overrides: dict[str, str] | None = None,
+    snapshot_object_crops: bool = False,
     umap_reference: bool = False,
     umap_rebuild: bool = False,
     model_loader: Callable[[str], Callable[[Path], np.ndarray]] = load_model,
@@ -464,6 +504,28 @@ def run_image_visualization(
         manifest_by_folder[folder] = update_manifest(folder, rows)
         paths_by_folder[folder] = [Path(record["path"]) for record in rows]
 
+    def load_verified_object_source(source: Path) -> Image.Image:
+        path = Path(source).resolve()
+        folder = folder_by_path[path]
+        expected_sha = manifest_by_folder[folder][rel_key(folder, path)]["sha256"]
+        return _verified_source_image(path, expected_sha)
+
+    object_crop_paths: list[Path] = []
+    if unit == "object" and (snapshot_object_crops or object_label_overrides):
+        previous_path = None
+        source_image = None
+        for record in records:
+            check_cancelled()
+            path = Path(record["path"]).resolve()
+            folder = folder_by_path[path]
+            if path != previous_path:
+                source_image = load_verified_object_source(path)
+                previous_path = path
+            content = legacy_object_crop_jpeg(source_image, record["bbox"], float(resolved_object_policy["pad"]))
+            if content is None:
+                raise VisualizationInputError("CROP_CACHE_FAILED", "無法建立物件裁圖，請重新開始分析。")
+            object_crop_paths.append(_store_object_crop(content, manifest_path_for(folder).parent / "object_crops"))
+
     if label_overrides and unit == "image":
         for record in source_records:
             path = Path(record["path"]).resolve()
@@ -473,15 +535,9 @@ def run_image_visualization(
             if corrected_label:
                 record["label"] = str(corrected_label)
     if object_label_overrides and unit == "object":
-        previous_path = None
-        image = None
-        for record in records:
+        for record, crop_path in zip(records, object_crop_paths):
             check_cancelled()
-            source = Path(record["path"])
-            if source != previous_path:
-                image, previous_path = safe_open_image(source), source
-            crop = legacy_object_crop_jpeg(image, record["bbox"], float(resolved_object_policy["pad"]))
-            digest = hashlib.sha256(crop).hexdigest() if crop else None
+            digest = crop_path.stem
             if digest in object_label_overrides:
                 record["label"] = object_label_overrides[digest]
 
@@ -535,6 +591,7 @@ def run_image_visualization(
                 progress=on_item,
                 model_loader=object_model_loader or model_loader,
                 cache_keys=cache_keys,
+                image_loader=load_verified_object_source if snapshot_object_crops else None,
             )
             for record, value in zip(records, short_px):
                 record["short_px"] = int(round(float(value)))
@@ -683,6 +740,7 @@ def run_image_visualization(
             "by_model": umap_reference_by_model,
         },
         "image_paths": [Path(record["path"]).resolve() for record in records],
+        **({"_object_crop_paths": object_crop_paths} if unit == "object" and snapshot_object_crops else {}),
         "_yolo_label_paths": [label_paths.get(record["path"]) for record in records] if mode == "detector" else [],
         # Keep the content identity aligned with the manifest keys used by
         # embedding extraction. The web adapter stores this privately so a

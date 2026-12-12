@@ -87,7 +87,7 @@ function CohortEditor({ target, busy, save }: {
   </form>;
 }
 
-function BatchMetrics({ batch }: { batch: DetectorAttributionBatchRecord }) {
+export function BatchMetrics({ batch }: { batch: DetectorAttributionBatchRecord }) {
   const { t } = useUiLanguage();
   const summary = batch.summary;
   const cohort = batch.cohort_summary;

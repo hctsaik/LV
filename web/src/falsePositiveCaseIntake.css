@@ -1,0 +1,25 @@
+.fp-case-filters { margin-top: 14px; }
+.fp-case-filters summary, .fp-create-card > summary, .fp-local-image-input summary {
+  color: var(--lv-ink);
+  cursor: pointer;
+  font-weight: 700;
+}
+.fp-create-card > summary > h2 { display: inline; }
+.fp-case-filters label {
+  display: grid;
+  gap: 4px;
+  margin-top: 10px;
+  color: var(--lv-muted);
+  font-size: 13px;
+}
+.fp-case-filters input, .fp-case-filters select {
+  width: 100%;
+  min-height: 36px;
+  padding: 5px 8px;
+  border: 1px solid var(--lv-border);
+  border-radius: 6px;
+  color: var(--lv-ink);
+  background: white;
+}
+.fp-local-image-input > :not(summary) { margin-top: 8px; }
+.fp-add-source-form .fp-local-image-input { grid-column: 1 / -1; }

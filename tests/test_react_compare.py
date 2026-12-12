@@ -275,6 +275,12 @@ def test_case_lv_web_02_obj_01_compares_shared_classes_and_keeps_boxes_private(
         response = client.get(url, params={"crop": True})
         assert response.headers["content-type"] == "image/jpeg"
         assert response.content == jpeg.getvalue()
+    original_crop = response.content
+    Image.new("RGB", (64, 64), (0, 255, 0)).save(path_a)
+    assert client.get(url, params={"crop": True}).content == original_crop
+    assert client.get(url).status_code == 409
+    path_a.unlink()
+    assert client.get(url, params={"crop": True}).content == original_crop
 
 
 def test_case_lv_web_02_state_01_compare_selection_adds_unique_original_images_to_curation(
@@ -485,5 +491,7 @@ def test_case_lv_web_02_obj_01_no_shared_classes_is_explicit_and_path_safe(tmp_p
 
     assert job["state"] == "failed"
     assert job["error"]["code"] == "NO_COMMON_CLASSES"
+    assert job["error"]["only_in_a"] == ["alpha"]
+    assert job["error"]["only_in_b"] == ["beta"]
     assert "no shared detection classes" in job["error"]["message"].lower()
     assert str(tmp_path) not in job["error"]["message"]

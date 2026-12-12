@@ -234,6 +234,8 @@ function DiagnosticGradcamChecks({ result }: { result: DiagnosticExplanationResu
   const { t } = useUiLanguage();
   const head = result.head_diagnostics;
   const sample = result.sample_oof;
+  const perClass = head?.per_class as Record<string, Record<string, number>> | undefined;
+  const targetMetrics = result.target_class ? perClass?.[result.target_class] : undefined;
   const faithfulness = result.faithfulness;
   const marginDrops = faithfulness?.margin_drops as Record<string, unknown> | undefined;
   const percent = (value: unknown) => typeof value === "number" ? `${(value * 100).toFixed(1)}%` : "—";
@@ -241,6 +243,8 @@ function DiagnosticGradcamChecks({ result }: { result: DiagnosticExplanationResu
   return <section className="diagnostic-checks" aria-label={t("Model improvement evidence", "模型改善判讀")}>
     {result.runner_up_class && <p>{t("Runner-up", "次高分")} {result.runner_up_class} {percent(result.runner_up_probability)} · {t("Probability gap", "機率差")} {percent(result.probability_margin)}</p>}
     {head?.available === true && <p>{t("Classifier OOF", "分類頭交叉驗證（OOF）")} · {t("Balanced accuracy", "平衡準確率")} {percent(head.balanced_accuracy)} · macro-F1 {percent(head.macro_f1)} · {String(head.n_splits ?? "—")} {t("folds", "折")}</p>}
+    {targetMetrics && <p>{result.target_class} · precision {percent(targetMetrics.precision)} · recall {percent(targetMetrics.recall)} · F1 {percent(targetMetrics.f1)} · support {targetMetrics.support}</p>}
+    {result.probability_calibrated !== undefined && <p>{t("Probability", "機率")} · {result.probability_calibrated ? t("calibrated", "已校準") : t("uncalibrated", "未校準")}</p>}
     {sample && <p>{t("Selected image OOF", "本影像交叉驗證（OOF）")} · {t("Actual", "標註類別")} {String(sample.actual ?? "—")} · {t("Predicted", "預測類別")} {String(sample.predicted ?? "—")} · {percent(sample.confidence)}</p>}
     {faithfulness && <p className="diagnostic-faithfulness" data-testid="diagnostic-faithfulness">
       {t("Occlusion faithfulness:", "遮罩驗證")} {t(String(faithfulness.status || "not available"), faithfulness.status === "supported" ? "通過" : faithfulness.status === "weak" ? "證據偏弱" : "未能驗證")}
@@ -746,7 +750,7 @@ export default function App() {
   const [predictionFolder, setPredictionFolder] = useState(savedSetup.predictionFolder);
   const [initialCaseLink, setInitialCaseLink] = useState(readInitialCaseLink);
   const [detectorCaseLink, setDetectorCaseLink] = useState(initialCaseLink?.diagnostic ? initialCaseLink : null);
-  const [activeTool, setActiveTool] = useState<Workspace>(detectorCaseLink ? "diagnostics" : initialCaseLink ? "false_positive" : "visualize");
+  const [activeTool, setActiveTool] = useState<Workspace>(detectorCaseLink ? "diagnostics" : initialCaseLink || new URLSearchParams(window.location.search).has("inv_workspace") || new URLSearchParams(window.location.search).get("inv_view") === "cases" ? "false_positive" : "visualize");
   const [feedbackRequest, setFeedbackRequest] = useState(0);
   const [labelQualityMounted, setLabelQualityMounted] = useState(false);
   const [mountedWorkspaces, setMountedWorkspaces] = useState<Set<Workspace>>(() => new Set());
@@ -1075,9 +1079,11 @@ export default function App() {
       restoringView.current = false;
       return;
     }
-    const preferredModel = run.models.includes("dinov2_vitb14") ? "dinov2_vitb14" : run.models[0];
+    const preferredModel = run.models.includes(activeModelId) ? activeModelId
+      : run.models.includes("dinov2_vitb14") ? "dinov2_vitb14" : run.models[0];
     const availableForModel = run.views.filter((view) => view.model_id === preferredModel);
-    const preferredMethod = availableForModel.find((view) => view.method === "sumap") || availableForModel[0];
+    const preferredMethod = availableForModel.find((view) => view.method === activeMethod)
+      ?? availableForModel.find((view) => view.method === "sumap") ?? availableForModel[0];
     setActiveModelId(preferredModel || "");
     setActiveMethod(preferredMethod?.method || "pca");
   }, [run]);
@@ -2027,15 +2033,19 @@ export default function App() {
     resetResultViewport();
   }
 
-  function resetResultViewport() {
+  function resetResultSelection() {
     closeSimilarSearch();
     clearSelection();
     setSelectedBlock(null);
     setBlockData(null);
-    setLabelFilter("all");
-    setSplitFilter("all");
     setHiddenLegendSeries(new Set());
     setObjectImageView("crop");
+  }
+
+  function resetResultViewport() {
+    resetResultSelection();
+    setLabelFilter("all");
+    setSplitFilter("all");
     setDimension(2);
   }
 
@@ -2132,13 +2142,22 @@ export default function App() {
       if (!latest.run_id) throw new Error(t("The worker completed without returning a run result.", "分析服務已完成，但未回傳結果。"));
       const result = await api.run(latest.run_id);
       if (!submission.showResult) return;
-      resetResultViewport();
+      if (run) {
+        resetResultSelection();
+        setLabelFilter((label) => result.records.some((record) => record.label === label) ? label : "all");
+        setSplitFilter((split) => result.records.some((record) => record.split === split) ? split : "all");
+        if (result.records.length < 3 || !result.records.some((record) => record.label !== result.records[0].label)) {
+          setPlotColorBy("class");
+        }
+      } else {
+        resetResultViewport();
+        setPlotColorBy("class");
+      }
       setRun(result);
       setCurrentRunId(latest.run_id);
       setLastRunSetup({ key: currentSetup, folders: submittedFolders });
       discardModeSnapshot();
       setModeUndo(null);
-      setPlotColorBy("class");
       setDisagreementResponse(null);
       if (umapReferenceEnabled && result.umap_reference?.enabled) setUmapRebuildRequested(false);
       const demoNotice = demo ? t("The detector sample is ready. Your own analysis setup is still available.", "偵測範例已完成。原先的分析設定已保留。") : "";

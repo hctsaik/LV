@@ -104,12 +104,14 @@ export default function CoverageWorkspace({
   const [rootCauses, setRootCauses] = useState<CoverageRootCauses | null>(null);
   const [rootCauseBusy, setRootCauseBusy] = useState(false);
   const [rootCauseError, setRootCauseError] = useState("");
+  const [rootCauseOpen, setRootCauseOpen] = useState(false);
   const [classFilter, setClassFilter] = useState("");
   const { minShortPx, confidenceMin, confidenceMax, setMinShortPx, setConfidenceMin, setConfidenceMax } = objectFilters;
   const [colorMode, setColorMode] = useState<"class" | "sparsity">("class");
   const [run, setRun] = useState<CoverageRun | null>(null);
   const [attributeRun, setAttributeRun] = useState<CoverageRun | null>(null);
   const objectRunId = useRef<string | null>(null);
+  const activeSourceKey = useRef<string | null>(null);
   const [viewMode, setViewMode] = useState<"embedding" | "attribute">("embedding");
   const [objectView, setObjectView] = useState<CoverageObjectView | null>(null);
   const [job, setJob] = useState<JobStatus | null>(null);
@@ -154,7 +156,13 @@ export default function CoverageWorkspace({
     setRootCauses(null);
     setRootCauseBusy(false);
     setRootCauseError("");
-  }, [run?.run_id, objectView, k, s1Consistency]);
+    if (!active || !rootCauseOpen || !run || busy || projectionBusy || sparsityBusy || coverageObjectMode === "blocks") return;
+    const timer = window.setTimeout(() => void diagnoseCoverage(), 200);
+    return () => {
+      window.clearTimeout(timer);
+      rootCauseRequest.current?.abort();
+    };
+  }, [active, rootCauseOpen, run?.run_id, objectView, k, s1Consistency, busy, projectionBusy, sparsityBusy, coverageObjectMode]);
 
   const classNames = classFile?.names || classNamesDraft.split(/[,，\r\n]+/).map((name) => name.trim()).filter(Boolean);
 
@@ -591,6 +599,8 @@ export default function CoverageWorkspace({
     const requestedObjectMode = options.objectMode ?? coverageObjectMode;
     const requestedMethod = options.method ?? method;
     const requestedK = options.k ?? k;
+    const sourceKey = JSON.stringify([analysisFolders, modelId, classNames]);
+    const preserveAttributeRun = options.preserveAttributeRun && activeSourceKey.current === sourceKey;
     setSetupOpen(false);
     setBusy(true);
     ++candidateViewRequest.current;
@@ -624,12 +634,12 @@ export default function CoverageWorkspace({
         throw new Error(t("Coverage analysis did not finish. Retry after checking the local worker.", "覆蓋分析未完成。請檢查本機服務後再試。"));
       }
       const coverageRun = await api.coverageRun(status.run_id);
-      objectRunId.current = coverageRun.unit === "object" ? coverageRun.run_id : null;
-      if (!options.preserveAttributeRun) {
-        const imageRunId = coverageRun.unit === "image" ? coverageRun.run_id : coverageRun.unit_run_ids?.image;
-        setAttributeRun(imageRunId ? await api.coverageRun(imageRunId) : null);
-      }
+      const imageRunId = coverageRun.unit === "image" ? coverageRun.run_id : coverageRun.unit_run_ids?.image;
+      const nextAttributeRun = !preserveAttributeRun && imageRunId ? await api.coverageRun(imageRunId) : null;
       await installCoverageRun(coverageRun, requestedView, requestedObjectMode, demo, { method: requestedMethod, k: requestedK });
+      objectRunId.current = coverageRun.unit === "object" ? coverageRun.run_id : null;
+      if (!preserveAttributeRun) setAttributeRun(nextAttributeRun);
+      activeSourceKey.current = sourceKey;
     } catch (reason) {
       setSetupOpen(true);
       setError(reason instanceof Error ? reason.message : t("Coverage analysis failed.", "覆蓋分析失敗。"));
@@ -760,6 +770,13 @@ export default function CoverageWorkspace({
     overrides: { objectMode?: "scatter" | "blocks"; method?: ProjectionMethod; k?: number } = {},
   ) {
     if (!run) return;
+    const pendingFolder = folderDraft.trim();
+    const analysisFolders = pendingFolder && !folders.includes(pendingFolder) ? [...folders, pendingFolder] : folders;
+    const sourceChanged = activeSourceKey.current !== JSON.stringify([analysisFolders, modelId, classNames]);
+    if (sourceChanged) {
+      await startAnalysis(undefined, false, { view: nextView, unit: nextUnit, ...overrides });
+      return;
+    }
     if (run.unit === nextUnit) {
       if (nextView === "embedding" && run.unit === "image"
         && (run.points.length !== run.records.length || run.sparsity.length !== run.records.length)) {
@@ -840,7 +857,7 @@ export default function CoverageWorkspace({
     const requestedUnit = nextView === "attribute"
       ? "image"
       : unit === "auto" ? (availableUnits.includes("object") ? "object" : "image") : unit;
-    if (availableUnits.includes(requestedUnit) && run.unit !== requestedUnit) {
+    if (availableUnits.includes(requestedUnit)) {
       void activateCoverageUnit(requestedUnit, nextView);
       return;
     }
@@ -1730,15 +1747,15 @@ export default function CoverageWorkspace({
                 </div>
               ) : <p className="coverage-empty-selection">{t("There are no images to display.", "目前沒有可顯示的影像。")}</p>}
             </section>
-            {coverageObjectMode !== "blocks" && <details className="coverage-details coverage-root-causes" data-testid="coverage-root-causes">
+            {coverageObjectMode !== "blocks" && <details className="coverage-details coverage-root-causes" data-testid="coverage-root-causes" onToggle={(event) => setRootCauseOpen(event.currentTarget.open)}>
               <summary>{t("Root causes: Would collecting more data help? (H1–H5)", "根因：這些稀疏區補資料有沒有用？（H1–H5 誠實閘）")}</summary>
               <label className="field-label" htmlFor="coverage-s1-consistency">{t("S1 human consistency (quiz or gauge study)", "S1 此概念的人類一致性（來自組考卷／gauge study）")}</label>
-              <input id="coverage-s1-consistency" data-testid="coverage-s1-consistency" type="number" min={0} max={1} step={0.01} value={s1Consistency}
+              <input id="coverage-s1-consistency" data-testid="coverage-s1-consistency" type="range" min={0} max={1} step={0.01} value={s1Consistency}
                 onChange={(event) => {
                   if (!Number.isFinite(event.target.valueAsNumber)) return;
                   setS1Consistency(Math.min(1, Math.max(0, event.target.valueAsNumber)));
                   setS1Edited(true);
-                }} />
+                }} /> <output htmlFor="coverage-s1-consistency">{s1Consistency.toFixed(2)}</output>
               <button type="button" className="workspace-secondary" data-testid="coverage-root-run" disabled={rootCauseBusy || projectionBusy || sparsityBusy}
                 onClick={() => void diagnoseCoverage()}>{rootCauseBusy ? t("Analyzing…", "判讀中…") : t("Analyze root causes", "判讀稀疏區根因")}</button>
               {rootCauseError && <p role="alert">{rootCauseError}</p>}
@@ -1779,6 +1796,8 @@ export default function CoverageWorkspace({
                     <article><strong>{candidateView.radius == null ? "—" : candidateView.radius.toFixed(3)}</strong><span>{t("Main-neighborhood radius", "主資料鄰域半徑")}</span></article>
                   </div>
                 )}
+                {candidateView && candidateRole === "reference" && candidateView.recall != null && candidateView.recall < 0.5 &&
+                  <p className="alert alert-warning" role="status">{t("Reference coverage is below 50%; this dataset may not represent the reference well enough for reliable comparisons.", "參照覆蓋率低於 50%，資料代表性可能不足，跨版本比較可能不可靠。")}</p>}
                 {candidateView && candidateRole === "reference" && candidateView.class_gaps.length > 0 && (
                   <div className="coverage-class-gaps">
                     <h4>{t("Class alignment and reference gaps", "類別對齊與參照缺口")}</h4>

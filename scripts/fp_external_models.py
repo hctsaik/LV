@@ -98,6 +98,7 @@ class ExternalModelRegistry:
         with self._connect() as con:
             con.execute("CREATE TABLE IF NOT EXISTS assets (sha TEXT PRIMARY KEY, body TEXT NOT NULL)")
             con.execute("CREATE TABLE IF NOT EXISTS profiles (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, created_at TEXT NOT NULL)")
+            con.execute("CREATE TABLE IF NOT EXISTS profile_library (id TEXT PRIMARY KEY, name TEXT NOT NULL, archived INTEGER NOT NULL)")
             con.execute("CREATE TABLE IF NOT EXISTS revisions (id TEXT NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(id, revision))")
             con.execute("CREATE TABLE IF NOT EXISTS inspections (sha TEXT NOT NULL, runtime TEXT NOT NULL, head TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(sha, runtime, head))")
 
@@ -177,6 +178,58 @@ class ExternalModelRegistry:
     def asset_path(self, sha: str, *, verify: bool = True) -> Path:
         return self._asset_path(self.root, self.asset(sha), verify=verify)
 
+    def attachment_status(self, profile_id: str, revision: int) -> list[dict]:
+        profile = self.get(profile_id, revision)
+        root = self.legacy_root if profile.get("legacy") else self.root
+        items = []
+        for role, asset in (("deployment", profile["asset"]), ("gradient", profile.get("gradient_asset"))):
+            if not asset:
+                continue
+            try:
+                self._asset_path(root, asset, verify=False)
+                available = True
+            except ValueError:
+                available = False
+            items.append({"role": role, "asset": asset, "available": available})
+        return items
+
+    def prepare_reattachment(self, profile_id: str, revision: int, role: str, expected_sha: str) -> tuple[dict, Path]:
+        profile = self.get(profile_id, revision)
+        asset = profile.get("gradient_asset") if role == "gradient" else profile["asset"]
+        if not asset or asset["sha256"] != expected_sha:
+            raise ValueError("模型權重與所選版本紀錄的 SHA-256 不符")
+        if profile.get("legacy"):
+            with self._legacy_connect() as con:
+                row = con.execute("SELECT body FROM assets WHERE sha=?", (expected_sha,)).fetchone() if con else None
+            if row is None:
+                raise ValueError("找不到該版本的舊版權重紀錄")
+            registered = json.loads(row[0])
+            root = self.legacy_root
+        else:
+            registered = self.asset(expected_sha)
+            root = self.root
+        relative = f"assets/{expected_sha}.{asset['format']}"
+        if (asset["format"] not in {"onnx", "pt"} or registered.get("relative_path") != relative
+                or any(registered.get(key) != asset[key] for key in ("sha256", "format", "size"))):
+            raise ValueError("權重紀錄與所選模型版本不符")
+        destination = root / relative
+        if destination.parent.resolve() != destination.parent or destination.is_symlink():
+            raise ValueError("模型權重儲存位置無效")
+        destination.parent.mkdir(exist_ok=True)
+        return registered, destination
+
+    def reattach_file(self, staged: Path, filename: str, asset: dict, destination: Path) -> None:
+        if Path(_safe_filename(filename)).suffix != f".{asset['format']}":
+            raise ValueError("請選擇與原始模型相同的檔案格式")
+        if staged.stat().st_size != asset["size"] or _digest_file(staged) != asset["sha256"]:
+            raise ValueError("檔案的 SHA-256 與此模型版本紀錄不符，請選擇原始權重")
+        try:
+            # Publish only if the original location is still vacant.
+            os.link(staged, destination)
+        except FileExistsError:
+            if destination.is_symlink() or not destination.is_file() or _digest_file(destination) != asset["sha256"]:
+                raise ValueError("原位置已有不同內容，已保留現有檔案") from None
+
     @staticmethod
     def _asset_path(root: Path, asset: dict, *, verify: bool = True) -> Path:
         relative = f"assets/{asset['sha256']}.{asset['format']}"
@@ -243,8 +296,23 @@ class ExternalModelRegistry:
         checked, inspection = self._profile_config(config, asset)
         return {"gradient_asset": _public_asset(asset), "gradient_config": checked, "gradient_inspection": inspection}
 
+    @staticmethod
+    def _field_metadata(metadata: dict | None) -> dict:
+        if metadata is None:
+            return {}
+        if not isinstance(metadata, dict) or set(metadata) - {"station_name", "machine_rules"}:
+            raise ValueError("現場資訊格式無效")
+        station = metadata.get("station_name", "")
+        rules = metadata.get("machine_rules", "")
+        if not isinstance(station, str) or not isinstance(rules, str) or len(station) > 240 or len(rules) > 4000:
+            raise ValueError("現場站點或機台規則格式無效")
+        return {"station_name": station.strip(), "machine_rules": rules.strip(),
+                "field_provenance": {"station_name": "user_reported" if station.strip() else "unknown",
+                                     "machine_rules": "user_reported_unverified" if rules.strip() else "unknown"}}
+
     def create(self, name: str, asset_sha256: str, config: dict, *,
-               gradient_asset_sha256: str | None = None, gradient_config: dict | None = None) -> dict:
+               gradient_asset_sha256: str | None = None, gradient_config: dict | None = None,
+               metadata: dict | None = None) -> dict:
         label = str(name).strip()[:240]
         if not label:
             raise ValueError("請輸入模型設定名稱")
@@ -258,6 +326,7 @@ class ExternalModelRegistry:
             "revision": 1,
             "name": label,
             "created_at": _now(),
+            "metadata": self._field_metadata(metadata),
             "asset": _public_asset(asset),
             "config": checked,
             **({"inspection": inspection} if inspection else {}),
@@ -276,24 +345,45 @@ class ExternalModelRegistry:
                 return self._legacy_profile(profile_id, revision)
             selected = revision or int(profile[0])
             row = con.execute("SELECT body FROM revisions WHERE id=? AND revision=?", (profile_id, selected)).fetchone()
+            library = con.execute("SELECT name, archived FROM profile_library WHERE id=?", (profile_id,)).fetchone()
         if row is None:
             raise ValueError("找不到外部模型設定版本")
         body = json.loads(row[0])
         body["latest_revision"] = int(profile[0])
+        body["archived"] = bool(library and library["archived"])
+        if revision is None and library:
+            body["name"] = library["name"]
         return body
 
-    def list(self) -> list[dict]:
+    def list(self, *, include_archived: bool = False) -> list[dict]:
         with self._connect() as con:
             ids = con.execute("SELECT id FROM profiles ORDER BY created_at DESC").fetchall()
         profiles = [self.get(row[0]) for row in ids]
         with self._legacy_connect() as con:
             if con is not None:
-                for row in con.execute("SELECT id FROM profiles WHERE archived=0"):
+                for row in con.execute("SELECT id FROM profiles"):
                     try:
                         profiles.append(self._legacy_profile(row[0], None))
                     except ValueError:
                         continue
-        return sorted(profiles, key=lambda profile: profile["created_at"], reverse=True)
+        return sorted((profile for profile in profiles if include_archived or not profile.get("archived")),
+                      key=lambda profile: profile["created_at"], reverse=True)
+
+    def update_library(self, profile_id: str, expected_revision: int, *, name: str, archived: bool) -> dict:
+        name = name.strip()
+        if not name:
+            raise ValueError("請輸入模型顯示名稱")
+        current = self.get(profile_id)
+        with self._connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute("SELECT revision FROM profiles WHERE id=?", (profile_id,)).fetchone()
+            overlay = con.execute("SELECT MAX(revision) AS revision FROM revisions WHERE id=?", (profile_id,)).fetchone()
+            latest = row["revision"] if row else max(current["latest_revision"], overlay["revision"] or 0)
+            if latest != expected_revision:
+                raise ValueError("模型設定已在另一個視窗更新，請重新載入")
+            con.execute("INSERT INTO profile_library VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, archived=excluded.archived",
+                        (profile_id, name, int(archived)))
+        return self.get(profile_id)
 
     @contextmanager
     def _legacy_connect(self):
@@ -313,8 +403,21 @@ class ExternalModelRegistry:
             profile = con.execute("SELECT * FROM profiles WHERE id=?", (profile_id,)).fetchone() if con is not None else None
             if profile is None:
                 raise ValueError("找不到外部模型設定")
-            row = con.execute("SELECT body FROM revisions WHERE id=? AND revision=?",
-                              (profile_id, revision or profile["revision"])).fetchone()
+            legacy_revision = int(profile["revision"])
+            with self._connect() as overlay_db:
+                maximum = overlay_db.execute("SELECT MAX(revision) FROM revisions WHERE id=?", (profile_id,)).fetchone()[0]
+                library = overlay_db.execute("SELECT name, archived FROM profile_library WHERE id=?", (profile_id,)).fetchone()
+                latest = max(legacy_revision, maximum or 0)
+                selected = revision or latest
+                overlay = overlay_db.execute("SELECT body FROM revisions WHERE id=? AND revision=?", (profile_id, selected)).fetchone()
+            if overlay:
+                value = json.loads(overlay[0])
+                value["latest_revision"] = latest
+                value["archived"] = bool(library["archived"]) if library else bool(profile["archived"])
+                if revision is None and library:
+                    value["name"] = library["name"]
+                return value
+            row = con.execute("SELECT body FROM revisions WHERE id=? AND revision=?", (profile_id, selected)).fetchone()
             if row is None:
                 raise ValueError("找不到外部模型設定版本")
             snapshot = json.loads(row[0])
@@ -337,8 +440,11 @@ class ExternalModelRegistry:
                 pass
             return None
 
-        return {"schema_version": 1, "legacy": True, "id": profile_id, "name": profile["name"],
-                "revision": snapshot["revision"], "latest_revision": profile["revision"], "created_at": snapshot["created_at"],
+        return {"schema_version": 1, "legacy": True, "id": profile_id,
+                "name": library["name"] if revision is None and library else profile["name"],
+                "archived": bool(library["archived"]) if library else bool(profile["archived"]),
+                "revision": snapshot["revision"], "latest_revision": latest, "created_at": snapshot["created_at"],
+                "metadata": {key: metadata[key] for key in ("station_name", "machine_rules", "field_provenance") if key in metadata},
                 "asset": _public_asset(asset), "config": config, "inspection": saved_inspection(asset, config),
                 "gradient_asset": _public_asset(gradient), "gradient_config": gradient_config if gradient else None,
                 "gradient_inspection": saved_inspection(gradient, gradient_config)}
@@ -353,10 +459,57 @@ class ExternalModelRegistry:
         config: dict | None = None,
         gradient_asset_sha256: str | None = None,
         gradient_config: dict | None = None,
+        metadata: dict | None = None,
     ) -> dict:
         current = self.get(profile_id)
         if current.get("legacy"):
-            raise ValueError("舊版模型設定為唯讀；請重新匯入模型建立新設定")
+            if current.get("archived"):
+                raise ValueError("請先恢復已封存的模型")
+            if current["latest_revision"] != expected_revision:
+                raise ValueError("模型設定已在另一個視窗更新，請重新載入")
+            if asset_sha256 and asset_sha256 != current["asset"]["sha256"] or gradient_asset_sha256:
+                raise ValueError("舊模型可修改設定；如需更換權重，請以新模型匯入。")
+            next_name = current["name"] if name is None else str(name).strip()[:240]
+            if not next_name:
+                raise ValueError("請輸入模型設定名稱")
+            supplied = config if config is not None else current["config"]
+            if not isinstance(supplied, dict) or set(supplied) - (set(DEFAULT_CONFIG) | set(YOLO_CONFIG_FIELDS)) or "model_path" in supplied:
+                raise ValueError("模型設定不得指定本機路徑或包含未支援欄位")
+            defaults = {}
+            if current["asset"]["format"] == "pt":
+                inspection = current.get("inspection")
+                if not inspection:
+                    raise ValueError("此 checkpoint 未完成受信任的檢查；請重新匯入並檢查")
+                defaults = _checked_inspection(current["asset"]["sha256"], inspection)["default_config"]
+                for key in YOLO_CONFIG_FIELDS:
+                    if key in supplied and supplied[key] != defaults.get(key):
+                        raise ValueError("YOLO 設定與已檢查的 checkpoint 不符")
+            checked = config_checked({**{k: v for k, v in defaults.items() if k in DEFAULT_CONFIG},
+                                      **{k: v for k, v in supplied.items() if k in DEFAULT_CONFIG},
+                                      "model_path": "internal-content-addressed"})
+            checked.pop("model_path", None)
+            if defaults:
+                if any(checked.get(key) != defaults.get(key) for key in ("output_format", "class_names")):
+                    raise ValueError("YOLO 類別與輸出結構必須符合已檢查的 checkpoint")
+                checked.update({key: value for key, value in defaults.items() if key in YOLO_CONFIG_FIELDS})
+            body = {**current, "revision": expected_revision + 1, "name": next_name, "config": checked}
+            if metadata is not None:
+                body["metadata"] = self._field_metadata(metadata)
+            body.pop("latest_revision", None)
+            body.pop("archived", None)
+            with self._connect() as con:
+                con.execute("BEGIN IMMEDIATE")
+                maximum = con.execute("SELECT MAX(revision) FROM revisions WHERE id=?", (profile_id,)).fetchone()[0] or 0
+                if maximum > expected_revision:
+                    raise ValueError("模型設定已在另一個視窗更新，請重新載入")
+                library = con.execute("SELECT archived FROM profile_library WHERE id=?", (profile_id,)).fetchone()
+                if library and library["archived"]:
+                    raise ValueError("請先恢復已封存的模型")
+                con.execute("INSERT INTO revisions VALUES (?,?,?)", (profile_id, expected_revision + 1, _json(body)))
+                con.execute("INSERT INTO profile_library VALUES (?,?,0) ON CONFLICT(id) DO UPDATE SET name=excluded.name", (profile_id, next_name))
+            return self.get(profile_id)
+        if current.get("archived"):
+            raise ValueError("請先恢復已封存的模型")
         if current["revision"] != expected_revision:
             raise ValueError("模型設定已在另一個視窗更新，請重新載入")
         next_name = current["name"] if name is None else str(name).strip()[:240]
@@ -373,6 +526,8 @@ class ExternalModelRegistry:
             "asset": _public_asset(asset),
             "config": checked,
         }
+        if metadata is not None:
+            body["metadata"] = self._field_metadata(metadata)
         body.pop("inspection", None)
         if inspection is not None:
             body["inspection"] = inspection
@@ -380,15 +535,19 @@ class ExternalModelRegistry:
             gradient_sha = gradient_asset_sha256 or (current.get("gradient_asset") or {}).get("sha256")
             body.update(self._gradient(gradient_sha, gradient_config if gradient_config is not None else current.get("gradient_config")))
         body.pop("latest_revision", None)
+        body.pop("archived", None)
         with self._connect() as con:
             con.execute("BEGIN IMMEDIATE")
             row = con.execute("SELECT revision FROM profiles WHERE id=?", (profile_id,)).fetchone()
             if row is None or int(row[0]) != expected_revision:
                 raise ValueError("模型設定已在另一個視窗更新，請重新載入")
+            library = con.execute("SELECT archived FROM profile_library WHERE id=?", (profile_id,)).fetchone()
+            if library and library["archived"]:
+                raise ValueError("請先恢復已封存的模型")
             con.execute("INSERT INTO revisions VALUES (?,?,?)", (profile_id, expected_revision + 1, _json(body)))
             con.execute("UPDATE profiles SET revision=? WHERE id=?", (expected_revision + 1, profile_id))
-        body["latest_revision"] = expected_revision + 1
-        return body
+            con.execute("UPDATE profile_library SET name=? WHERE id=?", (next_name, profile_id))
+        return self.get(profile_id)
 
     def runtime_config(self, profile_id: str, revision: int | None = None, *, gradient: bool = False) -> dict:
         profile = self.get(profile_id, revision)

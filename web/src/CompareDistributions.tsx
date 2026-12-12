@@ -966,7 +966,11 @@ export default function CompareDistributions({
   })).size;
   const objectCropGallery = run?.unit === "object" && galleryView === "crop";
   const selectedPlotPoints = projection?.points.filter((point) => pointRefs.includes(pointKey(point))) ?? [];
-  const feedback = (error || notice) && <div className={"alert " + (error ? "alert-error" : "alert-info")} role={error ? "alert" : "status"}>{error ? t(error, comparisonErrorZh(error)) : notice}</div>;
+  const failedClasses = error && job?.error?.code === "NO_COMMON_CLASSES" ? job.error : null;
+  const feedback = (error || notice) && <div className={"alert " + (error ? "alert-error" : "alert-info")} role={error ? "alert" : "status"}>
+    {error ? t(error, comparisonErrorZh(error)) : notice}
+    {failedClasses && <div>{t("Only in A", "只在 A")}：{failedClasses.only_in_a?.join("、") || "—"} · {t("Only in B", "只在 B")}：{failedClasses.only_in_b?.join("、") || "—"}</div>}
+  </div>;
 
   return (
     <div className={`compare-workspace compare-distributions${setupOpen ? " compare-setup-open" : ""}`}>

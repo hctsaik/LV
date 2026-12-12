@@ -17,7 +17,8 @@ from sklearn.exceptions import ConvergenceWarning
 from _utils import extract_embeddings, load_model
 from interaction import discover_yolo_objects
 from object_eval import DEFAULT_CANDIDATES, DEFAULT_POLICY, classes_for, embed_objects, run_autotune
-from react_visualize import JobCancelled
+from react_visualize import (JobCancelled, VisualizationInputError, _store_object_crop,
+                             _verified_source_image, legacy_object_crop_jpeg)
 from safe_io import partition_readable
 
 
@@ -29,9 +30,10 @@ WHOLE_IMAGE_LABEL = "(全部影像)"
 
 
 class ComparisonInputError(Exception):
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, detail: dict | None = None):
         super().__init__(message)
         self.code = code
+        self.detail = detail or {}
 
 
 def _normalize_object_policy(value: dict | None) -> dict | None:
@@ -59,10 +61,10 @@ def _check_cancelled(cancelled: Callable[[], bool] | None) -> None:
 
 
 def _resolve_folders(values: Sequence[str | Path], side: str) -> list[Path]:
-    if not values or len(values) > 32:
+    if not values:
         raise ComparisonInputError(
             f"FOLDERS_{side}_REQUIRED",
-            f"Choose between one and 32 folders for group {side}.",
+            f"Choose at least one folder for group {side}.",
         )
     folders: list[Path] = []
     seen: set[str] = set()
@@ -225,6 +227,7 @@ def run_comparison(
     object_model_loader: Callable | None = None,
     progress: Callable[[str, int, int, str], None] | None = None,
     cancelled: Callable[[], bool] | None = None,
+    snapshot_object_crops: bool = False,
 ) -> dict:
     """Run current LV Compare semantics without importing the Streamlit UI."""
     if unit not in {"whole", "object"}:
@@ -295,8 +298,10 @@ def run_comparison(
         full_total = 0 if tune_only else len(meta_a) + len(meta_b)
         autotune_total = len(DEFAULT_CANDIDATES) * tuned_count
         total = max(1, autotune_total + full_total)
-        content_a = _cache_key(paths_a, model, "object")
-        content_b = _cache_key(paths_b, model, "object")
+        source_hashes_a = dict(zip(paths_a, _content_keys(paths_a)))
+        source_hashes_b = dict(zip(paths_b, _content_keys(paths_b)))
+        content_a = _cache_key(paths_a, model, "object", list(source_hashes_a.values()))
+        content_b = _cache_key(paths_b, model, "object", list(source_hashes_b.values()))
         object_loader = object_model_loader or load_model
         tune_dir = _cache_root() / "object" / model / hashlib.sha256(
             (content_a + content_b).encode("ascii")
@@ -332,12 +337,39 @@ def run_comparison(
                     "group": "A" if tune_a else "B"}
         embeddings = []
         records = []
+        crop_paths = []
         offset = autotune_total
-        for side, paths, meta, names, cache_key in (
-            ("A", paths_a, meta_a, names_a, content_a),
-            ("B", paths_b, meta_b, names_b, content_b),
+        for side, paths, meta, names, cache_key, hashes in (
+            ("A", paths_a, meta_a, names_a, content_a, source_hashes_a),
+            ("B", paths_b, meta_b, names_b, content_b, source_hashes_b),
         ):
             _check_cancelled(cancelled)
+
+            def verified_image(source):
+                try:
+                    path = Path(source).resolve()
+                    return _verified_source_image(path, hashes[path])
+                except (VisualizationInputError, KeyError) as exc:
+                    raise ComparisonInputError("SOURCE_CHANGED", "影像在分析期間已變更或無法讀取，請重新分析。") from exc
+
+            side_crops = []
+            if snapshot_object_crops:
+                previous_path = None
+                image = None
+                for item in meta:
+                    _check_cancelled(cancelled)
+                    path = Path(item["image_path"]).resolve()
+                    if path != previous_path:
+                        image = verified_image(path)
+                        previous_path = path
+                    content = legacy_object_crop_jpeg(image, item["bbox"], float(policy["pad"]))
+                    if content is None:
+                        raise ComparisonInputError("CROP_CACHE_FAILED", "無法建立物件裁圖，請重新分析。")
+                    try:
+                        side_crops.append(_store_object_crop(content, _cache_root() / "object_crops"))
+                    except VisualizationInputError as exc:
+                        raise ComparisonInputError("CROP_CACHE_FAILED", str(exc)) from exc
+            crop_paths.append(side_crops)
             cache_path = _cache_root() / "object" / model / cache_key / (
                 f"{policy['pad']}_{policy['target_res']}_{policy['head']}.npz"
             )
@@ -354,6 +386,7 @@ def run_comparison(
             emb, short = embed_objects(
                 meta, model, policy, cache_path=cache_path, progress=on_object,
                 model_loader=object_loader,
+                image_loader=verified_image if snapshot_object_crops else None,
             )
             if emb.ndim != 2 or len(emb) != len(meta) or not np.isfinite(emb).all():
                 raise ComparisonInputError("INVALID_EMBEDDINGS", "The selected model returned invalid object embeddings.")
@@ -377,6 +410,7 @@ def run_comparison(
             raise ComparisonInputError(
                 "NO_COMMON_CLASSES",
                 "Groups A and B have no shared detection classes. Check the class names or use the same classes.txt.",
+                detail={"only_in_a": list(a_only), "only_in_b": list(b_only)},
             )
         rows = []
         for label in common:
@@ -408,6 +442,10 @@ def run_comparison(
         "_paths_b": paths_b,
         "_record_paths_a": record_paths_a,
         "_record_paths_b": record_paths_b,
+        **({"_object_crop_paths_a": crop_paths[0], "_object_crop_paths_b": crop_paths[1],
+            "_source_hashes_a": [source_hashes_a[path] for path in record_paths_a],
+            "_source_hashes_b": [source_hashes_b[path] for path in record_paths_b]}
+           if unit == "object" and snapshot_object_crops else {}),
         "_embeddings_a": embedding_a,
         "_embeddings_b": embedding_b,
     }

@@ -177,7 +177,8 @@ def match_profile(fingerprint: dict, profiles=None):
 # ── embedding + metrics ──────────────────────────────────────────────────────
 def embed_objects(meta, model, policy, *, cache_path: Path | None = None,
                   progress=None, model_loader: Callable | None = None,
-                  cache_keys: Sequence[str] | None = None):
+                  cache_keys: Sequence[str] | None = None,
+                  image_loader: Callable | None = None):
     """Embed each object from an in-memory full-res crop under ``policy``.
     Returns (emb [N,D], short_px [N]). Caches to npz keyed by object identity.
     ``progress(done, total)`` is called per object (once at total on a cache hit)."""
@@ -236,7 +237,7 @@ def embed_objects(meta, model, policy, *, cache_path: Path | None = None,
                             target_res=policy["target_res"], head=policy["head"])
         ip = m["image_path"]
         if str(ip) != cur_ip:
-            cur = safe_open_image(ip)   # 壞圖/超大圖回 None → 該物件補零保索引對齊
+            cur = (image_loader or safe_open_image)(ip)   # 壞圖/超大圖回 None → 該物件補零保索引對齊
             cur_ip = str(ip)
         if cur is None:
             cached_emb[k] = np.zeros(384, dtype=np.float32)
