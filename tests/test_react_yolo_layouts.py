@@ -46,6 +46,7 @@ def run_detector(folders, unit):
     "split-first",
     "split-first-sidecars",
     "flat-sidecars",
+    "flat-review-package",
     "yaml-split-paths",
 ])
 def test_visualize_pairs_yolo_labels_from_common_root_layouts(tmp_path, monkeypatch, unit, layout):
@@ -62,8 +63,9 @@ def test_visualize_pairs_yolo_labels_from_common_root_layouts(tmp_path, monkeypa
         val_images = val_labels = "val"
         (dataset / "labels").mkdir()
         (dataset / "labels" / "panel.txt").write_text("1 0.5 0.5 0.5 0.5\n", encoding="utf-8")
-    elif layout == "flat-sidecars":
-        train_images = train_labels = val_images = val_labels = "."
+    elif layout in {"flat-sidecars", "flat-review-package"}:
+        train_images = val_images = "."
+        train_labels = val_labels = "labels" if layout == "flat-review-package" else "."
     else:
         train_images, train_labels = "collections/batch-a/images", "collections/batch-a/labels"
         val_images, val_labels = "separate/batch-b/images", "separate/batch-b/labels"
@@ -79,7 +81,7 @@ def test_visualize_pairs_yolo_labels_from_common_root_layouts(tmp_path, monkeypa
     else:
         (dataset / "classes.txt").write_text("刮痕\n污漬\n", encoding="utf-8")
 
-    val_stem = "another-panel" if layout == "flat-sidecars" else "panel"
+    val_stem = "another-panel" if train_images == val_images else "panel"
     first = write_sample(
         dataset, f"{train_images}/panel.jpg", f"{train_labels}/panel.txt",
         (180, 65, 40), "0 0.25 0.5 0.25 0.5",
@@ -104,7 +106,7 @@ def test_visualize_pairs_yolo_labels_from_common_root_layouts(tmp_path, monkeypa
     assert records[second]["label"] == "污漬"
     for image_path, row in records.items():
         assert row["filename"] == image_path.name
-    if layout != "flat-sidecars":
+    if train_images != val_images:
         assert records[first]["split"] != records[second]["split"]
     if unit == "object":
         assert records[first]["bbox"] == [0.25, 0.5, 0.25, 0.5]

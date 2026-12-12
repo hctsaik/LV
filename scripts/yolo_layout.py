@@ -52,14 +52,16 @@ def _is_dataset_image(path: Path) -> bool:
 
 
 def find_yolo_label(image: Path, root: Path | None = None) -> Path | None:
-    """Prefer the mirrored labels tree, with a same-name sidecar as fallback."""
+    """Match image-tree or flat review-package labels within the dataset."""
     mirrored, layout_root, has_image_tree = _mirrored_label(image)
     sidecar = image.with_suffix(".txt")
-    candidates = [(mirrored, layout_root)]
-    if sidecar.name.casefold() != "classes.txt":
-        candidates.append((sidecar, image.parent))
-    if not has_image_tree:
-        candidates.reverse()
+    adjacent = [(sidecar, image.parent)] if sidecar.name.casefold() != "classes.txt" else []
+    if has_image_tree:
+        candidates = [(mirrored, layout_root), *adjacent]
+    else:
+        # Flat review packages keep images at the root and boxes under labels/.
+        package_label = image.parent / "labels" / sidecar.name
+        candidates = [*adjacent, (package_label, image.parent), (mirrored, layout_root)]
     for path, candidate_root in candidates:
         if _within(path, root if root is not None else candidate_root.resolve()) and path.is_file():
             return path
@@ -109,8 +111,8 @@ def _yaml_images(config: dict, root: Path) -> Iterator[tuple[Path, str]]:
 
 def _has_yolo_sidecar(images: list[Path], root: Path) -> bool:
     for image in images:
-        sidecar = image.with_suffix(".txt")
-        if sidecar.name.casefold() == "classes.txt" or not _within(sidecar, root) or not sidecar.is_file():
+        sidecar = find_yolo_label(image, root)
+        if sidecar is None:
             continue
         rows = safe_read_text(sidecar).split()
         if not rows:
