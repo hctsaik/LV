@@ -4,7 +4,7 @@
 .visualize-thumbnail-gallery .selection-gallery-status { margin: 7px 0; color: #52617b; font-size: 12px; }
 .visualize-workspace .visualize-thumbnail-gallery .selection-gallery-items {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(80px, 1fr));
   max-height: 560px;
   overflow: auto;
   margin-bottom: 8px;

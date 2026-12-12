@@ -1514,10 +1514,13 @@ def test_case_lv_web_03_ref_01_candidate_pool_reference_and_class_name_alignment
             json={**base_request, "role": "reference", "min_short_px": 1000},
         )
         assert empty_reference.status_code == 200, empty_reference.text
-        assert empty_reference.json()["candidate_count"] == 0
-        assert empty_reference.json()["recall"] is None
-        assert any("no candidates match the current confidence" in warning.lower()
-                   for warning in empty_reference.json()["warnings"])
+        empty_view = empty_reference.json()
+        assert empty_view["main_count"] == 0
+        assert empty_view["candidate_count"] == 3
+        assert [point["index"] for point in empty_view["candidate_points"]] == [0, 1, 2]
+        assert empty_view["recall"] is None
+        assert empty_view["work_indices"] == []
+        assert any("no main records match" in warning.lower() for warning in empty_view["warnings"])
 
         thumbnail = client.get(
             f"/api/v1/coverage/runs/{run_id}/candidates/0/thumbnail",
@@ -2933,6 +2936,55 @@ def _detector_fixture(root: Path, *, with_classes: bool = True) -> list[Path]:
     return folders
 
 
+def test_text_search_ranks_yolo_object_crops(monkeypatch, tmp_path):
+    """Text results, crop previews, and exports retain the same object identities."""
+    folders = _detector_fixture(tmp_path / "detector-text-search")
+    monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cache"))
+
+    def object_loader(_model_id, **_kwargs):
+        def embed(crop):
+            return np.asarray([np.asarray(crop).mean(), crop.width, 1.0], dtype=np.float32)
+        return embed
+
+    app = create_app(
+        model_catalog=lambda: ["chinese-clip-fixture"],
+        object_model_loader=object_loader,
+        text_model_loader=lambda _model_id: lambda _query: np.asarray([0.0, 1.0, 0.0], dtype=np.float32),
+    )
+    with TestClient(app) as client:
+        job = _run_custom(client, {
+            "folders": [str(folder) for folder in folders],
+            "mode": "detector", "unit": "object",
+            "model_ids": ["chinese-clip-fixture"], "methods": ["pca"],
+        })
+        assert job["state"] == "completed", job
+        run_id = job["run_id"]
+        run = client.get(f"/api/v1/runs/{run_id}").json()
+        request = {"model_id": "chinese-clip-fixture", "query": "瑕疵", "k": 5}
+        response = client.post(f"/api/v1/runs/{run_id}/text-search", json=request)
+        assert response.status_code == 200, response.text
+        results = response.json()["results"]
+        assert sorted(item["index"] for item in results) == list(range(5))
+        assert [item["distance"] for item in results] == sorted(item["distance"] for item in results)
+        # These two results come from the same original image but different boxes.
+        indices = [i for i, row in enumerate(run["records"]) if row["filename"] == "02.png"]
+        assert len(indices) == 2 and {run["records"][i]["obj_index"] for i in indices} == {0, 1}
+        crops = [client.get(f"/api/v1/runs/{run_id}/images/{i}/crop") for i in indices]
+        assert all(crop.status_code == 200 for crop in crops)
+        assert Image.open(BytesIO(crops[0].content)).size != Image.open(BytesIO(crops[1].content)).size
+        csv_response = client.post(f"/api/v1/runs/{run_id}/text-search.csv", json=request)
+        assert csv_response.status_code == 200
+        rows = list(csv.reader(csv_response.text.splitlines()))
+        assert [int(row[0]) for row in rows[1:]] == [item["index"] for item in results]
+        selected = results[0]
+        added = client.post(f"/api/v1/runs/{run_id}/curation/items", json={
+            "indices": [selected["index"]], "source": "search",
+            "scores": {str(selected["index"]): selected["distance"]},
+        })
+        assert added.status_code == 201, added.text
+        assert added.json()["items"][0]["index"] == selected["index"]
+
+
 def test_case_lv_web_01_od_01_whole_image_detector_taxonomy_and_models(
     monkeypatch, tmp_path
 ):
@@ -3309,10 +3361,10 @@ def test_case_lv_web_01_od_02_object_detector_uses_crops_and_content_cache(
     )
 
 
-def test_case_lv_web_01_cart_01_curation_round_trip_and_worker_reopen(
+def test_case_lv_web_01_cart_01_curation_round_trip_and_worker_restart_clears(
     classifier_fixture, monkeypatch, tmp_path
 ):
-    """The React curation cart preserves legacy identity/provenance and survives worker recreation."""
+    """The cart preserves identity/provenance in one worker and clears on restart."""
     paths_by_name = {Path(path).name: Path(path) for path in classifier_fixture["hashes"]}
     with _client(monkeypatch, tmp_path) as client:
         job = _run(client, classifier_fixture["folders"])
@@ -3391,15 +3443,12 @@ def test_case_lv_web_01_cart_01_curation_round_trip_and_worker_reopen(
         for path, expected_hash in classifier_fixture["hashes"].items():
             assert hashlib.sha256(Path(path).read_bytes()).hexdigest() == expected_hash
 
-    # A new API worker instance uses the same app cache and reconstructs the cart.
+    # A new API worker starts with an empty cart, matching Streamlit session state.
     with TestClient(create_app(model_catalog=lambda: [], model_loader=lambda _model: None)) as restarted:
         readback = restarted.get("/api/v1/curation/items").json()
-        assert readback["total"] == 2
-        assert [item["filename"] for item in readback["items"]] == ["01.jpg", "02.jpg"]
-        removed = restarted.delete(f"/api/v1/curation/items/{readback['items'][0]['id']}")
-        assert removed.status_code == 200 and removed.json()["total"] == 1
+        assert readback == {"items": [], "total": 0}
         cleared = restarted.delete("/api/v1/curation/items")
-        assert cleared.status_code == 200 and cleared.json()["cleared"] == 1
+        assert cleared.status_code == 200 and cleared.json()["cleared"] == 0
         assert restarted.get("/api/v1/curation/items").json() == {"items": [], "total": 0}
 
 

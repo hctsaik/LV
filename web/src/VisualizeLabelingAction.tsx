@@ -10,17 +10,19 @@ const tasks = [
 ] as const;
 type Task = typeof tasks[number]["value"];
 
-export default function VisualizeLabelingAction({ runId, modelId, indices, source, defaultTask }: {
+export default function VisualizeLabelingAction({ runId, modelId, indices, source, defaultTask, predictionFolder }: {
   runId: string;
   modelId: string;
   indices: number[];
   source: "selection" | "viewer";
   defaultTask: Task;
+  predictionFolder?: string;
 }) {
   const { t } = useUiLanguage();
   const [taskChoice, setTaskChoice] = useState<Task>();
   const [includeHandled, setIncludeHandled] = useState(false);
   const [newRound, setNewRound] = useState(true);
+  const [seedSource, setSeedSource] = useState<"gt" | "pred">("gt");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState<Awaited<ReturnType<typeof api.visualizeReviewHandoff>>>();
@@ -33,6 +35,8 @@ export default function VisualizeLabelingAction({ runId, modelId, indices, sourc
       setResult(await api.visualizeReviewHandoff(runId, {
         kind: "selection", indices, model_id: modelId, selection_source: source,
         selection_task: taskChoice ?? defaultTask, include_handled: includeHandled, new_round: newRound,
+        seed_source: seedSource, prediction_folder: predictionFolder,
+        prediction_folder_grant_id: predictionFolder ? api.folderGrantIds([predictionFolder])[0] : undefined,
       }));
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : t("Unable to send this batch.", "這批樣本無法送標。"));
@@ -41,14 +45,21 @@ export default function VisualizeLabelingAction({ runId, modelId, indices, sourc
     }
   }
 
-  return <details className="visualize-labeling-action" data-testid={`visualize-labeling-${source}`}>
-    <summary>{source === "viewer" ? t("Send this sample to Labeling", "將此樣本送到 Labeling") : t("Send selection to Labeling", "將選取樣本送到 Labeling")}</summary>
+  return <section className="visualize-labeling-action" data-testid={`visualize-labeling-${source}`} aria-label={source === "viewer" ? t("Send this sample to Labeling", "將此樣本送到 Labeling") : t("Send selection to Labeling", "將選取樣本送到 Labeling")}>
+    <h3>{source === "viewer" ? t("Send this sample to Labeling", "將此樣本送到 Labeling") : t("Send selection to Labeling", "將選取樣本送到 Labeling")}</h3>
     <fieldset disabled={busy}>
       {source === "selection" && <label>{t("Labeling task", "標註任務")}
         <select value={taskChoice ?? defaultTask} onChange={(event) => setTaskChoice(event.target.value as Task)}>
           {tasks.map(({ value, english, chinese }) => <option key={value} value={value}>{t(english, chinese)}</option>)}
         </select>
       </label>}
+      {predictionFolder && <label>{t("Prelabel source", "預標來源")}
+        <select value={seedSource} onChange={(event) => setSeedSource(event.target.value === "pred" ? "pred" : "gt")}>
+          <option value="gt">{t("Existing annotations", "現有標註（GT）")}</option>
+          <option value="pred">{t("Model predictions", "模型預測框")}</option>
+        </select>
+      </label>}
+      {predictionFolder && seedSource === "pred" && <p>{t("Prediction filenames must match the image or object crop being sent. Missing or empty predictions produce no prelabel boxes.", "預測檔名須與送出的影像或物件裁切圖相同。找不到檔案或預測為空時，該影像不會帶入預標框。")}</p>}
       <label><input type="checkbox" checked={includeHandled} onChange={(event) => setIncludeHandled(event.target.checked)} />
         {t("Include previously handled samples", "包含已送標或已標的樣本")}</label>
       <label><input type="checkbox" checked={newRound} onChange={(event) => setNewRound(event.target.checked)} />
@@ -57,5 +68,5 @@ export default function VisualizeLabelingAction({ runId, modelId, indices, sourc
     </fieldset>
     {result && <p role="status">{t(`Sent ${result.sent} samples. Open Labeling to start this batch.`, `已送出 ${result.sent} 筆樣本。可在 Labeling 開始此批次。`)}</p>}
     {error && <p role="alert">{error}</p>}
-  </details>;
+  </section>;
 }

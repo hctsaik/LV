@@ -22,7 +22,7 @@ from manifest import (
     write_manifest,
 )
 from safe_io import partition_readable, safe_open_image, safe_read_text
-from visualize_embeddings import discover_images, discover_images_classifier
+from visualize_embeddings import detector_image_label, discover_detector_images, discover_images_classifier
 
 
 class JobCancelled(Exception):
@@ -267,6 +267,8 @@ def run_image_visualization(
     class_names: Sequence[str] = (),
     prefer_class_names: bool = False,
     coverage_discovery: bool = False,
+    coverage_candidate_discovery: bool = False,
+    coverage_candidate_recursive: bool | None = None,
     object_policy: dict | None = None,
     label_overrides: dict[str, str] | None = None,
     object_label_overrides: dict[str, str] | None = None,
@@ -325,8 +327,8 @@ def run_image_visualization(
         raise VisualizationInputError("INVALID_UNIT", "Object-level analysis requires Object Detector mode.")
     if umap_rebuild and not umap_reference:
         raise VisualizationInputError("INVALID_UMAP_REFERENCE", "Enable the fixed UMAP reference before requesting a rebuild.")
-    if umap_reference and (mode != "classifier" or unit != "image"):
-        raise VisualizationInputError("INVALID_UMAP_REFERENCE", "The fixed UMAP reference is available for whole-image classification only.")
+    if umap_reference and unit != "image":
+        raise VisualizationInputError("INVALID_UMAP_REFERENCE", "The fixed UMAP reference is available for whole-image analysis only.")
     if umap_reference and "umap" not in selected_methods:
         raise VisualizationInputError("INVALID_UMAP_REFERENCE", "Select UMAP to use its fixed reference frame.")
 
@@ -348,25 +350,65 @@ def run_image_visualization(
     check_cancelled()
     if mode == "classifier":
         resolved_class_names: list[str] = []
-        records = discover_images_classifier(resolved_folders, allow_flat=True)
+        if coverage_candidate_discovery:
+            records = discover_images_classifier(resolved_folders)
+            use_recursive = coverage_candidate_recursive if coverage_candidate_recursive is not None else not records
+            if use_recursive:
+                records = []
+                seen_paths: set[Path] = set()
+                for folder in resolved_folders:
+                    paths = sorted(path for ext in ("*.jpg", "*.jpeg", "*.png")
+                                   for path in folder.rglob(ext) if path.is_file())
+                    for path in paths:
+                        resolved = path.resolve()
+                        if resolved in seen_paths:
+                            continue
+                        seen_paths.add(resolved)
+                        records.append({"path": path, "split": path.parent.name, "label": ""})
+        else:
+            records = discover_images_classifier(resolved_folders, allow_flat=True)
+            if coverage_discovery:
+                # Classification discovery only looks one level deep. Merge
+                # detector discovery per annotated source so a YOLO root with
+                # both flat and split images cannot silently lose the latter.
+                from react_coverage import coverage_has_annotations
+
+                detector_rows = []
+                detected_paths: set[Path] = set()
+                for folder in resolved_folders:
+                    if not coverage_has_annotations([str(folder)]):
+                        continue
+                    rows, _ = discover_detector_images([folder])
+                    names = _detector_class_names([folder], class_names, coverage_discovery=True)
+                    for row in rows:
+                        path = Path(row["path"]).resolve()
+                        if path in detected_paths:
+                            continue
+                        row["label"] = detector_image_label(row, names)
+                        detector_rows.append(row)
+                        detected_paths.add(path)
+                records = detector_rows + [row for row in records if Path(row["path"]).resolve() not in detected_paths]
     elif mode == "detector":
         explicit_names = [name.strip() for name in class_names if name.strip()] if prefer_class_names else []
-        from label_formats import folder_has_annotations
-
-        resolved_class_names = explicit_names or _detector_class_names(
-            resolved_folders, class_names, coverage_discovery=coverage_discovery,
-        )
-        invalid = [folder for folder in resolved_folders
-                   if not (folder / "images").is_dir()
-                   and not (folder / "JPEGImages").is_dir()
-                   and not folder_has_annotations(folder)]
-        if invalid:
+        records, invalid = discover_detector_images(resolved_folders)
+        if invalid and (not coverage_discovery or not records):
             raise VisualizationInputError(
                 "INVALID_DETECTOR_DATASET",
-                "Each detector folder must contain an images/ or JPEGImages/ directory, "
-                "or supported annotations (COCO JSON, VOC XML, LabelMe, or NDJSON).",
+                "Choose a YOLO dataset root, a folder with same-name image and YOLO TXT files, "
+                "or a folder with COCO JSON, VOC XML, LabelMe, or NDJSON annotations.",
             )
-        records = discover_images(resolved_folders, resolved_class_names)
+        try:
+            resolved_class_names = explicit_names or _detector_class_names(
+                resolved_folders, class_names, coverage_discovery=coverage_discovery,
+            )
+        except VisualizationInputError as exc:
+            if exc.code != "CLASS_NAMES_UNAVAILABLE" or not any(
+                record["label_path"] == record["path"].with_suffix(".txt") for record in records
+            ):
+                raise
+            resolved_class_names = []
+        for record in records:
+            record["label"] = detector_image_label(record, resolved_class_names)
     else:
         raise VisualizationInputError("INVALID_MODE", "Choose Image Classifier or Object Detector.")
     if not records:
@@ -378,6 +420,7 @@ def run_image_visualization(
     if not records:
         raise VisualizationInputError("NO_IMAGES", "No readable images were found in the selected folders.")
     source_records = records
+    label_paths = {row["path"]: row["label_path"] for row in source_records} if mode == "detector" else {}
     object_records: list[dict] | None = None
     if unit == "object":
         from interaction import discover_yolo_objects
@@ -385,6 +428,7 @@ def run_image_visualization(
         object_records = discover_yolo_objects(
             [Path(record["path"]) for record in source_records],
             resolved_class_names,
+            label_for=label_paths.get,
         )
         if not object_records:
             raise VisualizationInputError("NO_OBJECTS", "No supported annotated objects were found in the selected folders.")
@@ -405,17 +449,24 @@ def run_image_visualization(
 
     manifest_by_folder: dict[Path, dict[str, dict]] = {}
     paths_by_folder: dict[Path, list[Path]] = {}
+    folder_by_path: dict[Path, Path] = {}
+    folder_records: dict[Path, list[dict]] = {}
+    for record in source_records:
+        path = Path(record["path"]).resolve()
+        folder = record.get("dataset_root") or next(folder for folder in resolved_folders if _is_under(path, folder))
+        folder_by_path[path] = folder
+        folder_records.setdefault(folder, []).append(record)
     for folder in resolved_folders:
-        folder_records = [record for record in source_records if _is_under(Path(record["path"]), folder)]
-        if not folder_records:
+        rows = folder_records.get(folder)
+        if not rows:
             continue
-        manifest_by_folder[folder] = update_manifest(folder, folder_records)
-        paths_by_folder[folder] = [Path(record["path"]) for record in folder_records]
+        manifest_by_folder[folder] = update_manifest(folder, rows)
+        paths_by_folder[folder] = [Path(record["path"]) for record in rows]
 
     if label_overrides and unit == "image":
         for record in source_records:
             path = Path(record["path"]).resolve()
-            folder = next(folder for folder in resolved_folders if _is_under(path, folder))
+            folder = folder_by_path[path]
             source_sha = manifest_by_folder[folder][rel_key(folder, path)]["sha256"]
             corrected_label = label_overrides.get(source_sha)
             if corrected_label:
@@ -457,7 +508,7 @@ def run_image_visualization(
             cache_keys = []
             for record in records:
                 path = Path(record["path"]).resolve()
-                folder = next(folder for folder in resolved_folders if _is_under(path, folder))
+                folder = folder_by_path[path]
                 source_sha = manifest_by_folder[folder][rel_key(folder, path)]["sha256"]
                 key_data = {
                     "path": str(path),
@@ -522,7 +573,7 @@ def run_image_visualization(
         if umap_reference:
             for record in records:
                 path = Path(record["path"]).resolve()
-                folder = next(folder for folder in resolved_folders if _is_under(path, folder))
+                folder = folder_by_path[path]
                 umap_keys.append(str(manifest_by_folder[folder][rel_key(folder, path)]["sha256"]))
             from umap_ref import ref_path_for
 
@@ -607,7 +658,7 @@ def run_image_visualization(
     record_manifests = []
     for record in records:
         path = Path(record["path"]).resolve()
-        folder = next(folder for folder in resolved_folders if _is_under(path, folder))
+        folder = folder_by_path[path]
         record_manifests.append(manifest_by_folder[folder][rel_key(folder, path)])
     return {
         "mode": mode,
@@ -631,6 +682,7 @@ def run_image_visualization(
             "by_model": umap_reference_by_model,
         },
         "image_paths": [Path(record["path"]).resolve() for record in records],
+        "_yolo_label_paths": [label_paths.get(record["path"]) for record in records] if mode == "detector" else [],
         # Keep the content identity aligned with the manifest keys used by
         # embedding extraction. The web adapter stores this privately so a
         # later diagnostics handoff can detect edits made after this run.

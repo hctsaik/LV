@@ -1,8 +1,9 @@
-"""Durable, app-local store for the React curation cart.
+"""Worker-scoped, app-local store for the React curation cart.
 
 The Streamlit reference keeps its cart in session state. The React worker
-stores append-only events under ``LV_CACHE_DIR`` so a restarted worker can
-rebuild the same cart without writing into image datasets.
+stores append-only events under ``LV_CACHE_DIR`` during its lifetime and emits
+a clear event at startup, so a restarted worker begins with an empty cart
+without writing into image datasets.
 """
 from __future__ import annotations
 
@@ -148,3 +149,33 @@ class CurationStore:
             if count:
                 self._append({"event": "clear"})
             return count
+
+    def snapshot_and_clear(self) -> list[dict]:
+        """Atomically save and clear the active cart for a mode switch."""
+        with self._lock:
+            items = self._fold(self._read_events())
+            if items:
+                self._append({"event": "clear"})
+            return [dict(item) for item in items]
+
+    def restore_snapshot(self, snapshot: Iterable[dict]) -> tuple[int, int]:
+        """Replace the active cart with a previously saved mode snapshot."""
+        with self._lock:
+            current_items = self._fold(self._read_events())
+            if current_items:
+                self._append({"event": "clear"})
+            current: set[str] = set()
+            restored = skipped = 0
+            for source_item in snapshot:
+                item = dict(source_item)
+                item_id = curation_item_id(item)
+                if item_id in current:
+                    skipped += 1
+                    continue
+                item["id"] = item_id
+                item.setdefault("reason", "")
+                item.setdefault("added_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
+                self._append({"event": "add", "id": item_id, "item": item})
+                current.add(item_id)
+                restored += 1
+            return restored, skipped

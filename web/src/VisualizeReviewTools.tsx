@@ -4,9 +4,11 @@ import {
   type VisualizePredictionMining, type VisualizePredictionQueue, type VisualizeSamplingInput,
   type VisualizeSamplingResult, type VisualizeSignal,
 } from "./api";
+import { useUiLanguage } from "./UiLanguage";
 import "./visualizeReview.css";
 
 type ReviewProps = {
+  activeTool: ReviewTool;
   runId: string;
   run: VisualizationRun;
   modelId: string;
@@ -14,7 +16,7 @@ type ReviewProps = {
   predictionFolder: string;
   addingToCuration: boolean;
   onSelect: (indices: number[]) => void;
-  onInspect: (index: number) => void;
+  onInspect: (index: number, context?: number[]) => void;
   onCurate: (indices: number[], source: string, scores?: Record<number, number>) => void;
 };
 
@@ -22,7 +24,8 @@ const signals: VisualizeSignal[] = ["確無", "疑似", "明顯", "未知"];
 const predictionLabels: Record<VisualizePredictionQueue, string> = {
   fn: "漏抓", fp: "誤抓", confused: "類別混淆", low_conf: "低信心",
 };
-const reviewLabels = { sampling: "多樣性選樣", health: "體檢卡", bucket: "桶① 物理可偵測性", prediction: "預測挖錯" };
+const reviewLabels = { sampling: "多樣性選樣", health: "體檢卡", bucket: "桶①佔比（物理可偵測性）", prediction: "挖錯" };
+export type ReviewTool = keyof typeof reviewLabels;
 
 function download(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
@@ -70,6 +73,18 @@ function ReviewStatus({ busy, error }: { busy: boolean; error: string }) {
   return <>{busy && <p role="status">處理中…</p>}{error && <p className="alert alert-error" role="alert">{error}</p>}</>;
 }
 
+export function VisualizeViewsHtmlExport({ runId }: { runId: string }) {
+  const { t } = useUiLanguage();
+  const html = useReviewRequest<void>();
+  return <div className="visualize-review-actions" aria-label={t("View export", "視圖匯出")}>
+    <button type="button" disabled={html.busy} onClick={() => void html.perform(async () =>
+      download(await api.visualizeViewsHtml(runId), "embedding_visualization.html"))}>
+      {t("Download HTML (all views)", "下載所有視圖 HTML")}
+    </button>
+    <ReviewStatus {...html} />
+  </div>;
+}
+
 function ReviewHandoff({ send, useCrops = false }: {
   send: (includeHandled: boolean, newRound: boolean) => ReturnType<typeof api.visualizeReviewHandoff>;
   useCrops?: boolean;
@@ -99,7 +114,7 @@ function ThumbnailList({ run, runId, items, onInspect }: Pick<ReviewProps, "run"
     const record = run.records[index];
     if (!record) return null;
     const source = (window.NATIVEAPP_LOCAL_API || "") + "/api/v1/runs/" + encodeURIComponent(runId) + "/images/" + index + "/thumbnail";
-    return <li key={index}><button type="button" onClick={() => onInspect(index)}>
+    return <li key={index}><button type="button" onClick={() => onInspect(index, items.map((item) => item.index))}>
       <img src={source} alt="" loading="lazy" /><strong>{record.filename}</strong>
       <small>{record.label} · {record.split}{note && " · " + note}</small>
     </button></li>;
@@ -285,6 +300,36 @@ function BucketReview(props: ReviewProps) {
   </>;
 }
 
+function PredictionOverlayThumbnail({ runId, index, filename, folder, onClick }: {
+  runId: string; index: number; filename: string; folder: string; onClick: () => void;
+}) {
+  const [url, setUrl] = useState("");
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let active = true;
+    let objectUrl = "";
+    setUrl("");
+    setError("");
+    api.visualizePredictionOverlay(runId, index, folder).then((blob) => {
+      if (active) {
+        objectUrl = URL.createObjectURL(blob);
+        setUrl(objectUrl);
+      }
+    }).catch((reason: unknown) => {
+      if (active) setError(reason instanceof Error ? reason.message : "無法載入標註與預測框疊圖。");
+    });
+    return () => { active = false; if (objectUrl) URL.revokeObjectURL(objectUrl); };
+  }, [runId, index, folder, attempt]);
+  return <div>
+    <button type="button" onClick={onClick}>
+      {url ? <img src={url} alt={`${filename} 標註及預測框`} loading="lazy" /> : <span>{error ? "疊圖載入失敗" : "載入疊圖…"}</span>}
+      <strong>{filename}</strong>
+    </button>
+    {error && <div role="alert"><p>{error}</p><button type="button" onClick={() => setAttempt((current) => current + 1)}>重試疊圖</button></div>}
+  </div>;
+}
+
 function PredictionReview(props: ReviewProps) {
   const { run, runId, predictionFolder, onInspect, onCurate, addingToCuration } = props;
   const [iou, setIou] = useState(0.5);
@@ -293,6 +338,8 @@ function PredictionReview(props: ReviewProps) {
   const [seedSource, setSeedSource] = useState<"gt" | "pred">("gt");
   const [preview, setPreview] = useState<number>();
   const [imageUrl, setImageUrl] = useState("");
+  const [columns, setColumns] = useState(3);
+  const [galleryHeight, setGalleryHeight] = useState(520);
   const request = useReviewRequest<VisualizePredictionMining>();
   const overlay = useReviewRequest<Blob>();
   useEffect(() => {
@@ -341,18 +388,23 @@ function PredictionReview(props: ReviewProps) {
           indices: hits.map((row) => row.index), iou, low_conf: lowConf,
           include_handled: includeHandled, new_round: newRound, seed_source: seedSource,
         })} />
-        <ThumbnailList {...props} items={hits.slice(0, 60).map((row) => ({ index: row.index,
-          note: "錯誤分 " + row.score.toFixed(1) + " · 漏 " + row.fn + " / 誤 " + row.fp + " / 混 " + row.confused + " / 低 " + row.low_conf,
-        }))} onInspect={(index) => {
-          setPreview(index);
-          void overlay.perform(() => api.visualizePredictionOverlay(runId, index, predictionFolder));
-        }} />
+        <div className="visualize-review-fields">
+          <label>每列幾張 <input type="range" min={1} max={5} value={columns} onChange={(event) => setColumns(Number(event.target.value))} />{columns}</label>
+          <label>圖片牆高度 <input type="range" min={200} max={1000} step={20} value={galleryHeight} onChange={(event) => setGalleryHeight(Number(event.target.value))} />{galleryHeight}px</label>
+        </div>
+        <ul className="visualize-review-thumbnails" style={{ display: "grid", gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`, maxHeight: galleryHeight, overflowY: "auto" }}>
+          {hits.slice(0, 60).map((row) => <li key={row.index}>
+            <PredictionOverlayThumbnail runId={runId} index={row.index} filename={run.records[row.index]?.filename ?? ""} folder={predictionFolder}
+              onClick={() => { props.onInspect(row.index, hits.map((item) => item.index)); setPreview(row.index); void overlay.perform(() => api.visualizePredictionOverlay(runId, row.index, predictionFolder)); }} />
+            <small>錯誤分 {row.score.toFixed(1)} · 漏 {row.fn} / 誤 {row.fp} / 混 {row.confused} / 低 {row.low_conf}</small>
+          </li>)}
+        </ul>
         {hits.length > 60 && <p>顯示前 60 張，共 {hits.length} 張。</p>}
       </> : <p>此佇列目前沒有符合條件的影像。</p>}
       <ReviewStatus {...overlay} />
       {preview !== undefined && imageUrl && <figure className="visualize-prediction-overlay">
         <img src={imageUrl} alt="原圖與標註、預測框" /><figcaption>{run.records[preview]?.filename}
-          <button type="button" onClick={() => onInspect(preview)}>開啟原圖詳情</button>
+          <button type="button" onClick={() => onInspect(preview, hits.map((row) => row.index))}>開啟原圖詳情</button>
         </figcaption>
       </figure>}
     </>}
@@ -360,29 +412,17 @@ function PredictionReview(props: ReviewProps) {
 }
 
 export default function VisualizeReviewTools(props: ReviewProps) {
-  const [tool, setTool] = useState<keyof typeof reviewLabels>();
-  const [visited, setVisited] = useState<Set<keyof typeof reviewLabels>>(() => new Set());
-  const html = useReviewRequest<void>();
-  const labels = Object.entries(reviewLabels) as [keyof typeof reviewLabels, string][];
+  const [visited, setVisited] = useState<Set<keyof typeof reviewLabels>>(() => new Set(["sampling"]));
+  useEffect(() => {
+    setVisited((current) => current.has(props.activeTool) ? current : new Set(current).add(props.activeTool));
+  }, [props.activeTool]);
   return <section className="visualize-review-tools" aria-labelledby="visualize-review-title">
-    <h3 id="visualize-review-title">分析結果工具</h3>
-    <div className="visualize-review-actions" aria-label="分析結果工具">
-      {labels.filter(([value]) => value !== "prediction" || props.run.mode === "detector").map(([value, label]) =>
-        <button type="button" key={value} aria-expanded={tool === value} aria-controls={tool === value ? "visualize-review-panel" : undefined}
-          onClick={() => {
-            setVisited((current) => new Set(current).add(value));
-            setTool((current) => current === value ? undefined : value);
-          }}>{label}</button>)}
-      <button type="button" disabled={html.busy} onClick={() => void html.perform(async () =>
-        download(await api.visualizeViewsHtml(props.runId), "embedding_visualization.html"))}>下載所有視圖 HTML</button>
-    </div>
-    <ReviewStatus {...html} />
-    <section id="visualize-review-panel" aria-label={tool && reviewLabels[tool]} hidden={!tool}>
-      {tool && <h4>{reviewLabels[tool]}</h4>}
-      {visited.has("sampling") && <div hidden={tool !== "sampling"}><SampleReview key={props.predictionFolder} {...props} /></div>}
-      {visited.has("health") && <div hidden={tool !== "health"}><HealthReview {...props} active={tool === "health"} /></div>}
-      {visited.has("bucket") && <div hidden={tool !== "bucket"}><BucketReview {...props} /></div>}
-      {visited.has("prediction") && <div hidden={tool !== "prediction"}><PredictionReview key={props.predictionFolder} {...props} /></div>}
+    <h3 id="visualize-review-title">{reviewLabels[props.activeTool]}</h3>
+    <section id="visualize-review-panel" role="region" aria-label={reviewLabels[props.activeTool]}>
+      {visited.has("sampling") && <div hidden={props.activeTool !== "sampling"}><SampleReview key={props.predictionFolder} {...props} /></div>}
+      {visited.has("health") && <div hidden={props.activeTool !== "health"}><HealthReview {...props} active={props.activeTool === "health"} /></div>}
+      {visited.has("bucket") && <div hidden={props.activeTool !== "bucket"}><BucketReview {...props} /></div>}
+      {visited.has("prediction") && <div hidden={props.activeTool !== "prediction"}><PredictionReview key={props.predictionFolder} {...props} /></div>}
     </section>
   </section>;
 }

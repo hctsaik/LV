@@ -11,6 +11,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
+import { createPortal } from "react-dom";
 import {
   api,
   type EmbeddingPoint,
@@ -45,15 +46,15 @@ import {
 import SourceImagePreview from "./SourceImagePreview";
 import SelectedImageActions from "./SelectedImageActions";
 import DiagnosticImagePreview, { defaultDiagnosticOpacity, exportDiagnosticOverlay } from "./DiagnosticImagePreview";
-import VisualizeStart from "./VisualizeStart";
-import VisualizeReviewTools from "./VisualizeReviewTools";
+import VisualizeReviewTools, { type ReviewTool, VisualizeViewsHtmlExport } from "./VisualizeReviewTools";
+import VisualizeExportList from "./VisualizeExportList";
 import VisualizeLabelingAction from "./VisualizeLabelingAction";
 import SelectionGallery, { useSelectionGallery } from "./SelectionGallery";
 import { useUiLanguage } from "./UiLanguage";
 import type { FalsePositiveCaseLink } from "./FalsePositiveCaseWorkspace";
 import type { DetectorCaseSection } from "./DetectorDiagnosticsWorkspace";
 import CurationJournal from "./CurationJournal";
-import WorkspaceNavigation, { isRunReview, RunReviewNavigation, type WorkerStatus, type Workspace } from "./WorkspaceNavigation";
+import WorkspaceNavigation, { type WorkerStatus, type Workspace } from "./WorkspaceNavigation";
 import { disagreementColor, disagreementColorscale, projectionAxis, splitSymbol, visibleDisagreementPairs, visualizeAxisTitles, visualizeClassPalette, visualizeSceneTitles } from "./visualizeChartPresentation";
 import { boxProjectionViewport, clampPlotPosition, isUsableProjectionViewport, panProjectionViewport, zoomProjectionViewport,
   type PlotPosition, type ProjectionViewport } from "./projectionViewport";
@@ -74,7 +75,7 @@ const LazyCoverageWorkspace = lazy(() => import("./CoverageWorkspace"));
 const LazyAnomalyBankWorkspace = lazy(() => import("./AnomalyBankWorkspace"));
 const LazyFewshotSampleBankWorkspace = lazy(() => import("./FewshotSampleBankWorkspace"));
 const compactSetupQuery = "(max-width: 768px)";
-const retainedWorkspaces = new Set<Workspace>(["compare", "coverage", "groupdiff", "anomaly", "fewshot"]);
+const retainedWorkspaces = new Set<Workspace>(["compare", "coverage", "groupdiff", "anomaly", "fewshot", "curation", "feedback"]);
 
 function readInitialCaseLink(): FalsePositiveCaseLink | null {
   const search = new URLSearchParams(window.location.search);
@@ -163,6 +164,31 @@ const projectionOptions: { value: ProjectionMethod; label: string; zhLabel?: str
   { value: "sumap", label: "Supervised UMAP", zhLabel: "監督式 UMAP" },
 ];
 
+function MultiSelectDropdown({ label, testId, options, selected, disabled, onToggle }: {
+  label: string;
+  testId: string;
+  options: { value: string; label: string; testId?: string }[];
+  selected: string[];
+  disabled: boolean;
+  onToggle: (value: string) => void;
+}) {
+  const chosen = selected.map((value) => options.find((option) => option.value === value)?.label ?? value);
+  return <details className="visualize-multiselect" data-testid={testId} data-disabled={disabled || undefined}>
+    <summary aria-label={label}>
+      {chosen.length
+        ? <span className="visualize-multiselect-tags">{chosen.map((value) => <span className="visualize-multiselect-tag" key={value}>{value}</span>)}</span>
+        : <span className="visualize-multiselect-placeholder">選取項目…</span>}
+    </summary>
+    <div className="visualize-multiselect-options" role="group" aria-label={label}>
+      {options.map((option) => <label key={option.value}>
+        <input type="checkbox" data-testid={option.testId} aria-label={option.label}
+          checked={selected.includes(option.value)} disabled={disabled} onChange={() => onToggle(option.value)} />
+        <span>{option.label}</span>
+      </label>)}
+    </div>
+  </details>;
+}
+
 function pause(ms: number) {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
@@ -242,7 +268,8 @@ function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices,
   onPointerSelect: (index: number, additive: boolean) => void;
   onSelectArea: (indices: number[]) => void;
 }) {
-  const { t } = useUiLanguage();
+  const { language, t } = useUiLanguage();
+  const axisTitles = visualizeAxisTitles[language];
   const clipId = useId();
   const [mode, setMode] = useState<ScatterMode>(disagreement ? "box" : "pan");
   const [viewport, setViewport] = useState<ProjectionViewport | null>(null);
@@ -269,6 +296,91 @@ function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices,
 
   function focusPoint(index: number) {
     plotRef.current?.querySelector<SVGGElement>(`[data-index="${index}"]`)?.focus();
+  }
+
+  function downloadPlot() {
+    const svg = plotRef.current;
+    if (!svg) return;
+    const copy = svg.cloneNode(true) as SVGSVGElement;
+    const originals = [svg, ...Array.from(svg.querySelectorAll("*"))];
+    const copies = [copy, ...Array.from(copy.querySelectorAll("*"))];
+    originals.forEach((element, index) => {
+      const style = window.getComputedStyle(element);
+      const target = copies[index] as SVGElement;
+      for (const property of ["fill", "stroke", "stroke-width", "opacity", "font-family", "font-size", "font-weight", "text-anchor"]) {
+        target.style.setProperty(property, style.getPropertyValue(property));
+      }
+    });
+    copy.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+    copy.setAttribute("width", String(width));
+    copy.setAttribute("height", String(height));
+    const url = URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(copy)], { type: "image/svg+xml;charset=utf-8" }));
+    const image = new Image();
+    image.onload = () => {
+      const canvas = document.createElement("canvas");
+      const series = [...new Map(visiblePoints.map((point) => [
+        JSON.stringify([point.label, point.split]), { label: point.label, split: point.split },
+      ])).values()].sort((a, b) => a.label.localeCompare(b.label) || a.split.localeCompare(b.split));
+      const columns = Math.max(1, Math.floor(width / 210));
+      const legendHeight = disagreement ? 62 : 30 + Math.ceil(series.length / columns) * 22;
+      canvas.width = Math.ceil(width * 2);
+      canvas.height = Math.ceil((height + legendHeight) * 2);
+      const context = canvas.getContext("2d");
+      if (context) {
+        context.fillStyle = "white";
+        context.fillRect(0, 0, canvas.width, canvas.height);
+        context.scale(2, 2);
+        context.drawImage(image, 0, 0, width, height);
+        context.font = "13px sans-serif";
+        context.fillStyle = "#17263e";
+        if (disagreement) {
+          context.fillText(t("Label disagreement", "標籤分歧"), 12, height + 17);
+          const ramp = context.createLinearGradient(110, 0, 250, 0);
+          disagreementColorscale.forEach(([position, color]) => ramp.addColorStop(position, color));
+          context.fillStyle = ramp;
+          context.fillRect(110, height + 5, 140, 12);
+          context.fillStyle = "#17263e";
+          context.fillText("0", 110, height + 35);
+          context.fillText("1", 244, height + 35);
+          context.fillStyle = "#c94747";
+          context.fillRect(280, height + 10, 24, 2);
+          context.fillStyle = "#17263e";
+          context.fillText(t("Different-class neighbors", "相鄰異類"), 310, height + 17, Math.max(0, width - 320));
+        } else {
+          context.fillText(t("Class and split", "類別與資料分割"), 12, height + 17);
+          const columnWidth = (width - 24) / columns;
+          series.forEach(({ label, split }, index) => {
+            const x = 12 + (index % columns) * columnWidth;
+            const y = height + 36 + Math.floor(index / columns) * 22;
+            context.fillStyle = classColors.get(label) ?? visualizeClassPalette[0];
+            const symbol = splitSymbol(split);
+            if (symbol === "square") context.fillRect(x, y - 5, 10, 10);
+            else if (symbol === "diamond") {
+              context.beginPath();
+              context.moveTo(x + 5, y - 6);
+              context.lineTo(x + 11, y);
+              context.lineTo(x + 5, y + 6);
+              context.lineTo(x - 1, y);
+              context.closePath();
+              context.fill();
+            } else {
+              context.beginPath();
+              context.arc(x + 5, y, 5, 0, Math.PI * 2);
+              context.fill();
+            }
+            context.fillStyle = "#17263e";
+            context.fillText(`${label || t("Unlabeled", "未標註")} (${split || t("Unspecified", "未指定")})`, x + 16, y + 5, columnWidth - 20);
+          });
+        }
+        const link = document.createElement("a");
+        link.href = canvas.toDataURL("image/png");
+        link.download = "embedding.png";
+        link.click();
+      }
+      URL.revokeObjectURL(url);
+    };
+    image.onerror = () => URL.revokeObjectURL(url);
+    image.src = url;
   }
 
   function onPointKeyDown(event: ReactKeyboardEvent<SVGGElement>, position: number) {
@@ -408,6 +520,7 @@ function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices,
         <button type="button" aria-label={t("Zoom in", "放大")} title={t("Zoom in", "放大")} onClick={() => zoomBy(0.5)}>+</button>
         <button type="button" aria-label={t("Zoom out", "縮小")} title={t("Zoom out", "縮小")} onClick={() => zoomBy(2)}>−</button>
         <button type="button" onClick={() => setViewport(null)}>{t("Reset axes", "重設座標軸")}</button>
+        <button type="button" onClick={downloadPlot}>{t("Download PNG", "下載 PNG")}</button>
       </div>
       <p className="chart-sr-only" id="embedding-plot-keyboard-help">{t("Use the arrow keys to move between points. Press Enter or Space to select one.", "使用方向鍵移動，按 Enter 或空白鍵選取資料點。")}</p>
       <svg
@@ -440,8 +553,8 @@ function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices,
           <line x1={left} x2={right} y1={yAt(tick)} y2={yAt(tick)} className={tick === 0 ? "visualize-zero-line" : "visualize-grid-line"} />
           <text x={left - 8} y={yAt(tick) + 4} textAnchor="end" className="visualize-tick">{yAxis.format(tick)}</text>
         </g>)}
-        <text x={(left + right) / 2} y={height - 12} textAnchor="middle" className="visualize-axis-title">{visualizeAxisTitles[0]}</text>
-        <text x={0} y={0} transform={`translate(15 ${(top + bottom) / 2}) rotate(-90)`} textAnchor="middle" className="visualize-axis-title">{visualizeAxisTitles[1]}</text>
+        <text x={(left + right) / 2} y={height - 12} textAnchor="middle" className="visualize-axis-title">{axisTitles[0]}</text>
+        <text x={0} y={0} transform={`translate(15 ${(top + bottom) / 2}) rotate(-90)`} textAnchor="middle" className="visualize-axis-title">{axisTitles[1]}</text>
         <g clipPath={`url(#${clipId})`}>
           {neighborEdges.map(([a, b]) => <line key={`${a.index}:${b.index}`} data-testid="visualize-disagreement-pair"
             data-left-index={a.index} data-right-index={b.index} className="visualize-disagreement-edge" aria-hidden="true"
@@ -507,11 +620,12 @@ function MainScatterPlot2D({ points, classColors, disagreement, selectedIndices,
   );
 }
 
-function ScatterPlot({ points, classColors, disagreement, selectedIndices, onToggleSelection, onPointerSelect, onSelectArea, dimension, viewKey, clusterCenters, testIdPrefix }: {
+function ScatterPlot({ points, classColors, disagreement, selectedIndices, inspectedIndex, onToggleSelection, onPointerSelect, onSelectArea, dimension, viewKey, clusterCenters, testIdPrefix }: {
   points: EmbeddingPoint[];
   classColors: ReadonlyMap<string, string>;
   disagreement?: LabelDisagreementView;
   selectedIndices: number[];
+  inspectedIndex?: number | null;
   onToggleSelection: (index: number) => void;
   onPointerSelect?: (index: number, additive: boolean) => void;
   onSelectArea: (indices: number[]) => void;
@@ -520,14 +634,16 @@ function ScatterPlot({ points, classColors, disagreement, selectedIndices, onTog
   clusterCenters?: KMeansBlocks["centers"];
   testIdPrefix?: string;
 }) {
-  const { t } = useUiLanguage();
+  const { language, t } = useUiLanguage();
   if (dimension === 3) {
     return (
       <Suspense fallback={<div className="plot-frame plot-loading" role="status">{t("Loading 3D plot…", "正在載入 3D 圖…")}</div>}>
         <LazyScatterPlot3D
           points={points}
           selectedIndices={selectedIndices}
+          inspectedIndex={inspectedIndex}
           onToggleSelection={onToggleSelection}
+          onPointerSelect={onPointerSelect}
           viewKey={viewKey}
           clusterCenters={clusterCenters}
           axisTitles={visualizeSceneTitles}
@@ -554,6 +670,7 @@ function ScatterPlot({ points, classColors, disagreement, selectedIndices, onTog
         onAddSelection={onSelectArea}
         viewKey={viewKey}
         testIdPrefix={testIdPrefix}
+        axisTitles={visualizeAxisTitles[language]}
         classColors={classColors}
         visualizeMain={largeDataset}
         visualizeDisagreement={largeDataset ? disagreement : undefined}
@@ -572,14 +689,18 @@ const visualizeSetupKey = "lv.visualize.setup";
 
 function loadVisualizeSetup(): VisualizeSetup {
   const defaults: VisualizeSetup = {
-    mode: "detector", unit: "object", folders: [], folderDraft: "", classNames: "",
+    mode: "detector", unit: "object", folders: [], folderDraft: "", classNames: "apple,banana,orange",
     models: [], methods: ["sumap"], predictionFolder: "",
     objectPolicy: { pad: 0.12, target_res: 224, head: "cls" }, umapReference: false,
     classFile: null,
   };
   try {
     const saved = localStorage.getItem(visualizeSetupKey) ?? sessionStorage.getItem(visualizeSetupKey);
-    return { ...defaults, ...JSON.parse(saved || "{}") };
+    const restored = { ...defaults, ...JSON.parse(saved || "{}") };
+    if (typeof restored.classNames !== "string" || !restored.classNames.trim()) {
+      restored.classNames = defaults.classNames;
+    }
+    return restored;
   } catch {
     return defaults;
   }
@@ -625,8 +746,10 @@ export default function App() {
   const [detectorCaseLink, setDetectorCaseLink] = useState(initialCaseLink?.diagnostic ? initialCaseLink : null);
   const [activeTool, setActiveTool] = useState<Workspace>(detectorCaseLink ? "diagnostics" : initialCaseLink ? "false_positive" : "visualize");
   const [feedbackRequest, setFeedbackRequest] = useState(0);
+  const [labelQualityMounted, setLabelQualityMounted] = useState(false);
   const [mountedWorkspaces, setMountedWorkspaces] = useState<Set<Workspace>>(() => new Set());
   const groupDiffScrollPosition = useRef(0);
+  const labelQualityDisclosure = useRef<HTMLDetailsElement>(null);
   const [models, setModels] = useState<ModelOption[]>([]);
   const [selectedModelIds, setSelectedModelIds] = useState<string[]>(savedSetup.models);
   const [selectedMethods, setSelectedMethods] = useState<ProjectionMethod[]>(savedSetup.methods);
@@ -645,6 +768,7 @@ export default function App() {
   const setupRead = useRef(false);
   const [workerStatus, setWorkerStatus] = useState<WorkerStatus>("connecting");
   const [workerAttempt, setWorkerAttempt] = useState(0);
+  const [workerInstanceId, setWorkerInstanceId] = useState<string | null>(null);
   const connected = workerStatus === "connected";
   const [setupOpen, setSetupOpen] = useState(() => !window.matchMedia(compactSetupQuery).matches);
   const folderPathInput = useRef<HTMLInputElement>(null);
@@ -691,6 +815,10 @@ export default function App() {
   const [diagnosticShowGrid, setDiagnosticShowGrid] = useState(false);
   const diagnosticRequest = useRef(0);
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
+  const [visualizeAsideTab, setVisualizeAsideTab] = useState<"selection" | "similar" | "duplicate" | "sampling" | "prediction" | "health" | "bucket" | "export">("selection");
+  const [searchPanelMount, setSearchPanelMount] = useState<HTMLDivElement | null>(null);
+  const [rankingPanelMount, setRankingPanelMount] = useState<HTMLDivElement | null>(null);
+  const [failedPreviewUrl, setFailedPreviewUrl] = useState<string | null>(null);
   const [selectedIndices, setSelectedIndices] = useState<number[]>([]);
   const [rankedViewerContext, setRankedViewerContext] = useState<number[] | null>(null);
   const [rankingMetric, setRankingMetric] = useState<RankingMetric>("outlier");
@@ -713,6 +841,7 @@ export default function App() {
   const [textLoading, setTextLoading] = useState(false);
   const [textError, setTextError] = useState("");
   const textRequest = useRef(0);
+  const textSearchSignature = useRef("");
   const [duplicateMethod, setDuplicateMethod] = useState<"phash" | "embedding">("phash");
   const [duplicateCrossSplit, setDuplicateCrossSplit] = useState(false);
   const [duplicateHamming, setDuplicateHamming] = useState(4);
@@ -740,13 +869,15 @@ export default function App() {
   const [objectMinShortPx, setObjectMinShortPx] = useState(0);
   const [objectConfidenceMin, setObjectConfidenceMin] = useState(0);
   const [objectConfidenceMax, setObjectConfidenceMax] = useState(1);
-  const [hiddenLegendClasses, setHiddenLegendClasses] = useState<Set<string>>(() => new Set());
+  const [hiddenLegendSeries, setHiddenLegendSeries] = useState<Set<string>>(() => new Set());
   const rankingKey = JSON.stringify([currentRunId, activeModelId, rankingMetric, labelFilter, splitFilter]);
   const rankingResults = rankingResponse?.key === rankingKey ? rankingResponse.result : null;
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [curationCount, setCurationCount] = useState<number | null>(null);
   const [addingToCuration, setAddingToCuration] = useState(false);
+  const [modeSwitching, setModeSwitching] = useState(false);
+  const [modeSnapshotId, setModeSnapshotId] = useState<string | null>(null);
   const [modeUndo, setModeUndo] = useState<(() => void) | null>(null);
   const restoringView = useRef(false);
 
@@ -809,6 +940,7 @@ export default function App() {
           setWorkerStatus("incompatible");
           return;
         }
+        setWorkerInstanceId(health.worker_instance_id);
         const [response, settings] = await Promise.all([
           api.models(controller.signal),
           setupRead.current ? null : api.visualizeSetup(controller.signal).catch(() => null),
@@ -856,6 +988,29 @@ export default function App() {
   }, [workerAttempt]);
 
   useEffect(() => {
+    if (!connected || !workerInstanceId) return;
+    let active = true;
+    let checking = false;
+    const timer = window.setInterval(() => {
+      if (checking) return;
+      checking = true;
+      void api.health().then((health) => {
+        if (!active || !health.ok || health.api_version !== "1") return;
+        if (health.worker_instance_id !== workerInstanceId) {
+          setCurationCount(0);
+          setWorkerStatus("connecting");
+          setLoadingModels(true);
+          setWorkerAttempt((attempt) => attempt + 1);
+        }
+      }).catch(() => {}).finally(() => { checking = false; });
+    }, 4000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [connected, workerInstanceId]);
+
+  useEffect(() => {
     if (!connected) return;
     let active = true;
     api.curationItems().then((response) => {
@@ -864,7 +1019,7 @@ export default function App() {
       if (active) setCurationCount(null);
     });
     return () => { active = false; };
-  }, [connected]);
+  }, [connected, workerInstanceId]);
 
   useEffect(() => {
     if (!connected || analysisMode !== "detector" || analysisUnit !== "object") {
@@ -932,16 +1087,28 @@ export default function App() {
   }, [currentView, labelFilter, splitFilter, run?.unit, objectMinShortPx, objectConfidenceMin, objectConfidenceMax]);
   const hasObjectConfidence = useMemo(() => run?.unit === "object" && run.records.some((record) => record.score != null), [run]);
   const labels = useMemo(() => [...new Set(run?.records.map((record) => record.label) || [])].sort(), [run]);
-  const plotClassColors = useMemo(() => new Map(labels.map((label, index) => [label, visualizeClassPalette[index % visualizeClassPalette.length]])), [labels]);
+  const plotLabels = useMemo(() => [...new Set(currentRecords.map((record) => record.label))].sort(), [currentRecords]);
+  const plotSplits = useMemo(() => [...new Set(currentRecords.map((record) => record.split))].sort(), [currentRecords]);
+  const legendSeries = useMemo(() => {
+    const available = new Set(currentRecords.map((record) => JSON.stringify([record.label, record.split])));
+    return plotLabels.flatMap((label) => plotSplits
+      .filter((split) => available.has(JSON.stringify([label, split])))
+      .map((split) => ({ label, split, key: JSON.stringify([label, split]) })));
+  }, [currentRecords, plotLabels, plotSplits]);
+  const plotClassColors = useMemo(() => new Map(plotLabels.map((label, index) => [label, visualizeClassPalette[index % visualizeClassPalette.length]])), [plotLabels]);
   const canShowDisagreement = Boolean(currentRunId && activeModelId && (run?.records.length ?? 0) >= 3 && labels.length > 1);
   const disagreementKey = currentRunId && activeModelId ? `${currentRunId}:${activeModelId}` : null;
   const useDisagreement = canShowDisagreement && plotColorBy === "disagreement";
-  const plottedRecords = useMemo(() => useDisagreement || hiddenLegendClasses.size === 0
-    ? currentRecords : currentRecords.filter((point) => !hiddenLegendClasses.has(point.label)),
-  [currentRecords, hiddenLegendClasses, useDisagreement]);
+  const plottedRecords = useMemo(() => useDisagreement || hiddenLegendSeries.size === 0
+    ? currentRecords : currentRecords.filter((point) => !hiddenLegendSeries.has(JSON.stringify([point.label, point.split]))),
+  [currentRecords, hiddenLegendSeries, useDisagreement]);
   const currentDisagreement = disagreementResponse?.key === disagreementKey ? disagreementResponse : null;
   const disagreement = useDisagreement ? currentDisagreement?.result ?? undefined : undefined;
   const splits = useMemo(() => [...new Set(run?.records.map((record) => record.split) || [])].sort(), [run]);
+  useEffect(() => {
+    setHiddenLegendSeries(new Set());
+  }, [currentRunId, activeModelId, currentView?.method, splitFilter, labelFilter, dimension, useDisagreement,
+    objectMinShortPx, objectConfidenceMin, objectConfidenceMax]);
   const selectedRecord = selectedIndex === null ? null : run?.records[selectedIndex] || null;
   const selectedDiagnosticKey = currentRunId && activeModelId && selectedRecord
     ? JSON.stringify([currentRunId, activeModelId, selectedRecord.index]) : null;
@@ -961,6 +1128,10 @@ export default function App() {
   const viewerIndices = rankedViewerContext ?? selectionGallery.indices;
   const rankedViewer = rankedViewerContext !== null || selectedIndices.length === 0;
   const selectedViewPosition = selectedIndex === null ? -1 : viewerIndices.indexOf(selectedIndex);
+  const crossTabViewerIndices = selectedRecord
+    ? selectedViewPosition >= 0 ? viewerIndices : [selectedRecord.index]
+    : [];
+  const crossTabViewerPosition = selectedRecord && selectedViewPosition >= 0 ? selectedViewPosition : 0;
 
   useEffect(() => {
     if (!useDisagreement || !disagreementKey || !currentRunId || currentDisagreement) return;
@@ -1031,11 +1202,17 @@ export default function App() {
   const similarKey = JSON.stringify([currentRunId, activeModelId, similarQueryIndex, similarK]);
   const similarResults = similarResponse?.key === similarKey ? similarResponse.result : null;
   const canSearchText = Boolean(
-    run?.mode === "classifier" && run.unit === "image" && activeModelId.startsWith("chinese-clip"),
+    activeModelInRun && activeModelId.startsWith("chinese-clip"),
+  );
+  const predictionFolderReady = Boolean(predictionFolder.trim()) && (
+    predictionFolder.startsWith("lv-anomaly-predictions:")
+    || !window.cimHost?.chooseFile
+    || Boolean(api.folderGrantIds([predictionFolder.trim()])[0])
   );
 
   useEffect(() => {
     textRequest.current += 1;
+    textSearchSignature.current = "";
     rankingRequest.current += 1;
     duplicateRequest.current += 1;
     duplicateHandoffRequest.current += 1;
@@ -1059,6 +1236,17 @@ export default function App() {
     setRankingVisibleCount(24);
     setRankedViewerContext(null);
   }, [currentRunId]);
+
+  useEffect(() => {
+    const query = textQuery.trim();
+    if (!query || !canSearchText || !currentRunId || visualizeAsideTab !== "similar") return;
+    const signature = JSON.stringify([currentRunId, activeModelId, query, textResultCount]);
+    if (textSearchSignature.current === signature) return;
+    const timer = window.setTimeout(() => {
+      if (textSearchSignature.current !== signature) void searchByText(query);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [activeModelId, canSearchText, currentRunId, textQuery, textResultCount, visualizeAsideTab]);
 
   useEffect(() => {
     let active = true;
@@ -1186,8 +1374,15 @@ export default function App() {
     run?.unit, objectMinShortPx, objectConfidenceMin, objectConfidenceMax,
   ]);
 
+  useEffect(() => {
+    if (visualizeAsideTab === "prediction" && (run?.mode !== "detector" || !predictionFolderReady)) {
+      setVisualizeAsideTab("selection");
+    }
+  }, [visualizeAsideTab, predictionFolderReady, run?.mode]);
+
   function toggleSelection(index: number) {
     setRankedViewerContext(null);
+    setVisualizeAsideTab("selection");
     if (selectedIndices.includes(index)) {
       const next = selectedIndices.filter((current) => current !== index);
       setSelectedIndices(next);
@@ -1202,27 +1397,44 @@ export default function App() {
     const additions = [...new Set(indices)].filter((index) => run?.records[index] !== undefined);
     if (!additions.length) return;
     setRankedViewerContext(null);
+    setVisualizeAsideTab("selection");
     setSelectedIndices((current) => [...new Set([...current, ...additions])]);
     setSelectedIndex(additions[additions.length - 1]);
   }
 
+  function replaceSelection(indices: number[]) {
+    const picked = [...new Set(indices)].filter((index) => run?.records[index] !== undefined);
+    if (!picked.length) return;
+    setRankedViewerContext(null);
+    setVisualizeAsideTab("selection");
+    setSelectedIndices(picked);
+    setSelectedIndex(null);
+  }
+
   function selectMainPlotPoint(index: number, additive: boolean) {
-    const picked = !additive ? [index] : selectedIndices.includes(index)
-      ? selectedIndices.filter((current) => current !== index)
-      : [...selectedIndices, index];
-    selectMainPlotArea(picked);
+    if (!run?.records[index]) return;
+    setVisualizeAsideTab("selection");
+    if (additive) {
+      toggleSelection(index);
+      return;
+    }
+    setRankedViewerContext(null);
+    if (selectedIndices.length !== 1 || selectedIndices[0] !== index) setSelectedIndices([index]);
+    setSelectedIndex(index);
   }
 
   function selectMainPlotArea(indices: number[]) {
     const picked = [...new Set(indices)].filter((index) => run?.records[index] !== undefined);
     if (!picked.length || (picked.length === selectedIndices.length && picked.every((index, position) => index === selectedIndices[position]))) return;
     setRankedViewerContext(null);
+    setVisualizeAsideTab("selection");
     setSelectedIndices(picked);
     setSelectedIndex(null);
   }
 
   function clearSelection() {
     setRankedViewerContext(null);
+    setVisualizeAsideTab("selection");
     setSelectedIndices([]);
     setSelectedIndex(null);
   }
@@ -1288,6 +1500,13 @@ export default function App() {
 
   function startSimilarSearch(index: number) {
     setRankedViewerContext(null);
+    setVisualizeAsideTab("similar");
+    textSearchSignature.current = "";
+    textRequest.current += 1;
+    setTextQuery("");
+    setTextResults(null);
+    setTextSearchInput(null);
+    setTextError("");
     setSimilarK(Math.min(9, Math.max(1, (run?.records.length || 1) - 1)));
     setSelectedIndex(index);
     setSimilarChain([index]);
@@ -1343,15 +1562,20 @@ export default function App() {
     };
   }
 
-  async function searchByText(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function searchByText(queryText = textQuery) {
     const runId = currentRunId;
-    const query = textQuery.trim();
+    const query = queryText.trim();
     if (!runId || !query || !canSearchText) return;
+    const signature = JSON.stringify([runId, activeModelId, query, textResultCount]);
+    if (textSearchSignature.current === signature) return;
+    textSearchSignature.current = signature;
     const requestId = ++textRequest.current;
     setTextResults(null);
     setTextSearchInput(null);
     setTextError("");
+    setSimilarChain([]);
+    setSimilarResponse(null);
+    setSimilarError("");
     setTextLoading(true);
     try {
       const input = {
@@ -1366,6 +1590,7 @@ export default function App() {
       }
     } catch (reason) {
       if (textRequest.current === requestId) {
+        textSearchSignature.current = "";
         setTextError(reason instanceof Error ? reason.message : "Could not search images by text.");
       }
     } finally {
@@ -1504,11 +1729,10 @@ export default function App() {
   }
 
   async function chooseClassesFile(file: File) {
-    const invalid = t("Choose a classes.txt file with 1 to 256 names.", "請選擇包含 1 至 256 個類別名稱的 classes.txt。");
+    const invalid = t("Choose a classes.txt file with at least one name.", "請選擇至少包含一個類別名稱的 classes.txt。");
     try {
-      if (file.size > 64 * 1024) throw new Error(invalid);
       const names = (await file.text()).split(/\r?\n/).map((name) => name.trim()).filter(Boolean);
-      if (!names.length || names.length > 256) throw new Error(invalid);
+      if (!names.length) throw new Error(invalid);
       setClassFile({ name: file.name, names });
       setError("");
     } catch (reason) {
@@ -1573,7 +1797,7 @@ export default function App() {
         await pause(350);
       }
       if (!latest || !["completed", "failed", "cancelled"].includes(latest.state)) {
-        throw new Error("Object policy tuning is taking too long. Cancel it and retry with a smaller dataset.");
+        throw new Error("Object policy tuning is taking too long. Retry with a smaller dataset.");
       }
       if (latest.state === "failed") throw new Error(latest.error?.message || "Object policy tuning failed.");
       if (latest.state === "cancelled") {
@@ -1591,18 +1815,6 @@ export default function App() {
       setError(reason instanceof Error ? reason.message : "Object policy tuning failed.");
     } finally {
       setObjectPolicySubmitting(false);
-    }
-  }
-
-  async function cancelObjectPolicyAutotune() {
-    if (!objectPolicyJob?.job_id) return;
-    try {
-      await api.cancel(objectPolicyJob.job_id);
-      setObjectPolicyJob((current) => current
-        ? { ...current, state: "cancelling", message: "Cancellation requested" }
-        : current);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not cancel object policy tuning.");
     }
   }
 
@@ -1633,6 +1845,37 @@ export default function App() {
     }
   }
 
+  async function reauthorizeRememberedFolder(name: string) {
+    setError("");
+    setNotice("");
+    if (!window.cimHost?.chooseFile) {
+      setNotice(t("Reconnect NativeApp to choose this folder again.", "請先連線 NativeApp，再重新選擇這個資料夾。"));
+      return;
+    }
+    try {
+      const paths = await api.chooseNativeFolders();
+      if (!paths.length) return;
+      if (paths.length !== 1) throw new Error(t("Choose one folder at a time.", "請一次選擇一個資料夾。"));
+      const selected = paths[0];
+      const selectedName = api.folderName(selected);
+      if (selectedName !== name) {
+        throw new Error(t(`Choose “${name}” to restore its access.`, `請選擇「${name}」以恢復存取。`));
+      }
+      if (!api.folderGrantIds([selected])[0]) {
+        throw new Error(t("NativeApp did not return folder access. Choose the folder again.", "NativeApp 沒有傳回資料夾授權，請重新選擇。"));
+      }
+      setFolders((current) => current.includes(selected) ? current : [...current, selected]);
+      setFolderDraft("");
+      setRememberedFolderNames((current) => {
+        const index = current.indexOf(name);
+        return index < 0 ? current : current.filter((_, position) => position !== index);
+      });
+      setNotice(t(`Folder access restored for “${name}”.`, `已恢復「${name}」的資料夾存取權。`));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : t("The folder picker failed.", "無法開啟資料夾選擇視窗。"));
+    }
+  }
+
   async function choosePredictionFolder() {
     if (!window.cimHost?.chooseFile) return;
     try {
@@ -1652,47 +1895,92 @@ export default function App() {
   }
 
   function toggleMethod(method: ProjectionMethod) {
+    if (method === "umap" && selectedMethods.includes("umap")) {
+      setUmapReferenceEnabled(false);
+      setUmapRebuildRequested(false);
+    }
     setSelectedMethods((current) =>
       current.includes(method) ? current.filter((item) => item !== method) : [...current, method],
     );
   }
 
-  function changeAnalysisMode(mode: "classifier" | "detector") {
-    if (mode === analysisMode) return;
-    setModeUndo(() => () => {
-      setAnalysisMode(analysisMode);
-      setAnalysisUnit(analysisUnit);
-      setFolders(folders);
-      setRememberedFolderNames(rememberedFolderNames);
-      setFolderDraft(folderDraft);
-      setPredictionFolder(predictionFolder);
-      setClassNamesDraft(classNamesDraft);
-      setClassFile(classFile);
-      setObjectPolicy(objectPolicy);
-      setSelectedModelIds(selectedModelIds);
-      setSelectedMethods(selectedMethods);
-      setUmapReferenceEnabled(umapReferenceEnabled);
-      setUmapRebuildRequested(umapRebuildRequested);
-      restoringView.current = Boolean(run);
-      setRun(run);
-      setCurrentRunId(currentRunId);
-      setLastRunSetup(lastRunSetup);
-      setJob(job);
-      setActiveModelId(activeModelId);
-      setActiveMethod(activeMethod);
-      setSelectedIndices(selectedIndices);
-      setSelectedIndex(selectedIndex);
-      setLabelFilter(labelFilter);
-      setSplitFilter(splitFilter);
-      setDimension(dimension);
-      setSelectedBlock(selectedBlock);
-      setRankedViewerContext(rankedViewerContext);
-      setSimilarChain(similarChain);
-      setPlotColorBy(plotColorBy);
-      setError("");
-      setNotice("");
-      setModeUndo(null);
-    });
+  async function changeAnalysisMode(mode: "classifier" | "detector") {
+    if (mode === analysisMode || modeSwitching) return;
+    setModeSwitching(true);
+    setError("");
+    let snapshotId = modeSnapshotId;
+    try {
+      if (modeUndo) {
+        const cleared = await api.clearCuration();
+        setCurationCount(cleared.total);
+      } else if (run) {
+        const snapshot = await api.snapshotAndClearCurationForModeSwitch();
+        snapshotId = snapshot.snapshot_id;
+        setModeSnapshotId(snapshotId);
+        setCurationCount(snapshot.total);
+      } else {
+        const cleared = await api.clearCuration();
+        setCurationCount(cleared.total);
+      }
+    } catch (reason) {
+      setError(reason instanceof Error
+        ? reason.message
+        : t("Could not clear the curation list for the mode switch.", "無法在切換模式時清除策展清單。"));
+      setModeSwitching(false);
+      return;
+    }
+    if (run && !modeUndo) {
+      const previousSnapshotId = snapshotId;
+      setModeUndo(() => async () => {
+        setModeSwitching(true);
+        try {
+          if (previousSnapshotId) {
+            const restored = await api.restoreCurationModeSnapshot(previousSnapshotId);
+            setCurationCount(restored.total);
+          }
+        } catch (reason) {
+          setError(reason instanceof Error
+            ? reason.message
+            : t("Could not restore the previous curation list.", "無法復原先前的策展清單。"));
+          setModeSwitching(false);
+          return;
+        }
+        setAnalysisMode(analysisMode);
+        setAnalysisUnit(analysisUnit);
+        setFolders(folders);
+        setRememberedFolderNames(rememberedFolderNames);
+        setFolderDraft(folderDraft);
+        setPredictionFolder(predictionFolder);
+        setClassNamesDraft(classNamesDraft);
+        setClassFile(classFile);
+        setObjectPolicy(objectPolicy);
+        setSelectedModelIds(selectedModelIds);
+        setSelectedMethods(selectedMethods);
+        setUmapReferenceEnabled(umapReferenceEnabled);
+        setUmapRebuildRequested(umapRebuildRequested);
+        restoringView.current = Boolean(run);
+        setRun(run);
+        setCurrentRunId(currentRunId);
+        setLastRunSetup(lastRunSetup);
+        setJob(job);
+        setActiveModelId(activeModelId);
+        setActiveMethod(activeMethod);
+        setSelectedIndices(selectedIndices);
+        setSelectedIndex(selectedIndex);
+        setLabelFilter(labelFilter);
+        setSplitFilter(splitFilter);
+        setDimension(dimension);
+        setSelectedBlock(selectedBlock);
+        setRankedViewerContext(rankedViewerContext);
+        setSimilarChain(similarChain);
+        setPlotColorBy(plotColorBy);
+        setError("");
+        setNotice("");
+        setModeSnapshotId(null);
+        setModeUndo(null);
+        setModeSwitching(false);
+      });
+    }
     setAnalysisMode(mode);
     setAnalysisUnit(mode === "detector" ? "object" : "image");
     setUmapReferenceEnabled(false);
@@ -1700,10 +1988,19 @@ export default function App() {
     setFolders([]);
     setRememberedFolderNames([]);
     setFolderDraft("");
-    setClassNamesDraft("");
     clearDisplayedRun();
     setError("");
-    setNotice(t("The analysis mode changed. You can restore the previous setup and results.", "已切換分析模式，可復原先前的設定和結果。"));
+    setNotice(run || modeUndo
+      ? t("The mode changed. You can restore the previous setup, results, and curation list.", "已切換分析模式，可復原先前的設定、結果與策展清單。")
+      : t("The mode changed and the curation list was cleared.", "已切換分析模式，策展清單已清除。"));
+    setModeSwitching(false);
+  }
+
+  function discardModeSnapshot() {
+    if (!modeSnapshotId) return;
+    const snapshotId = modeSnapshotId;
+    setModeSnapshotId(null);
+    void api.discardCurationModeSnapshot(snapshotId).catch(() => {});
   }
 
   function clearDisplayedRun() {
@@ -1721,7 +2018,7 @@ export default function App() {
     setBlockData(null);
     setLabelFilter("all");
     setSplitFilter("all");
-    setHiddenLegendClasses(new Set());
+    setHiddenLegendSeries(new Set());
     setObjectImageView("crop");
     setDimension(2);
   }
@@ -1735,7 +2032,7 @@ export default function App() {
     const draft = folderDraft.trim();
     if (draft && !selectedFolders.includes(draft)) selectedFolders.push(draft);
     if (!selectedFolders.length) {
-      setError(t("Choose at least one image folder.", "請至少選擇一個影像資料夾。"));
+      setError(t("Choose an image folder.", "請先選擇資料夾。"));
       return;
     }
     if (!selectedModelIds.length) {
@@ -1808,7 +2105,7 @@ export default function App() {
       }
       if (!submission.showResult) return;
       if (!latest || !["completed", "failed", "cancelled"].includes(latest.state)) {
-        throw new Error(t("The analysis is taking too long. Cancel it and retry with a smaller dataset.", "分析等待時間過長。可取消後改用較小的資料集重試。"));
+        throw new Error(t("The analysis is taking too long. Retry with a smaller dataset.", "分析耗時過長。請改用較小的資料集再試。"));
       }
       if (latest.state === "failed") throw new Error(latest.error?.message || t("The analysis failed.", "分析失敗。"));
       if (latest.state === "cancelled") {
@@ -1823,6 +2120,7 @@ export default function App() {
       setRun(result);
       setCurrentRunId(latest.run_id);
       setLastRunSetup({ key: currentSetup, folders: submittedFolders });
+      discardModeSnapshot();
       setModeUndo(null);
       setPlotColorBy("class");
       setDisagreementResponse(null);
@@ -1991,16 +2289,6 @@ export default function App() {
     window.setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
   }
 
-  async function cancelAnalysis() {
-    if (!job?.job_id) return;
-    try {
-      await api.cancel(job.job_id);
-      setJob((current) => current ? { ...current, state: "cancelling", message: "Cancellation requested" } : current);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not cancel the analysis.");
-    }
-  }
-
   function selectActiveModel(value: string) {
     setActiveModelId(value);
     const available = run?.views.filter((view) => view.model_id === value) || [];
@@ -2009,7 +2297,7 @@ export default function App() {
     }
   }
 
-  function navigateTo(tool: Workspace, section?: "feedback") {
+  function navigateTo(tool: Workspace) {
     if (activeTool === "groupdiff" && tool !== "groupdiff") groupDiffScrollPosition.current = window.scrollY;
     if (activeTool === "false_positive" && tool !== activeTool) setInitialCaseLink(null);
     if (detectorCaseLink && tool !== "diagnostics") {
@@ -2018,7 +2306,7 @@ export default function App() {
       setDetectorCaseLink(null);
     }
     if (tool === "visualize" && activeTool !== tool && !window.matchMedia(compactSetupQuery).matches) setSetupOpen(true);
-    if (section === "feedback") setFeedbackRequest((current) => current + 1);
+    if (tool === "feedback") setFeedbackRequest((current) => current + 1);
     else setFeedbackRequest(0);
     if (retainedWorkspaces.has(tool)) {
       setMountedWorkspaces((current) => current.has(tool) ? current : new Set([...current, tool]));
@@ -2051,6 +2339,55 @@ export default function App() {
     const frame = window.requestAnimationFrame(() => window.scrollTo(0, groupDiffScrollPosition.current));
     return () => window.cancelAnimationFrame(frame);
   }, [activeTool]);
+
+  // Bind a NativeApp return to the batch and analysis that initiated it.
+  const nativeBatch = useRef<{ id: string; runId: string | null; complete: boolean } | null>(null);
+  useEffect(() => {
+    const host = window.parent;
+    if (host === window) return;
+    let active = true;
+    function rememberBatch(event: Event) {
+      nativeBatch.current = { id: (event as CustomEvent<string>).detail, runId: currentRunId, complete: false };
+    }
+    async function receiveReturn(event: MessageEvent) {
+      const data = event.data;
+      if (event.source !== host || !["null", "file://", window.location.origin].includes(event.origin)
+          || data?.type !== "NATIVEAPP_LABELING_RETURN" || typeof data.requestId !== "string") return;
+      const batch = nativeBatch.current;
+      if (!batch || batch.id !== data.handoffId) return;
+      const reply = (ok: boolean, error?: string) => host.postMessage({
+        type: "NATIVEAPP_LABELING_RETURN_RESULT", requestId: data.requestId, handoffId: batch.id, ok, error,
+      }, event.origin === "null" || event.origin === "file://" ? "*" : event.origin);
+      try {
+        if (!currentRunId || (batch.runId && currentRunId !== batch.runId)) {
+          throw new Error("請先在 LV 載入送標時的資料集，再返回這個批次。");
+        }
+        if (!batch.complete) {
+          const result = await api.applyLabelingReadback(batch.id, currentRunId);
+          batch.complete = result.complete;
+        }
+        const updated = await api.run(currentRunId);
+        if (!active || nativeBatch.current !== batch) {
+          reply(false, "LV 的分析已切換。請在原批次查看已儲存的標註。");
+          return;
+        }
+        setRun(updated);
+        setFeedbackRequest((value) => value + 1);
+        setMountedWorkspaces((current) => current.has("feedback") ? current : new Set([...current, "feedback"]));
+        setActiveTool("feedback");
+        reply(true);
+      } catch (error) {
+        reply(false, error instanceof Error ? error.message : "無法套用此批次的標註。");
+      }
+    }
+    window.addEventListener("lv-labeling-sent", rememberBatch);
+    window.addEventListener("message", receiveReturn);
+    return () => {
+      active = false;
+      window.removeEventListener("lv-labeling-sent", rememberBatch);
+      window.removeEventListener("message", receiveReturn);
+    };
+  }, [currentRunId]);
 
   function retryWorker() {
     setWorkerStatus("connecting");
@@ -2090,11 +2427,16 @@ export default function App() {
   const canExplainDiagnostic = diagnosticSourceCurrent
     && (diagnosticMethod === "attention" || diagnosticHeadReady || diagnosticNeedsHead);
   const showingObjectCrop = run?.unit === "object" && objectImageView === "crop";
-  const canShowAnnotationBoxes = run?.mode === "detector" && run.class_names.length > 0 && !showingObjectCrop;
+  const recordThumbnailSuffix = run?.unit === "object" ? "crop" : "thumbnail";
+  const canShowAnnotationBoxes = run?.mode === "detector" && !showingObjectCrop;
   const showSelectedBox = run?.unit === "object" && !showingObjectCrop && showAnnotationOverlay;
+  const reviewPanelActive = visualizeAsideTab === "sampling" || visualizeAsideTab === "prediction"
+    || visualizeAsideTab === "health" || visualizeAsideTab === "bucket";
+  const activeReviewTool: ReviewTool = reviewPanelActive ? visualizeAsideTab as ReviewTool : "sampling";
   const selectedImageUrl = selectedRecord && run && currentRunId
     ? `/api/v1/runs/${encodeURIComponent(currentRunId)}/images/${selectedRecord.index}${showingObjectCrop ? "/crop" : canShowAnnotationBoxes && showAnnotationOverlay ? "/overlay" : ""}`
     : "";
+  const imagePreviewFailed = failedPreviewUrl === selectedImageUrl;
   const filteredSelectionCount = useMemo(() => {
     if (!selectedIndices.length) return 0;
     const visible = new Set(plottedRecords.map(({ index }) => index));
@@ -2107,7 +2449,6 @@ export default function App() {
     : workerStatus === "incompatible" ? t("Start the worker that came with this version of LV, then retry.", "請啟動與此版本相符的 LV 服務後重試。")
     : !models.length ? t("A local feature model is required.", "請先安裝本機特徵模型。")
     : rememberedFolderNames.length ? t("Choose the remaining folders again or remove them from the saved setup.", "請重新選取其餘資料夾，或從已儲存的設定移除它們。")
-    : !hasFolders ? t("Add at least one image folder.", "請先加入至少一個影像資料夾。")
     : !selectedModelIds.length ? t("Select a feature model.", "請選擇特徵模型。")
     : !selectedMethods.length ? t("Select a projection method.", "請選擇投影方法。")
     : "";
@@ -2115,9 +2456,6 @@ export default function App() {
     {error && <div className="alert alert-error" role="alert">{error}</div>}
     {notice && <div className="alert alert-info" role="status">{notice}</div>}
   </>;
-  const analysisCancel = busy && <button className="cancel-button" type="button" onClick={cancelAnalysis}
-    disabled={!job?.can_cancel || job.state === "cancelling"}>{t("Cancel analysis", "取消分析")}</button>;
-
   const diagnosticContent = diagnosticReference && diagnosticsVisible ? <>
     <div
       className={`diagnostic-reference-status diagnostic-status-${diagnosticReference.status}`}
@@ -2426,13 +2764,8 @@ export default function App() {
     <div className="app-shell">
       <a className="workspace-skip" href="#lv-workspace-content">{t("Skip to workspace", "跳到工作區")}</a>
       <WorkspaceNavigation active={activeTool} curationCount={curationCount} workerStatus={workerStatus}
-        onNavigate={navigateTo} onRetry={retryWorker} onOpenFeedback={() => navigateTo("curation", "feedback")} />
+        onNavigate={navigateTo} onRetry={retryWorker} onOpenFeedback={() => navigateTo("feedback")} />
       <div id="lv-workspace-content" className="workspace-content" tabIndex={-1}>
-      {isRunReview(activeTool) && !detectorCaseLink && (
-        <div className="workspace-review-strip">
-          <RunReviewNavigation active={activeTool} canReview={canReviewRun} hasDiagnostics={hasDiagnostics} onNavigate={navigateTo} />
-        </div>
-      )}
 
       {mountedWorkspaces.has("coverage") && (
         <div className="coverage-layer" hidden={activeTool !== "coverage"}>
@@ -2483,7 +2816,7 @@ export default function App() {
       {mountedWorkspaces.has("anomaly") && (
         <div hidden={activeTool !== "anomaly"}>
           <Suspense fallback={<WorkspaceLoading title={t("Anomaly detection", "瑕疵偵測")} />}>
-            <LazyAnomalyBankWorkspace models={models} connected={connected} curationCount={curationCount} onCurationCountChange={setCurationCount}
+            <LazyAnomalyBankWorkspace active={activeTool === "anomaly"} models={models} connected={connected} curationCount={curationCount} onCurationCountChange={setCurationCount}
               onOpenPatchPredictions={(folder, scoredFolders: string[] = []) => {
                 const matchesScoredFolders = (checkedFolders: string[]) => checkedFolders.length === scoredFolders.length
                   && scoredFolders.every((source) => checkedFolders.includes(source));
@@ -2513,6 +2846,16 @@ export default function App() {
                 setSetupOpen(true);
                 window.requestAnimationFrame(() => document.getElementById("prediction-folder")?.focus());
               }} />
+          </Suspense>
+        </div>
+      )}
+
+      {(mountedWorkspaces.has("curation") || mountedWorkspaces.has("feedback")) && (
+        <div className="curation-layer" hidden={activeTool !== "curation" && activeTool !== "feedback"}>
+          <Suspense fallback={<WorkspaceLoading title={activeTool === "feedback" ? t("Labeling feedback", "標註回饋") : t("Curation", "策展與匯出")} />}>
+            <LazyCurationWorkspace key={workerInstanceId ?? "worker-connecting"} view={activeTool === "feedback" ? "feedback" : "curation"}
+              onCountChange={setCurationCount} currentRunId={currentRunId} onRunUpdated={setRun}
+              feedbackRequest={feedbackRequest} onOpenVisualize={() => navigateTo("visualize")} />
           </Suspense>
         </div>
       )}
@@ -2548,7 +2891,7 @@ export default function App() {
               setSelectedIndex(index);
               setSelectedIndices((current) => current.includes(index) ? current : [...current, index]);
             }}
-            onAddSelection={addSelection}
+            onReplaceSelection={replaceSelection}
           />
         </Suspense>
       ) : activeTool === "class_similarity" && run && currentRunId ? (
@@ -2570,12 +2913,8 @@ export default function App() {
         </Suspense>
       ) : activeTool === "evaluation" ? (
         <Suspense fallback={<WorkspaceLoading title={t("Evaluate predictions", "預測評估")} />}><LazyEvaluationWorkspace /></Suspense>
-      ) : activeTool === "curation" ? (
-        <Suspense fallback={<WorkspaceLoading title={t("Curation", "策展與匯出")} />}>
-          <LazyCurationWorkspace onCountChange={setCurationCount} currentRunId={currentRunId} onRunUpdated={setRun}
-            feedbackRequest={feedbackRequest}
-            onOpenVisualize={() => navigateTo("visualize")} />
-        </Suspense>
+      ) : activeTool === "curation" || activeTool === "feedback" ? (
+        null
       ) : retainedWorkspaces.has(activeTool) ? null : <div className={`workspace visualize-workspace${setupOpen ? " visualize-setup-open" : ""}`}>
         <div className="visualize-setup-toolbar">
           <button type="button" className="workspace-secondary" aria-controls="visualize-setup" aria-expanded={setupOpen}
@@ -2586,41 +2925,120 @@ export default function App() {
           <p className="intro">{t("Choose what to analyze and how to map it.", "設定資料來源、分析層級、模型與投影。")}</p>
 
           <section className="control-section">
-            <div className="section-heading"><span className="step-number" aria-hidden="true">1</span><h3>{t("Analysis mode", "分析模式")}</h3></div>
-            <label className="field-label" htmlFor="analysis-mode">{t("Visualize dataset type", "資料類型")}</label>
-            <select
-              id="analysis-mode"
-              data-testid="analysis-mode"
-              aria-label={t("Analysis mode", "分析模式")}
-              value={analysisMode}
-              onChange={(event) => changeAnalysisMode(event.target.value as "classifier" | "detector")}
-              disabled={busy || objectPolicyTuning}
-            >
-              <option value="classifier">{t("Image Classifier", "影像分類")}</option>
-              <option value="detector">{t("Object Detector (whole image)", "物件偵測")}</option>
-            </select>
+            <div className="section-heading"><span className="step-number" aria-hidden="true">1</span><h3>{t("Data", "資料")}</h3></div>
+            <fieldset className="visualize-radio-group" disabled={busy || objectPolicyTuning || modeSwitching}>
+              <legend>{t("Mode", "模式")}</legend>
+              <div className="visualize-radio-options">
+                <label>
+                  <input type="radio" name="analysis-mode" value="detector" data-testid="analysis-mode-detector"
+                    checked={analysisMode === "detector"} onChange={() => changeAnalysisMode("detector")} />
+                  <span><strong>Object Detector</strong><small>{t("YOLO format (images/ + labels/)", "YOLO 格式（images/ + labels/）")}</small></span>
+                </label>
+                <label>
+                  <input type="radio" name="analysis-mode" value="classifier" data-testid="analysis-mode-classifier"
+                    checked={analysisMode === "classifier"} onChange={() => changeAnalysisMode("classifier")} />
+                  <span><strong>Image Classifier</strong><small>{t("Class subfolders; flat folders count as one class", "依類別分子資料夾；平鋪資料夾也可視為單一類別")}</small></span>
+                </label>
+              </div>
+            </fieldset>
             {analysisMode === "detector" && (
               <>
-                <label className="field-label field-label-spaced" htmlFor="detector-unit">{t("Detection unit", "分析單位")}</label>
-                <select
-                  id="detector-unit"
-                  data-testid="detector-unit"
-                  aria-label={t("Detection unit", "分析單位")}
-                  value={analysisUnit}
-                  onChange={(event) => {
-                    const value = event.target.value as VisualizeUnit;
-                    setAnalysisUnit(value);
-                    if (value === "object") {
-                      setUmapReferenceEnabled(false);
-                      setUmapRebuildRequested(false);
-                    }
-                    clearDisplayedRun();
-                  }}
-                  disabled={busy || objectPolicyTuning}
-                >
-                  <option value="image">{t("Whole image", "整張影像")}</option>
-                  <option value="object">{t("Each annotated object", "物件級（依標註框）")}</option>
-                </select>
+                <fieldset className="visualize-radio-group visualize-unit-group" disabled={busy || objectPolicyTuning}>
+                  <legend>{t("Analysis unit", "分析單位")}</legend>
+                  <div className="visualize-radio-options">
+                    <label>
+                      <input type="radio" name="detector-unit" value="object" data-testid="detector-unit-object"
+                        checked={analysisUnit === "object"} onChange={() => {
+                          setAnalysisUnit("object");
+                          setUmapReferenceEnabled(false);
+                          setUmapRebuildRequested(false);
+                          clearDisplayedRun();
+                        }} />
+                      <span>{t("Object level (YOLO)", "物件級（YOLO）")}</span>
+                    </label>
+                    <label>
+                      <input type="radio" name="detector-unit" value="image" data-testid="detector-unit-image"
+                        checked={analysisUnit === "image"} onChange={() => {
+                          setAnalysisUnit("image");
+                          clearDisplayedRun();
+                        }} />
+                      <span>{t("Whole image", "整張影像")}</span>
+                    </label>
+                  </div>
+                </fieldset>
+              </>
+            )}
+          </section>
+
+          <section className="control-section">
+            <div className="section-heading"><h3>{t("Image folders", "影像資料夾")}</h3></div>
+            {canPickFolder && <button className="host-picker" type="button" onClick={chooseFolder} disabled={busy || objectPolicyTuning}>
+              <span className="folder-icon" aria-hidden="true">▱</span>
+              {t("Choose folder from device", "從裝置選擇資料夾")}
+            </button>}
+            <label className="field-label" htmlFor="folder-path">{t("Image folder", "影像資料夾")}</label>
+            <div className="folder-input-row">
+              <input
+                id="folder-path"
+                ref={folderPathInput}
+                value={folderDraft}
+                onChange={(event) => setFolderDraft(event.target.value)}
+                onKeyDown={(event) => event.key === "Enter" && addFolder()}
+                placeholder={t("Paste a local folder path", "貼上本機資料夾路徑")}
+                aria-describedby="source-folder-note"
+                autoComplete="off"
+                disabled={busy || objectPolicyTuning}
+              />
+              <button type="button" className="add-folder" onClick={() => addFolder()} aria-label={t("Add folder", "加入資料夾")} disabled={busy || objectPolicyTuning}>+</button>
+            </div>
+            {folders.length > 0 && (
+              <ul className="folder-list" aria-label={t("Selected folders", "已加入的資料夾")}>
+                {folders.map((folder) => (
+                  <li key={folder} title={api.folderTitle(folder)}>
+                    <span className="folder-chip-dot" />
+                    <span className="folder-chip-name">{api.folderName(folder)}</span>
+                    <button type="button" aria-label={t(`Remove ${api.folderTitle(folder)}`, `移除 ${api.folderTitle(folder)}`)} onClick={() => setFolders((current) => current.filter((item) => item !== folder))} disabled={busy || objectPolicyTuning}>×</button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {rememberedFolderNames.length > 0 && <div className="field-note" role="status" data-testid="visualize-reauthorize-folders">
+              <strong>{t("Choose these folders again to restore access", "請重新選擇這些資料夾以恢復存取")}</strong>
+              <ul className="folder-list">{rememberedFolderNames.map((name, index) => <li key={index}>
+                <span className="folder-chip-name">{name}</span>
+                <button type="button" className="folder-reauthorize" disabled={busy || objectPolicyTuning}
+                  aria-label={t(`Choose ${name} again to restore access`, `重新選擇 ${name} 以恢復存取`)}
+                  onClick={() => void reauthorizeRememberedFolder(name)}>{t("Choose again", "重新選擇")}</button>
+                <button type="button" aria-label={t(`Forget ${name}`, `不再記住 ${name}`)}
+                  onClick={() => setRememberedFolderNames((current) => current.filter((_, position) => position !== index))}>×</button>
+              </li>)}</ul>
+            </div>}
+            <div className="field-note" id="source-folder-note">{t("Add multiple folders to map them together. Source images stay on this device.", "可加入多個資料夾一起分析，來源影像留在本機。")}</div>
+            {analysisMode === "detector" && <div className="field-note">{t("Select the dataset root. LV can find YOLO splits, match images to same-name TXT files, and read COCO, VOC, LabelMe, or NDJSON annotations.", "請選擇資料集根目錄。LV 可辨識 YOLO 的訓練、驗證與測試子資料夾，配對影像與同名 TXT，也支援 COCO、VOC、LabelMe 或 NDJSON 標註。")}</div>}
+            {analysisMode === "detector" && <>
+                <details className="visualize-advanced-settings" data-testid="visualize-class-source">
+                  <summary>{t("Class source", "類別來源")} <small>{t("Auto-detect classes.txt", "預設自動偵測 classes.txt")}</small></summary>
+                  <label className="field-label field-label-spaced" htmlFor="detector-classes-file">{t("Choose classes.txt (optional)", "選擇 classes.txt（選填）")}</label>
+                  <input id="detector-classes-file" type="file" accept=".txt,text/plain" disabled={busy || objectPolicyTuning}
+                    onChange={(event) => {
+                      const file = event.currentTarget.files?.[0];
+                      event.currentTarget.value = "";
+                      if (file) void chooseClassesFile(file);
+                    }} />
+                  {classFile && <button type="button" className="workspace-secondary" onClick={() => setClassFile(null)}
+                    disabled={busy || objectPolicyTuning}>{t("Clear " + classFile.name, "清除 " + classFile.name)}</button>}
+                  <label className="field-label field-label-spaced" htmlFor="detector-class-names">{t("Class names fallback", "類別名稱備用設定")}</label>
+                  <input
+                    id="detector-class-names"
+                    data-testid="detector-class-names"
+                    aria-label={t("Detector class names fallback", "物件偵測類別名稱")}
+                    value={classNamesDraft}
+                    onChange={(event) => setClassNamesDraft(event.target.value)}
+                    placeholder={t("Comma-separated class names", "類別名稱以逗號分隔")}
+                    disabled={busy || objectPolicyTuning}
+                  />
+                  <div className="field-note">{t("LV uses the selected file first, then looks for classes.txt or data.yaml near the first source folder. Enter fallback names if no class file is available.", "優先使用選取的類別檔，再到第一個來源資料夾附近尋找 classes.txt 或 data.yaml。找不到類別檔時會使用手動輸入的名稱。")}</div>
+                </details>
                 {analysisUnit === "object" && hasFolders && (
                   <details className="visualize-advanced-settings" data-testid="visualize-object-policy">
                     <summary>{t("Object crop settings", "物件裁切設定")} <small>{objectPolicyLabel(objectPolicy)}</small></summary>
@@ -2705,14 +3123,6 @@ export default function App() {
                           <div className="progress-track">
                             <div className="progress-fill" style={{ width: Math.max(0, Math.min(100, objectPolicyJob?.percent || 0)) + "%" }} />
                           </div>
-                          <button
-                            className="cancel-button"
-                            type="button"
-                            disabled={!objectPolicyJob?.job_id}
-                            onClick={cancelObjectPolicyAutotune}
-                          >
-                            {t("Cancel tuning", "取消調校")}
-                          </button>
                         </div>
                       )}
                       {visibleObjectPolicyResult && objectPolicyTuneResult && (
@@ -2789,76 +3199,8 @@ export default function App() {
                     </div>
                   </details>
                 )}
-                <details className="visualize-advanced-settings" data-testid="visualize-class-source">
-                  <summary>{t("Class source", "類別來源")} <small>{t("Auto-detect classes.txt", "預設自動偵測 classes.txt")}</small></summary>
-                  <label className="field-label field-label-spaced" htmlFor="detector-classes-file">{t("Choose classes.txt (optional)", "選擇 classes.txt（選填）")}</label>
-                  <input id="detector-classes-file" type="file" accept=".txt,text/plain" disabled={busy || objectPolicyTuning}
-                    onChange={(event) => {
-                      const file = event.currentTarget.files?.[0];
-                      event.currentTarget.value = "";
-                      if (file) void chooseClassesFile(file);
-                    }} />
-                  {classFile && <button type="button" className="workspace-secondary" onClick={() => setClassFile(null)}
-                    disabled={busy || objectPolicyTuning}>{t("Clear " + classFile.name, "清除 " + classFile.name)}</button>}
-                  <label className="field-label field-label-spaced" htmlFor="detector-class-names">{t("Class names fallback", "類別名稱備用設定")}</label>
-                  <input
-                    id="detector-class-names"
-                    data-testid="detector-class-names"
-                    aria-label={t("Detector class names fallback", "物件偵測類別名稱")}
-                    value={classNamesDraft}
-                    onChange={(event) => setClassNamesDraft(event.target.value)}
-                    placeholder={t("Comma-separated class names", "類別名稱以逗號分隔")}
-                    disabled={busy || objectPolicyTuning}
-                  />
-                  <div className="field-note">{t("LV uses the selected file first, then looks for classes.txt or data.yaml near the first source folder. Enter fallback names if no class file is available.", "優先使用選取的類別檔，再到第一個來源資料夾附近尋找 classes.txt 或 data.yaml。找不到類別檔時會使用手動輸入的名稱。")}</div>
-                </details>
-              </>
-            )}
-          </section>
-
-          <section className="control-section">
-            <div className="section-heading"><span className="step-number" aria-hidden="true">2</span><h3>{t("Image folders", "影像資料夾")}</h3></div>
-            {canPickFolder && <button className="host-picker" type="button" onClick={chooseFolder} disabled={busy || objectPolicyTuning}>
-              <span className="folder-icon" aria-hidden="true">▱</span>
-              {t("Choose folder from device", "從裝置選擇資料夾")}
-            </button>}
-            <label className="field-label" htmlFor="folder-path">{t("Image folder", "影像資料夾")}</label>
-            <div className="folder-input-row">
-              <input
-                id="folder-path"
-                ref={folderPathInput}
-                value={folderDraft}
-                onChange={(event) => setFolderDraft(event.target.value)}
-                onKeyDown={(event) => event.key === "Enter" && addFolder()}
-                placeholder={t("Paste a local folder path", "貼上本機資料夾路徑")}
-                aria-describedby="source-folder-note"
-                autoComplete="off"
-                disabled={busy || objectPolicyTuning}
-              />
-              <button type="button" className="add-folder" onClick={() => addFolder()} aria-label={t("Add folder", "加入資料夾")} disabled={busy || objectPolicyTuning}>+</button>
-            </div>
-            {folders.length > 0 && (
-              <ul className="folder-list" aria-label={t("Selected folders", "已加入的資料夾")}>
-                {folders.map((folder) => (
-                  <li key={folder} title={api.folderTitle(folder)}>
-                    <span className="folder-chip-dot" />
-                    <span className="folder-chip-name">{api.folderName(folder)}</span>
-                    <button type="button" aria-label={t(`Remove ${api.folderTitle(folder)}`, `移除 ${api.folderTitle(folder)}`)} onClick={() => setFolders((current) => current.filter((item) => item !== folder))} disabled={busy || objectPolicyTuning}>×</button>
-                  </li>
-                ))}
-              </ul>
-            )}
-            {rememberedFolderNames.length > 0 && <div className="field-note" role="status" data-testid="visualize-reauthorize-folders">
-              <strong>{t("Choose these folders again to restore access", "請重新選擇這些資料夾以恢復存取")}</strong>
-              <ul className="folder-list">{rememberedFolderNames.map((name, index) => <li key={index}>
-                <span className="folder-chip-name">{name}</span>
-                <button type="button" aria-label={t(`Forget ${name}`, `不再記住 ${name}`)}
-                  onClick={() => setRememberedFolderNames((current) => current.filter((_, position) => position !== index))}>×</button>
-              </li>)}</ul>
-            </div>}
-            <div className="field-note" id="source-folder-note">{t("Add multiple folders to map them together. Source images stay on this device.", "可加入多個資料夾一起分析，來源影像留在本機。")}</div>
-            {analysisMode === "detector" && <div className="field-note">{t("Images may be in images/ or JPEGImages/, or alongside COCO, VOC, LabelMe, or NDJSON annotations.", "影像可放在 images/ 或 JPEGImages/，也可與 COCO、VOC、LabelMe 或 NDJSON 標註檔放在同一層。")}</div>}
-            {(analysisMode === "detector" || run?.mode === "detector") && <>
+            </>}
+            {analysisMode === "detector" && <>
               <label className="field-label field-label-spaced" htmlFor="prediction-folder">{t("Model predictions folder (optional)", "模型預測資料夾（選填）")}</label>
               <div className="folder-input-row">
                 <input id="prediction-folder" value={api.folderTitle(predictionFolder)} onChange={(event) => setPredictionFolder(event.target.value)}
@@ -2882,49 +3224,25 @@ export default function App() {
           </section>
 
           <section className="control-section model-section">
-            <div className="section-heading"><span className="step-number" aria-hidden="true">3</span><h3 ref={modelSetupTitle} tabIndex={-1}>{t("Model and projection", "模型與投影")}</h3></div>
+            <div className="section-heading"><span className="step-number" aria-hidden="true">2</span><h3 ref={modelSetupTitle} tabIndex={-1}>{t("Model", "模型")}</h3></div>
             <div className="field-label">{t("Feature models", "特徵模型")}</div>
-            <div className="choice-list" aria-label={t("Feature models", "特徵模型")}>
-              {models.map((model) => (
-                <label className="choice-option" key={model.model_id}>
-                  <input
-                    type="checkbox"
-                    data-testid={"model-choice-" + model.model_id}
-                    aria-label={"Model " + model.name}
-                    checked={selectedModelIds.includes(model.model_id)}
-                    disabled={loadingModels || busy || objectPolicyTuning}
-                    onChange={() => toggleModel(model.model_id)}
-                  />
-                  <span>{model.name}</span>
-                </label>
-              ))}
-              {connected && !loadingModels && models.length === 0 && <div className="model-empty">
+            <MultiSelectDropdown testId="visualize-models" label={t("Feature models", "特徵模型")}
+              options={models.map((model) => ({ value: model.model_id, label: model.name, testId: "model-choice-" + model.model_id }))}
+              selected={selectedModelIds} disabled={loadingModels || busy || objectPolicyTuning} onToggle={toggleModel} />
+            {connected && !loadingModels && models.length === 0 && <div className="model-empty">
                 <strong>{t("Install a supported LV model to enable analysis.", "先安裝 LV 支援的特徵模型，即可執行分析。")}</strong>
                 <details><summary>{t("Model setup", "模型安裝方式")}</summary><p>{t("From the LV folder, run", "請在 LV 資料夾執行")} <code>python scripts/setup_models.py</code>{t(". Then select Retry below to refresh the model list.", "。接著按下方按鈕重新掃描模型。")}</p>
                   <button type="button" className="workspace-secondary" onClick={retryWorker}>{t("Retry model scan", "重新掃描模型")}</button>
                 </details>
               </div>}
-            </div>
             <div className="field-note">{t("Each selected model gets its own embedding cache and result view.", "各模型分開快取特徵，結果可在圖上切換。")}</div>
 
-            <div className="field-label field-label-spaced">{t("Projection methods", "投影方法")}</div>
-            <div className="choice-list projection-list" aria-label={t("Projection methods", "投影方法")}>
-              {projectionOptions.map((option) => (
-                <label className="choice-option" key={option.value}>
-                  <input
-                    type="checkbox"
-                    data-testid={"projection-" + option.value}
-                    aria-label={projectionLabel(option.value)}
-                    checked={selectedMethods.includes(option.value)}
-                    disabled={busy}
-                    onChange={() => toggleMethod(option.value)}
-                  />
-                  <span>{projectionLabel(option.value)}</span>
-                </label>
-              ))}
-            </div>
+            <div className="section-heading projection-section-heading"><span className="step-number" aria-hidden="true">3</span><h3>{t("Projection methods", "投影方法")}</h3></div>
+            <MultiSelectDropdown testId="visualize-projections" label={t("Projection methods", "投影方法")}
+              options={projectionOptions.map((option) => ({ value: option.value, label: projectionLabel(option.value), testId: "projection-" + option.value }))}
+              selected={selectedMethods} disabled={busy} onToggle={(value) => toggleMethod(value as ProjectionMethod)} />
             <div className="field-note">{t("You can select several methods. LDA and Supervised UMAP use class labels to arrange points.", "可同時選擇多種方法。LDA 與監督式 UMAP 會依類別標籤排列資料點。")}</div>
-            {analysisMode === "classifier" && analysisUnit === "image" && selectedMethods.includes("umap") && (
+            {analysisUnit === "image" && selectedMethods.includes("umap") && (
               <div className="umap-reference-controls" data-testid="umap-reference-controls">
                 <label className="choice-option">
                   <input
@@ -2957,17 +3275,17 @@ export default function App() {
 
           <div className="visualize-run-actions">
             {setupOpen && analysisFeedback}
-            {modeUndo && <button type="button" className="workspace-secondary" onClick={modeUndo} disabled={busy || objectPolicyTuning}>
-              {t("Restore previous mode and results", "復原上個模式與結果")}
+            <div className="section-heading run-section-heading"><span className="step-number" aria-hidden="true">4</span><h3>{t("Run", "執行")}</h3></div>
+            {modeUndo && <button type="button" className="workspace-secondary" onClick={modeUndo} disabled={busy || objectPolicyTuning || modeSwitching}>
+              {t("Restore previous mode, results, and curation list", "復原上個模式、結果與策展清單")}
             </button>}
             {!busy && runRequirement && <p className="visualize-run-requirement" id="run-requirement">{runRequirement}</p>}
             <button className="run-button" type="button" onClick={runAnalysis}
               aria-describedby={!busy && runRequirement ? "run-requirement" : undefined}
-              disabled={busy || objectPolicyTuning || loadingModels || Boolean(runRequirement)}>
+              disabled={busy || objectPolicyTuning || modeSwitching || loadingModels || Boolean(runRequirement)}>
               <span aria-hidden="true">{busy ? "◌" : "▶"}</span>
               {busy ? t("Analysis running", "分析中") : t("Run analysis", "開始分析")}
             </button>
-            {setupOpen && analysisCancel}
           </div>
         </aside>
 
@@ -2982,7 +3300,25 @@ export default function App() {
             </div>}
           </div>
 
-          <RunReviewNavigation active={activeTool} canReview={canReviewRun} hasDiagnostics={hasDiagnostics} onNavigate={navigateTo} />
+          {!run && <section className="visualize-quick-start" aria-labelledby="visualize-quick-start-title">
+            <h2 id="visualize-quick-start-title">{t("Quick start", "快速開始")}</h2>
+            <div className="visualize-quick-start-steps">
+              <article><strong>{t("1 · Choose data", "① 選資料")}</strong>
+                <p>{t("Choose an image folder in Run setup, or try the sample below.", "在分析設定加入影像資料夾，或先用下方範例試跑。")}</p>
+              </article>
+              <article><strong>{t("2 · Run analysis", "② 跑分析")}</strong>
+                <p>{t("Select Run analysis to extract features and create a projection.", "按「開始分析」擷取特徵並產生散點圖。")}</p>
+              </article>
+              <article><strong>{t("3 · Explore", "③ 探索")}</strong>
+                <p>{t("Select points to browse matching thumbnails and inspect images.", "在散佈圖選取資料點，再瀏覽對應縮圖與影像。")}</p>
+              </article>
+            </div>
+            <button type="button" className="visualize-quick-start-demo" disabled={busy || loadingModels || !connected || !models.length}
+              onClick={() => void runDemoAnalysis()}>
+              <span aria-hidden="true">▶</span>{t("Try the coco8 sample", "一鍵體驗（coco8 範例）")}
+            </button>
+          </section>}
+
           {!setupOpen && analysisFeedback}
 
           {run?.umap_reference?.enabled && currentView?.method === "umap" && (
@@ -3003,7 +3339,6 @@ export default function App() {
                   : job?.phase === "embedding" ? "正在擷取影像特徵…" : "正在準備分析或計算投影…")}</span><strong>{Math.round(job?.percent || 0)}%</strong></div>
               <div className="progress-track" role="progressbar" aria-label={t("Analysis progress", "分析進度")} aria-valuenow={Math.round(job?.percent || 0)}><div className="progress-fill" style={{ width: Math.max(3, job?.percent || 0) + "%" }} /></div>
               <div className="progress-foot">{job?.done || 0} / {job?.total || "—"} {analysisUnit === "object" ? t("model-object embeddings", "筆物件特徵") : t("model-image embeddings", "筆影像特徵")}</div>
-              {!setupOpen && analysisCancel}
             </div>
           )}
           {!busy && !displayingPreviousRun && job?.state === "completed" && job.run_id === currentRunId && <div className="completion-label" data-testid="job-status"><span className="completion-check">✓</span> {t("Completed", "已完成")}</div>}
@@ -3054,17 +3389,6 @@ export default function App() {
                 {(currentView.method === "sumap" || currentView.method === "lda") && <p className="chart-projection-note">
                   {t("This supervised projection uses class labels to place points. Check separation in the original feature space.", "這個監督式投影用類別標籤排列資料點。請在原始特徵空間檢查類別分離情形。")}
                 </p>}
-                <div className="visualize-result-tools" aria-label={t("Selection actions", "選取操作")} role="group">
-                  <span className="visualize-visible-count">{t(`${plottedRecords.length.toLocaleString()} of ${currentView.points.length.toLocaleString()} visible`, `顯示 ${plottedRecords.length.toLocaleString()}／${currentView.points.length.toLocaleString()} 筆`)}</span>
-                  <span className="visualize-selection-count" data-testid="selection-count" aria-live="polite">{t(`${selectedIndices.length} selected`, `已選 ${selectedIndices.length} 筆`)}</span>
-                  {filteredSelectionCount > 0 && <span>{t(`${filteredSelectionCount} outside filters`, `${filteredSelectionCount} 筆在篩選範圍外`)}</span>}
-                  {selectedIndices.length > 0 && <button type="button" data-testid="add-selection-to-curation" className="add-curation-selection" disabled={addingToCuration || !currentRunId} onClick={() => void addSelectedToCuration()}>{addingToCuration ? t("Adding…", "正在加入…") : t("Add selected to curation", "將選取項目加入策展")}</button>}
-                  <button type="button" data-testid="find-selection-similar" disabled={!canSearchSimilar || selectionSearchIndex === undefined}
-                    onClick={() => { if (selectionSearchIndex !== undefined) startSimilarSearch(selectionSearchIndex); }}>
-                    {t("Find similar from selection", "找相似影像")}
-                  </button>
-                  {selectedIndices.length > 0 && <button type="button" className="clear-selection" onClick={clearSelection}>{t("Clear selection", "清除選取")}</button>}
-                </div>
                 {currentRecords.length > 0 && useDisagreement && !disagreement && <div className="empty-filter"><div>
                   {currentDisagreement ? <>
                     <p role="alert">{t("Label disagreement is unavailable for this result.", "目前的結果無法計算標籤分歧。")}</p>
@@ -3077,6 +3401,7 @@ export default function App() {
                     classColors={plotClassColors}
                     disagreement={disagreement}
                     selectedIndices={selectedIndices}
+                    inspectedIndex={selectedIndex}
                     onToggleSelection={toggleSelection}
                     onPointerSelect={selectMainPlotPoint}
                     onSelectArea={selectMainPlotArea}
@@ -3089,7 +3414,7 @@ export default function App() {
                 {!plottedRecords.length && <div className="empty-filter"><div>
                   <p>{t("No images match these filters.", "沒有符合這些篩選條件的影像。")}</p>
                   <button type="button" className="workspace-secondary" onClick={() => {
-                    setLabelFilter("all"); setSplitFilter("all"); setHiddenLegendClasses(new Set());
+                    setLabelFilter("all"); setSplitFilter("all"); setHiddenLegendSeries(new Set());
                     setObjectMinShortPx(0); setObjectConfidenceMin(0); setObjectConfidenceMax(1);
                   }}>{t("Reset filters", "重設篩選條件")}</button>
                 </div></div>}
@@ -3162,41 +3487,136 @@ export default function App() {
                   <small>分歧是原始特徵中 {disagreement.k} 個近鄰的異類比例。紅線連接不同類的最近鄰。</small>
                 </div>}
                 {!useDisagreement && <div className="plot-legend visualize-legend" role="group" aria-label={t("Class and split legend", "類別與資料分割圖例")}>
-                  <div className="visualize-legend-group" role="group" aria-label={t("Classes by color", "類別顏色")}>
+                  <div className="visualize-legend-group visualize-class-legend-group" role="group" aria-label={t("Classes by color", "類別顏色")}>
                     <strong>{t("Class", "類別")}</strong>
-                    {labels.map((label) => <button type="button" className="workspace-secondary" key={label}
-                      aria-pressed={!hiddenLegendClasses.has(label)} onClick={() => setHiddenLegendClasses((previous) => {
+                    {legendSeries.map(({ label, split, key }) => <button type="button" className="workspace-secondary" key={key}
+                      aria-label={`${label} (${split})`} title={`${label} (${split})`}
+                      aria-pressed={!hiddenLegendSeries.has(key)} onClick={() => setHiddenLegendSeries((previous) => {
                         const next = new Set(previous);
-                        if (next.has(label)) next.delete(label);
-                        else next.add(label);
+                        if (next.has(key)) next.delete(key);
+                        else next.add(key);
                         return next;
-                      })}><i style={{ background: plotClassColors.get(label) }} aria-hidden="true" />{label}</button>)}
-                    <button type="button" className="workspace-secondary" disabled={hiddenLegendClasses.size === 0}
-                      onClick={() => setHiddenLegendClasses(new Set())}>{t("Show all classes", "全選類別")}</button>
-                    <button type="button" className="workspace-secondary" disabled={labels.every((label) => hiddenLegendClasses.has(label))}
-                      onClick={() => setHiddenLegendClasses(new Set(labels))}>{t("Hide all classes", "全不選")}</button>
-                  </div>
-                  <div className="visualize-legend-group" role="group" aria-label={t("Splits by shape", "資料分割形狀")}>
-                    <strong>{t("Split", "資料分割")}</strong>
-                    {splits.map((split) => <span key={split}><i className={`visualize-legend-symbol ${splitSymbol(split)}`} aria-hidden="true" />{split}</span>)}
+                      })}><i style={{ background: plotClassColors.get(label) }} aria-hidden="true" />
+                      <i className={`visualize-legend-symbol ${splitSymbol(split)}`} aria-hidden="true" />{label} ({split})</button>)}
+                    <button type="button" className="workspace-secondary" disabled={hiddenLegendSeries.size === 0}
+                      onClick={() => setHiddenLegendSeries(new Set())}>{t("Show all classes", "全選類別")}</button>
+                    <button type="button" className="workspace-secondary" disabled={hiddenLegendSeries.size === legendSeries.length}
+                      onClick={() => setHiddenLegendSeries(new Set(legendSeries.map((series) => series.key)))}>{t("Hide all classes", "全不選")}</button>
                   </div>
                 </div>}
-                {currentRunId && <SelectionGallery runId={currentRunId} unit={run.unit}
-                  records={run.records} selectedIndex={selectedIndex} selectedCount={selectedIndices.length} gallery={selectionGallery}
-                  onOpen={(index) => { setRankedViewerContext(null); setSelectedIndex(index); }}>
-                  {selectedIndices.length > 0 && <VisualizeLabelingAction key={`${currentRunId}-${selectedIndices.join(",")}`} runId={currentRunId}
-                    modelId={activeModelId} indices={selectedIndices} source="selection"
-                    defaultTask={selectionGallery.sort === "outlier" ? "verify" : "relabel"} />}
-                </SelectionGallery>}
-                {currentRunId && <CurationJournal key={currentRunId} runId={currentRunId} selection={selectedIndices}
-                  onReselect={(indices) => {
-                    setRankedViewerContext(null);
-                    setSelectedIndices(indices);
-                    setSelectedIndex(indices[0] ?? null);
-                  }} />}
+                {currentRunId && <details ref={labelQualityDisclosure} className="visualize-label-quality-disclosure" data-testid="visualize-label-quality"
+                  onToggle={(event) => {
+                    const open = event.currentTarget.open;
+                    if (open) setLabelQualityMounted(true);
+                  }}>
+                  <summary>🩹 標錯偵測／類別混淆（全維度特徵）</summary>
+                  {labelQualityMounted && <Suspense fallback={<WorkspaceLoading title={t("Label quality", "標錯偵測／類別混淆")} />}>
+                    <LazyLabelQualityWorkspace embedded key={`${currentRunId}-${activeModelId}-embedded`}
+                      runId={currentRunId} modelId={activeModelId} unit={run.unit} records={run.records}
+                      onReturn={() => { if (labelQualityDisclosure.current) labelQualityDisclosure.current.open = false; }}
+                      onOpenRecord={(index) => {
+                        setRankedViewerContext(null);
+                        setSelectedIndex(index);
+                        setSelectedIndices((current) => current.includes(index) ? current : [...current, index]);
+                      }}
+                      onReplaceSelection={replaceSelection} />
+                  </Suspense>}
+                </details>}
+                {currentRunId && <VisualizeViewsHtmlExport runId={currentRunId} />}
               </section>
 
-              <section className="detail-card" aria-labelledby="selected-source-title">
+              <section className="detail-card visualize-inspector" aria-labelledby="selected-source-title">
+                {visualizeAsideTab !== "selection" && selectedRecord && run && <section className="visualize-cross-tab-inspector" data-testid="visualize-cross-tab-inspector" aria-label={t("Selected image inspection", "選取影像檢視槽")}>
+                  <div className="detail-card-heading">
+                    <h2>{run.unit === "object" ? t("Selected object", "選取的物件") : t("Selected image", "選取的影像")}</h2>
+                    <span className="detail-count">#{selectedRecord.index}</span>
+                    <button type="button" className="workspace-secondary" aria-label={t("Close image inspection", "關閉影像檢視")}
+                      onClick={() => setSelectedIndex(null)}>×</button>
+                  </div>
+                  {run.unit === "object" && <div className="object-image-view" role="group" aria-label={t("Image view", "影像檢視")}>
+                    <button className="workspace-secondary" type="button" aria-pressed={showingObjectCrop} onClick={() => setObjectImageView("crop")}>{t("Object crop", "物件裁切")}</button>
+                    <button className="workspace-secondary" type="button" aria-pressed={!showingObjectCrop} onClick={() => setObjectImageView("source")}>{t("Original image", "原圖")}</button>
+                  </div>}
+                  <div className="image-preview"><div className="image-stage"><img src={selectedImageUrl} alt={selectedRecord.filename}
+                    hidden={imagePreviewFailed} onError={() => setFailedPreviewUrl(selectedImageUrl)}
+                    onLoad={() => setFailedPreviewUrl((url) => url === selectedImageUrl ? null : url)} />
+                    {imagePreviewFailed && <p className="image-preview-error" role="alert">{t("Unable to load this image. Check that the source file is still available.", "無法載入這張影像。請確認來源檔案仍可讀取。")}</p>}
+                    {!imagePreviewFailed && showSelectedBox && selectedRecord.bbox && <svg aria-label={t("Selected object bounding box", "所選物件框")} viewBox="0 0 1 1" preserveAspectRatio="none"><rect x={selectedRecord.bbox[0] - selectedRecord.bbox[2] / 2} y={selectedRecord.bbox[1] - selectedRecord.bbox[3] / 2} width={selectedRecord.bbox[2]} height={selectedRecord.bbox[3]} /></svg>}
+                  </div></div>
+                  <div className="visualize-cross-tab-inspector-heading">
+                    <strong title={selectedRecord.filename}>{selectedRecord.filename}</strong>
+                    <span>{selectedRecord.label} · {selectedRecord.split}</span>
+                    {selectedRecord.bbox && <span>{t("Box", "標註框")} {selectedRecord.bbox.map((value) => value.toFixed(3)).join(", ")}</span>}
+                  </div>
+                  {crossTabViewerIndices.length > 0 && <div className="selected-image-navigation" aria-label={t("Image navigation", "影像瀏覽")}>
+                    <button type="button" aria-label={t("Previous selected image", "上一張選取影像")} disabled={crossTabViewerPosition <= 0} onClick={() => moveSelectedImage(-1)}>◀</button>
+                    <span>{crossTabViewerPosition + 1} / {crossTabViewerIndices.length}</span>
+                    <button type="button" aria-label={t("Next selected image", "下一張選取影像")} disabled={crossTabViewerPosition >= crossTabViewerIndices.length - 1} onClick={() => moveSelectedImage(1)}>▶</button>
+                  </div>}
+                  {canShowAnnotationBoxes && <label className="annotation-overlay-toggle">
+                    <input type="checkbox" aria-label={t("Show annotation boxes", "顯示標註框")} checked={showAnnotationOverlay}
+                      onChange={(event) => setShowAnnotationOverlay(event.target.checked)} />
+                    <span>{t("Show annotation boxes", "顯示標註框")}</span>
+                  </label>}
+                  <SourceImagePreview src={selectedImageUrl} filename={selectedRecord.filename} box={showSelectedBox ? selectedRecord.bbox : undefined} />
+                  {currentRunId && <SelectedImageActions key={`cross-image-actions-${currentRunId}-${selectedRecord.index}`}
+                    runId={currentRunId} index={selectedRecord.index} cartCount={curationCount} onCartCountChange={setCurationCount} />}
+                  {currentRunId && <VisualizeLabelingAction key={`cross-labeling-${currentRunId}-${selectedRecord.index}`}
+                    runId={currentRunId} modelId={activeModelId} indices={[selectedRecord.index]} source="viewer" defaultTask="relabel"
+                    predictionFolder={run.mode === "detector" && predictionFolderReady ? predictionFolder : undefined} />}
+                  {canSearchSimilar && <button type="button" className="workspace-secondary"
+                    onClick={() => startSimilarSearch(selectedRecord.index)}>{t("Find similar images", "找相似影像")}</button>}
+                </section>}
+                <div className="visualize-aside-tabs" role="tablist" aria-label={t("Review panel", "檢視面板")}>
+                  <button type="button" role="tab" aria-selected={visualizeAsideTab === "selection"}
+                    aria-controls="visualize-aside-selection" onClick={() => setVisualizeAsideTab("selection")}>
+                    {t("Selection", "選取")}{selectedIndices.length ? ` · ${selectedIndices.length}` : ""}
+                  </button>
+                  <button type="button" role="tab" aria-selected={visualizeAsideTab === "similar"}
+                    aria-controls="visualize-aside-selection visualize-aside-discovery"
+                    onClick={() => setVisualizeAsideTab("similar")}>
+                    {t("Similar", "相似")}
+                  </button>
+                  <button type="button" role="tab" aria-selected={visualizeAsideTab === "duplicate"}
+                    aria-controls="visualize-aside-discovery" onClick={() => setVisualizeAsideTab("duplicate")}>
+                    {t("Duplicates", "重複")}
+                  </button>
+                  <button type="button" role="tab" aria-selected={visualizeAsideTab === "sampling"}
+                    aria-controls="visualize-aside-review" onClick={() => setVisualizeAsideTab("sampling")}>
+                    {t("Sampling", "選樣")}
+                  </button>
+                  {run.mode === "detector" && predictionFolderReady && <button type="button" role="tab" aria-selected={visualizeAsideTab === "prediction"}
+                    aria-controls="visualize-aside-review" onClick={() => setVisualizeAsideTab("prediction")}>{t("Prediction review", "挖錯")}</button>}
+                  <button type="button" role="tab" aria-selected={visualizeAsideTab === "health"}
+                    aria-controls="visualize-aside-review" onClick={() => setVisualizeAsideTab("health")}>{t("Health card", "體檢卡")}</button>
+                  <button type="button" role="tab" aria-selected={visualizeAsideTab === "bucket"}
+                    aria-controls="visualize-aside-review" onClick={() => setVisualizeAsideTab("bucket")}>{t("Bucket 1", "桶①佔比")}</button>
+                  <button type="button" role="tab" aria-selected={visualizeAsideTab === "export"}
+                    aria-controls="visualize-aside-export" onClick={() => setVisualizeAsideTab("export")}>{t("Export list", "匯出清單")}{curationCount ? ` · ${curationCount}` : ""}</button>
+                </div>
+                <div id="visualize-aside-selection" className="visualize-aside-panel" role="tabpanel" hidden={visualizeAsideTab !== "selection" && visualizeAsideTab !== "similar"}>
+                <div hidden={visualizeAsideTab === "similar"}>
+                <div className="visualize-result-tools" aria-label={t("Selection actions", "選取操作")} role="group">
+                  <span className="visualize-visible-count">{t(`${plottedRecords.length.toLocaleString()} of ${currentView.points.length.toLocaleString()} visible`, `顯示 ${plottedRecords.length.toLocaleString()}／${currentView.points.length.toLocaleString()} 筆`)}</span>
+                  <span className="visualize-selection-count" data-testid="selection-count" aria-live="polite">{t(`${selectedIndices.length} selected`, `已選 ${selectedIndices.length} 筆`)}</span>
+                  <label className="visualize-selection-sort"><span>{t("Sort", "排序")}</span><select value={selectionGallery.sort}
+                    onChange={(event) => selectionGallery.setSort(event.target.value as typeof selectionGallery.sort)}>
+                    <option value="spatial">{t("Spatial order", "空間順序")}</option>
+                    <option value="outlier">{t("Outlier score", "離群度")}</option>
+                    <option value="disagreement">{t("Label disagreement", "標籤分歧")}</option>
+                    <option value="filename">{t("Filename", "檔名")}</option>
+                  </select></label>
+                  {filteredSelectionCount > 0 && <span>{t(`${filteredSelectionCount} outside filters`, `${filteredSelectionCount} 筆在篩選範圍外`)}</span>}
+                  {selectedIndices.length > 0 && <button type="button" data-testid="add-selection-to-curation" className="add-curation-selection" disabled={addingToCuration || !currentRunId} onClick={() => void addSelectedToCuration()}>{addingToCuration ? t("Adding…", "正在加入…") : t("Add selected to curation", "將選取項目加入策展")}</button>}
+                  {selectedIndices.length > 0 && currentRunId && <VisualizeLabelingAction key={`${currentRunId}-${selectedIndices.join(",")}`} runId={currentRunId}
+                    modelId={activeModelId} indices={selectedIndices} source="selection" predictionFolder={run.mode === "detector" && predictionFolderReady ? predictionFolder : undefined}
+                    defaultTask={selectionGallery.sort === "outlier" ? "verify" : "relabel"} />}
+                  <button type="button" data-testid="find-selection-similar" disabled={!canSearchSimilar || selectionSearchIndex === undefined}
+                    onClick={() => { if (selectionSearchIndex !== undefined) startSimilarSearch(selectionSearchIndex); }}>
+                    {t("Find similar from selection", "找相似影像")}
+                  </button>
+                  {selectedIndices.length > 0 && <button type="button" className="clear-selection" onClick={clearSelection}>{t("Clear selection", "清除選取")}</button>}
+                </div>
                 <div className="detail-card-heading">
                   <h2 id="selected-source-title">{selectedRecord ? (run.unit === "object" ? t("Selected object", "選取的物件") : t("Selected image", "選取的影像")) : t("Inspect a thumbnail", "查看縮圖")}</h2>
                   {selectedRecord && <div className="image-inspector-actions">
@@ -3205,17 +3625,24 @@ export default function App() {
                       onClick={() => { setSelectedIndex(null); setRankedViewerContext(null); }}>×</button>
                   </div>}
                 </div>
+                </div>
                 {selectedRecord && run ? (
                   <>
+                    <div hidden={visualizeAsideTab === "similar"}>
                     {run.unit === "object" && <div className="object-image-view" role="group" aria-label={t("Image view", "影像檢視")}>
                       <button className="workspace-secondary" type="button" aria-pressed={showingObjectCrop} onClick={() => setObjectImageView("crop")}>{t("Object crop", "物件裁切")}</button>
                       <button className="workspace-secondary" type="button" aria-pressed={!showingObjectCrop} onClick={() => setObjectImageView("source")}>{t("Original image", "原圖")}</button>
                     </div>}
                     <div className="image-preview"><div className="image-stage"><img
+                      key={selectedImageUrl}
                       data-testid="selected-image"
                       src={selectedImageUrl}
                       alt={selectedRecord.filename}
-                    />{showSelectedBox && selectedRecord.bbox && <svg data-testid="selected-object-bbox" aria-label={t("Selected object bounding box", "所選物件框")} viewBox="0 0 1 1" preserveAspectRatio="none"><rect x={selectedRecord.bbox[0] - selectedRecord.bbox[2] / 2} y={selectedRecord.bbox[1] - selectedRecord.bbox[3] / 2} width={selectedRecord.bbox[2]} height={selectedRecord.bbox[3]} /></svg>}</div></div>
+                      hidden={imagePreviewFailed}
+                      onError={() => setFailedPreviewUrl(selectedImageUrl)}
+                      onLoad={() => setFailedPreviewUrl((url) => url === selectedImageUrl ? null : url)}
+                    />{imagePreviewFailed && <p className="image-preview-error" role="alert">{t("Unable to load this image. Check that the source file is still available.", "無法載入這張影像。請確認來源檔案仍可讀取。")}</p>}
+                    {!imagePreviewFailed && showSelectedBox && selectedRecord.bbox && <svg data-testid="selected-object-bbox" aria-label={t("Selected object bounding box", "所選物件框")} viewBox="0 0 1 1" preserveAspectRatio="none"><rect x={selectedRecord.bbox[0] - selectedRecord.bbox[2] / 2} y={selectedRecord.bbox[1] - selectedRecord.bbox[3] / 2} width={selectedRecord.bbox[2]} height={selectedRecord.bbox[3]} /></svg>}</div></div>
                     <div className="image-name" data-testid="selected-image-name" title={selectedRecord.filename}>{selectedRecord.filename}</div>
                     <SourceImagePreview key={selectedImageUrl} src={selectedImageUrl} filename={selectedRecord.filename}
                       box={showSelectedBox ? selectedRecord.bbox : undefined} />
@@ -3249,6 +3676,19 @@ export default function App() {
                     </div>
                     {currentRunId && <SelectedImageActions key={`image-actions-${currentRunId}-${selectedRecord.index}`}
                       runId={currentRunId} index={selectedRecord.index} cartCount={curationCount} onCartCountChange={setCurationCount} />}
+                    {canSearchSimilar && (
+                      <button
+                        type="button"
+                        className="similar-start-button"
+                        data-testid="similar-start"
+                        onClick={() => startSimilarSearch(selectedRecord.index)}
+                      >
+                        {t("Find similar images", "以圖搜圖")}
+                      </button>
+                    )}
+                    {currentRunId && <VisualizeLabelingAction key={`${currentRunId}-${selectedRecord.index}`} runId={currentRunId}
+                      modelId={activeModelId} indices={[selectedRecord.index]} source="viewer" defaultTask="relabel"
+                      predictionFolder={run.mode === "detector" && predictionFolderReady ? predictionFolder : undefined} />}
                     {selectedDiagnosticKey && <details className="diagnostic-inline-disclosure" data-testid="inline-diagnostics"
                       key={selectedDiagnosticKey} open={inlineDiagnosticOpen} onToggle={(event) => {
                         const open = event.currentTarget.open;
@@ -3273,18 +3713,14 @@ export default function App() {
                     >
                       {t("Open diagnostics workspace", "開啟模型診斷工作區")}
                     </button>
-                    {currentRunId && <VisualizeLabelingAction key={`${currentRunId}-${selectedRecord.index}`} runId={currentRunId}
-                      modelId={activeModelId} indices={[selectedRecord.index]} source="viewer" defaultTask="relabel" />}
-                    {canSearchSimilar && (
-                      <button
-                        type="button"
-                        className="similar-start-button"
-                        data-testid="similar-start"
-                        onClick={() => startSimilarSearch(selectedRecord.index)}
-                      >
-                        {t("Find similar images", "以圖搜圖")}
-                      </button>
-                    )}
+                    </div>
+                    {visualizeAsideTab === "similar" && similarChain.length === 0 && <p className="visualize-similar-empty" role="status">
+                      {canSearchSimilar
+                        ? t("Choose Find similar images in Selection to start a search.", "請先在「選取」面板按「找相似影像」開始搜尋。")
+                        : run.mode === "classifier" && run.unit === "image"
+                          ? t("Choose an image embedding model to enable image similarity search.", "請選擇影像特徵模型以啟用以圖搜圖。")
+                          : t("Image similarity search is not available for this run.", "這次分析不支援以圖搜圖。")}
+                    </p>}
                     {canSearchSimilar && similarChain.length > 0 && (
                       <section className="similar-panel" data-testid="similar-panel" aria-label={t("Similar images", "相似影像")}>
                         <div className="similar-heading">
@@ -3334,7 +3770,7 @@ export default function App() {
                                 return (
                                   <article className="similar-result" data-testid="similar-result" data-index={index} key={index}>
                                     <img
-                                      src={`/api/v1/runs/${encodeURIComponent(currentRunId || "")}/images/${index}`}
+                                      src={`/api/v1/runs/${encodeURIComponent(currentRunId || "")}/images/${index}/${recordThumbnailSuffix}`}
                                       alt={record.filename}
                                       loading="lazy"
                                     />
@@ -3376,26 +3812,49 @@ export default function App() {
                       </section>
                     )}
                   </>
-                ) : (
-                  <div className="detail-empty"><div className="image-placeholder" aria-hidden="true">▧</div><p>{t("Open a thumbnail to inspect its full image, annotations, and details.", "點選縮圖即可查看大圖、標註與影像資訊。")}</p></div>
+                ) : visualizeAsideTab === "similar" ? (
+                  <div className="detail-empty"><div className="image-placeholder" aria-hidden="true">▧</div><p>{t("Select a point, then choose Similar to start a search.", "請先選取資料點，再開啟相似影像搜尋。")}</p></div>
+                ) : !selectionGallery.indices.length && !selectedIndices.length && (
+                  <div className="detail-empty"><div className="image-placeholder" aria-hidden="true">▧</div><p>{t("Select a point to inspect its image and annotations.", "點選散佈圖上的資料點，即可查看影像與標註。")}</p></div>
                 )}
+                {visualizeAsideTab !== "similar" && currentRunId && <SelectionGallery runId={currentRunId} unit={run.unit}
+                  records={run.records} selectedIndex={selectedIndex} selectedCount={selectedIndices.length} cartCount={curationCount} gallery={selectionGallery} showSort={false}
+                  onOpen={(index) => { setRankedViewerContext(null); setSelectedIndex(index); }} />}
+                <div hidden={visualizeAsideTab === "similar"}>
+                  {currentRunId && <CurationJournal key={currentRunId} runId={currentRunId} selection={selectedIndices}
+                    onReselect={(indices) => {
+                      setRankedViewerContext(null);
+                      setSelectedIndices(indices);
+                      setSelectedIndex(indices[0] ?? null);
+                    }} />}
+                  <div ref={setRankingPanelMount} />
+                </div>
+                </div>
+                <div id="visualize-aside-discovery" className="visualize-aside-panel" role="tabpanel" hidden={visualizeAsideTab !== "similar" && visualizeAsideTab !== "duplicate"}>
+                  <div ref={setSearchPanelMount} />
+                </div>
+                <div id="visualize-aside-review" className="visualize-aside-panel" role="tabpanel" hidden={!reviewPanelActive}>
+                  {currentRunId && <VisualizeReviewTools key={currentRunId + ":" + activeModelId} activeTool={activeReviewTool} runId={currentRunId} run={run}
+                    modelId={activeModelId} selectedIndex={selectedIndex} predictionFolder={predictionFolder.trim()} addingToCuration={addingToCuration}
+                    onSelect={(indices) => { replaceSelection(indices); setVisualizeAsideTab("selection"); }} onInspect={(index, context) => { setRankedViewerContext(context ?? null); setSelectedIndex(index); }}
+                    onCurate={(indices, source, scores) => void addRecordsToCuration(indices, source, scores)} />}
+                </div>
+                <div id="visualize-aside-export" className="visualize-aside-panel" role="tabpanel" hidden={visualizeAsideTab !== "export"}>
+                  <VisualizeExportList total={curationCount} onCountChange={setCurationCount} onOpenCuration={() => navigateTo("curation")} />
+                </div>
               </section>
             </div>
-            {currentRunId && <VisualizeReviewTools key={currentRunId + ":" + activeModelId} runId={currentRunId} run={run}
-              modelId={activeModelId} selectedIndex={selectedIndex} predictionFolder={predictionFolder.trim()} addingToCuration={addingToCuration}
-              onSelect={addSelection} onInspect={(index) => { setRankedViewerContext(null); setSelectedIndex(index); }}
-              onCurate={(indices, source, scores) => void addRecordsToCuration(indices, source, scores)} />}
-            {!!run.records.length && (
+            {!!run.records.length && searchPanelMount && createPortal(
               <section className="search-workspace" data-testid="search-review-workspace" aria-label={t("Text search and duplicate review", "以文搜圖與重複覆核")}>
                 <div className="search-workspace-heading">
                   <div><div className="eyebrow">{t("IMAGE DISCOVERY", "影像探索")}</div><h3>{t("Text search and duplicate review", "以文搜圖與重複覆核")}</h3></div>
                   <span>{t("Cosine and dHash matches are candidates for review.", "餘弦距離和 dHash 用來找出應覆核的候選。")}</span>
                 </div>
                 <div className="search-tool-grid">
-                  {run.mode === "classifier" && run.unit === "image" && <section className="search-tool-card" aria-label={t("Text search", "以文搜圖")}>
+                  <section className="search-tool-card" hidden={visualizeAsideTab !== "similar"} aria-label={t("Text search", "以文搜圖")}>
                     <div className="search-tool-title"><div><div className="eyebrow">CHINESE-CLIP</div><h4>{t("Search by text", "以文字搜尋")}</h4></div></div>
                     <p className="search-tool-note">繁體與簡體中文查詢會沿用 Chinese-CLIP 文字塔；英文亦可查詢。</p>
-                    <form className="search-form" onSubmit={(event) => void searchByText(event)}>
+                    {canSearchText ? <form className="search-form" onSubmit={(event) => { event.preventDefault(); void searchByText(); }}>
                       <label>
                         <span>{t("Text query", "輸入查詢文字")}</span>
                         <input
@@ -3403,7 +3862,15 @@ export default function App() {
                           value={textQuery}
                           maxLength={512}
                           placeholder="例如：斑馬、夜間反光、zebra"
-                          onChange={(event) => setTextQuery(event.target.value)}
+                          onChange={(event) => {
+                            textRequest.current += 1;
+                            textSearchSignature.current = "";
+                            setTextResults(null);
+                            setTextSearchInput(null);
+                            setTextError("");
+                            setTextLoading(false);
+                            setTextQuery(event.target.value);
+                          }}
                         />
                       </label>
                       <label className="search-count-field">
@@ -3416,18 +3883,22 @@ export default function App() {
                           value={Math.min(textResultCount, Math.max(1, run.records.length))}
                           onChange={(event) => {
                             const value = Number(event.target.value);
-                            if (Number.isInteger(value) && value >= 1) setTextResultCount(value);
+                            if (Number.isInteger(value) && value >= 1) {
+                              textRequest.current += 1;
+                              textSearchSignature.current = "";
+                              setTextResults(null);
+                              setTextSearchInput(null);
+                              setTextError("");
+                              setTextLoading(false);
+                              setTextResultCount(value);
+                            }
                           }}
                         />
                       </label>
-                      <button type="submit" disabled={!canSearchText || !textQuery.trim() || textLoading || busy}>
-                        {textLoading ? t("Searching…", "搜尋中…") : t("Search images", "搜尋影像")}
-                      </button>
-                    </form>
-                    {!canSearchText && <p className="search-tool-note" role="status">{t("Run Chinese-CLIP image embeddings and select that model above to enable text search.", "請先以 Chinese-CLIP 分析，再從上方選取模型以使用文字搜尋。")}</p>}
-                    {textError && <div className="search-error" role="alert">{textError}</div>}
-                    {textLoading && <div className="search-status" role="status">{t(`Encoding query with ${activeModelId}…`, `正在用 ${activeModelId} 轉換查詢文字…`)}</div>}
-                    {!textLoading && textResults && (
+                    </form> : <p className="search-tool-note" role="status">{t("Run Chinese-CLIP image embeddings and select that model above to enable text search.", "請先以 Chinese-CLIP 分析，再從上方選取模型以使用文字搜尋。")}</p>}
+                    {canSearchText && textError && <div className="search-error" role="alert">{textError}</div>}
+                    {canSearchText && textLoading && <div className="search-status" role="status">{t(`Encoding query with ${activeModelId}…`, `正在用 ${activeModelId} 轉換查詢文字…`)}</div>}
+                    {canSearchText && !textLoading && textResults && (
                       <>
                         <div className="search-status" data-testid="text-search-status" role="status">
                           “{textResults.query}” · {t(`${textResults.results.length} result(s)`, `${textResults.results.length} 筆結果`)} · {textResults.model_id} · {t("cosine distance ascending", "依餘弦距離由近到遠")}
@@ -3438,9 +3909,9 @@ export default function App() {
                               const record = run.records[index];
                               return (
                                 <article className="text-search-result" data-testid="text-search-result" data-index={index} key={index}>
-                                  <img src={`/api/v1/runs/${encodeURIComponent(currentRunId || "")}/images/${index}/thumbnail`} alt={record.filename} loading="lazy" />
+                                  <img src={`/api/v1/runs/${encodeURIComponent(currentRunId || "")}/images/${index}/${recordThumbnailSuffix}`} alt={record.filename} loading="lazy" />
                                   <strong title={record.filename}>{record.filename}</strong>
-                                  <small>{record.label} · {record.split} · d={distance.toFixed(4)}</small>
+                                  <small>{record.label} · {record.split}{record.obj_index != null ? ` · ${t("Object", "物件")} ${record.obj_index + 1}` : ""} · d={distance.toFixed(4)}</small>
                                   <button type="button" aria-label={t(`Use ${record.filename} as visual search query`, `用 ${record.filename} 以圖搜圖`)} onClick={() => startSimilarSearch(index)}>{t("Find similar images", "以圖搜圖")}</button>
                                   <button
                                     type="button"
@@ -3459,9 +3930,9 @@ export default function App() {
                         <button type="button" className="search-export-button" data-testid="text-search-export" onClick={() => void exportTextSearch()}>{t("Export text-search CSV", "匯出以文搜圖結果 CSV")}</button>
                       </>
                     )}
-                  </section>}
+                  </section>
 
-                  <section className="search-tool-card" aria-label={t("Duplicate review", "重複覆核")}>
+                  <section className="search-tool-card" hidden={visualizeAsideTab !== "duplicate"} aria-label={t("Duplicate review", "重複覆核")}>
                     <div className="search-tool-title"><div><div className="eyebrow">{t("REVIEW CANDIDATES", "覆核候選")}</div><h4>{t("Duplicates and split leakage", "重複影像與跨分割洩漏")}</h4></div></div>
                     <p className="search-tool-note">{t("Use dHash for visual near-copies and embeddings for semantic near-duplicates. Review each pair before taking action.", "dHash 用來找外觀近似的影像，特徵向量用來找語意近似的影像。逐組覆核後再處理。")}</p>
                     <div className="duplicate-controls">
@@ -3503,6 +3974,9 @@ export default function App() {
                           {duplicateResults.cross_split_only ? t(" · cross-split only", " · 僅跨資料分割") : t(" · all splits", " · 所有資料分割")}
                         </div>
                         {duplicateResults.results.length ? (
+                          <>
+                          <button type="button" className="search-export-button" disabled={addingToCuration || !currentRunId}
+                            onClick={() => void addRecordsToCuration([...new Set(duplicateResults.results.map((pair) => pair.right_index))], "duplicate")}>{t("Add all right-side images to Curation", "將全部右側影像加入清單")}</button>
                           <div className="duplicate-results">
                             {duplicateResults.results.slice(0, 50).map(({ left_index, right_index, distance }) => {
                               return (
@@ -3510,14 +3984,18 @@ export default function App() {
                                   {[left_index, right_index].map((index) => {
                                     const record = run.records[index];
                                     return (
-                                      <button type="button" className="duplicate-image" key={index} onClick={() => { setRankedViewerContext(null); setSelectedIndex(index); }} title={t(`Open ${record.filename}`, `開啟 ${record.filename}`)}>
-                                        <img src={`/api/v1/runs/${encodeURIComponent(currentRunId || "")}/images/${index}/thumbnail`} alt="" loading="lazy" />
+                                      <button type="button" className="duplicate-image" key={index} onClick={() => { setRankedViewerContext([left_index, right_index]); setSelectedIndex(index); }} title={t(`Open ${record.filename}`, `開啟 ${record.filename}`)}>
+                                        <img src={`/api/v1/runs/${encodeURIComponent(currentRunId || "")}/images/${index}/${recordThumbnailSuffix}`} alt="" loading="lazy" />
                                         <strong>{record.filename}</strong>
                                         <small>{record.label} · {record.split}</small>
                                       </button>
                                     );
                                   })}
                                   <span className="duplicate-distance">d={duplicateResults.method === "phash" ? distance : distance.toFixed(4)}</span>
+                                  <button type="button" className="result-curation-button" disabled={addingToCuration || !currentRunId}
+                                    onClick={() => void addRecordsToCuration([right_index], "duplicate", { [right_index]: distance })}>
+                                    {t("Add right image", "右側加入清單")}
+                                  </button>
                                   <button
                                     type="button"
                                     className="result-curation-button"
@@ -3535,6 +4013,7 @@ export default function App() {
                               );
                             })}
                           </div>
+                          </>
                         ) : <p className="search-tool-note">{t("No duplicate candidates under the current settings.", "目前設定找不到重複候選。")}</p>}
                         {duplicateResults.results.length > 0 && <button type="button" className="search-export-button" data-testid="duplicate-export" onClick={() => void exportDuplicateCandidates()}>{t("Export candidate pairs CSV", "匯出疑似重複配對 CSV")}</button>}
                         {duplicateResults.results.length > 0 && (
@@ -3589,9 +4068,10 @@ export default function App() {
                     )}
                   </section>
                 </div>
-              </section>
+              </section>,
+              searchPanelMount,
             )}
-            {run.records.length >= 3 && (
+            {run.records.length >= 3 && rankingPanelMount && createPortal(
               <section className="ranking-workspace" data-testid="ranking-workspace" aria-label={t("Review ranking", "覆核排序")}>
                 <div className="search-workspace-heading">
                   <div><div className="eyebrow">{t("REVIEW CLUES", "覆核線索")}</div><h3>{t("Outlier and label-disagreement ranking", "離群與標籤分歧排序")}</h3></div>
@@ -3638,7 +4118,7 @@ export default function App() {
                                 onClick={() => openRankedImage(index)}
                               >
                                 <img
-                                  src={`/api/v1/runs/${encodeURIComponent(currentRunId || "")}/images/${index}/thumbnail`}
+                                  src={`/api/v1/runs/${encodeURIComponent(currentRunId || "")}/images/${index}/${recordThumbnailSuffix}`}
                                   alt=""
                                   loading="lazy"
                                 />
@@ -3674,14 +4154,11 @@ export default function App() {
                     </div>
                   </>
                 )}
-              </section>
+              </section>,
+              rankingPanelMount,
             )}
             </>
-          ) : (
-            <VisualizeStart busy={busy} cancelled={job?.state === "cancelled"} failed={Boolean(error)}
-              folderAdded={hasFolders} canOpenFolder={!objectPolicyTuning} onOpenFolder={openSetupFromCanvas} onNavigate={navigateTo}
-              onRunDemo={connected && models.length > 0 && !objectPolicyTuning ? () => void runDemoAnalysis() : undefined} />
-          )}
+          ) : null}
         </main>
       </div>
       }

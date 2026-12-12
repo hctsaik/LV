@@ -77,6 +77,9 @@ export default function AttributeCompleteness({ run }: { run: CoverageRun }) {
   const [exportBusy, setExportBusy] = useState(false);
   const requestSequence = useRef(0);
   const candidateSequence = useRef(0);
+  const candidatePopover = useRef<HTMLDivElement>(null);
+  const appliedFrequencies = useRef<Record<string, CompletenessFrequency>>({});
+  const previousRunId = useRef(run.run_id);
 
   async function calculate(nextFrequencies: Record<string, CompletenessFrequency>) {
     const requestId = ++requestSequence.current;
@@ -91,10 +94,9 @@ export default function AttributeCompleteness({ run }: { run: CoverageRun }) {
       setFrequencies(Object.fromEntries(result.frequency_classes.map((item) => [
         cellKey(item.x, item.y), item.frequency,
       ])));
+      appliedFrequencies.current = nextFrequencies;
       setCalibrationDirty(false);
-      setActiveKey((current) => result.cells.some((cell) => cellKey(cell.x, cell.y) === current)
-        ? current
-        : cellKey(result.cells.find((cell) => cell.n > 0)?.x ?? 0, result.cells.find((cell) => cell.n > 0)?.y ?? 0));
+      setActiveKey((current) => result.cells.some((cell) => cellKey(cell.x, cell.y) === current) ? current : "");
     } catch (reason) {
       if (requestSequence.current === requestId) {
         setError(reason instanceof Error ? reason.message : t("Could not calculate the attribute grid.", "無法計算屬性棋盤。"));
@@ -105,33 +107,39 @@ export default function AttributeCompleteness({ run }: { run: CoverageRun }) {
   }
 
   useEffect(() => {
-    let active = true;
+    const runChanged = previousRunId.current !== run.run_id;
+    if (runChanged) {
+      previousRunId.current = run.run_id;
+      appliedFrequencies.current = {};
+      setFrequencies({});
+      setCalibrationDirty(false);
+      setActiveKey("");
+      setGrid(null);
+      setCandidateResult(null);
+      ++candidateSequence.current;
+      setCandidateBusy(false);
+    }
     const requestId = ++requestSequence.current;
-    setGrid(null);
-    setFrequencies({});
-    setCalibrationDirty(false);
-    setCandidateResult(null);
     setError("");
     setBusy(true);
-    api.coverageCompleteness(run.run_id, {
-      axis_x: axisX, axis_y: axisY, bins, t_abs: target, d_star: dStar, frequencies: [],
-    }).then((result) => {
-      if (!active || requestSequence.current !== requestId) return;
+    api.coverageCompleteness(run.run_id, makeInput(
+      axisX, axisY, bins, target, dStar, appliedFrequencies.current,
+    )).then((result) => {
+      if (requestSequence.current !== requestId) return;
       setGrid(result);
-      setActiveKey(cellKey(result.cells.find((cell) => cell.n > 0)?.x ?? 0,
-        result.cells.find((cell) => cell.n > 0)?.y ?? 0));
+      setActiveKey((current) => result.cells.some((cell) => cellKey(cell.x, cell.y) === current) ? current : "");
     }).catch((reason: unknown) => {
-      if (active && requestSequence.current === requestId) {
+      if (requestSequence.current === requestId) {
+        setGrid(null);
         setError(reason instanceof Error ? reason.message : t("Could not calculate the attribute grid.", "無法計算屬性棋盤。"));
       }
     }).finally(() => {
-      if (active && requestSequence.current === requestId) setBusy(false);
+      if (requestSequence.current === requestId) setBusy(false);
     });
     return () => {
-      active = false;
       requestSequence.current += 1;
     };
-  }, [run.run_id]);
+  }, [run.run_id, axisX, axisY, bins, target, dStar]);
 
   const activeCell = useMemo(() => grid?.cells.find((cell) => cellKey(cell.x, cell.y) === activeKey) || null,
     [activeKey, grid]);
@@ -141,16 +149,17 @@ export default function AttributeCompleteness({ run }: { run: CoverageRun }) {
   const missingCount = grid
     ? (grid.health.counts["空"] || 0) + (grid.health.counts["缺"] || 0)
     : 0;
+  const gapCells = grid?.health.top_gaps.filter((cell) => ["空", "缺", "偏缺"].includes(cell.state)).slice(0, 30) || [];
   const axisLabel = (axis: CompletenessAxis) => axisOptions.find((option) => option.value === axis)?.label || axis;
 
   function resetGrid(next: Partial<{ axisX: CompletenessAxis; axisY: CompletenessAxis; bins: number }>) {
     ++requestSequence.current;
     setBusy(false);
     setGrid(null);
-    setActiveKey("");
     ++candidateSequence.current;
     setCandidateBusy(false);
     setCandidateResult(null);
+    appliedFrequencies.current = {};
     setFrequencies({});
     setCalibrationDirty(false);
     if (next.axisX) setAxisX(next.axisX);
@@ -242,11 +251,8 @@ export default function AttributeCompleteness({ run }: { run: CoverageRun }) {
       <div className="attribute-heading">
         <div>
           <h3>{t("Attribute completeness grid", "屬性完整度熱力圖")}</h3>
-          <p>{t("One dataset, split into interpretable attribute cells. Embedding diversity flags full cells padded with near-duplicates.", "用可解讀的屬性分格。多樣性低、樣本量夠的格會標示為假完整。")}</p>
+          <p>{t("One dataset, split into interpretable attribute cells. Embedding diversity flags full cells padded with near-duplicates.", "用可解讀的屬性分格；調整條件後會自動重新計算。多樣性低、樣本量夠的格會標示為假完整。")}</p>
         </div>
-        <button type="button" data-testid="completeness-recalculate" onClick={() => void calculate(frequencies)} disabled={busy}>
-          {busy ? t("Calculating…", "計算中…") : t("Recalculate grid", "重新計算棋盤")}
-        </button>
       </div>
 
       <div className="attribute-controls">
@@ -266,10 +272,10 @@ export default function AttributeCompleteness({ run }: { run: CoverageRun }) {
         </label>
         <label>{t("Minimum samples per cell", "每格最低樣本量")}
           <input data-testid="completeness-target" type="number" min={1} value={target}
-            onChange={(event) => { ++requestSequence.current; setBusy(false); setGrid(null); setTarget(Math.max(1, event.target.valueAsNumber || 1)); }} />
+            onChange={(event) => setTarget(Math.max(1, event.target.valueAsNumber || 1))} />
         </label>
         <label>{t("Near-duplicate threshold", "多樣性門檻")}
-          <select data-testid="completeness-dstar" value={dStar} onChange={(event) => { ++requestSequence.current; setBusy(false); setGrid(null); setDStar(Number(event.target.value)); }}>
+          <select data-testid="completeness-dstar" value={dStar} onChange={(event) => setDStar(Number(event.target.value))}>
             <option value={0.45}>{t("Relaxed (0.45)", "寬鬆（0.45）")}</option>
             <option value={0.6}>{t("Standard (0.60)", "標準（0.60）")}</option>
             <option value={0.75}>{t("Strict (0.75)", "嚴格（0.75）")}</option>
@@ -281,6 +287,9 @@ export default function AttributeCompleteness({ run }: { run: CoverageRun }) {
       {notice && <div className="notice-banner" role="status">{notice}</div>}
       {grid && (
         <>
+          {busy && <p className="attribute-recalculating" role="status">{t("Updating the grid…", "正在依目前條件重算棋盤…")}</p>}
+          <div className="attribute-result-columns">
+          <div className="attribute-map-column">
           <div className="coverage-metrics" aria-label={t("Attribute completeness summary", "屬性完整度摘要")}>
             <article><strong data-testid="completeness-health">{grid.health.coverage_health.toFixed(0)}%</strong><span>{t("Coverage Health", "覆蓋健康分數")}</span></article>
             <article><strong data-testid="completeness-missing-count">{missingCount}/{grid.cells.length}</strong><span>{t("Empty / missing cells", "空缺格")}</span></article>
@@ -337,43 +346,10 @@ export default function AttributeCompleteness({ run }: { run: CoverageRun }) {
             </div>
           </figure>
 
-          <div className="attribute-columns">
-            <section className="attribute-card" aria-label={t("Missing cell worklist", "缺格清單")}>
-              <h4>{t("Largest gaps", "主要缺格")}</h4>
-              {grid.health.top_gaps.length ? grid.health.top_gaps.slice(0, 30).map((cell) => (
-                <button type="button" className="attribute-gap" key={cellKey(cell.x, cell.y)} data-testid="coverage-completeness-gap"
-                  onClick={() => { setActiveKey(cellKey(cell.x, cell.y)); ++candidateSequence.current; setCandidateBusy(false); setCandidateResult(null); }}>
-                  <span>{cell.x_label} × {cell.y_label}</span>
-                  <small>{cell.state} · n={cell.n}/t={cell.t.toFixed(1)} · {t("gap", "缺額")} {cell.shortfall?.toFixed(1)}</small>
-                </button>
-              )) : <p className="coverage-empty-selection">{t("No underfilled cells.", "目前沒有缺格。")}</p>}
-            </section>
-
-            <section className="attribute-card" aria-label={t("Cell samples", "格內樣本")}>
-              <h4>{t("Images in selected cell", "所選格的影像")}</h4>
-              {activeCell && <p className="attribute-cell-summary">{activeCell.x_label} × {activeCell.y_label} · {activeCell.state} · n={activeCell.n}/t={activeCell.t.toFixed(1)} · {t("diversity", "多樣性")} d={activeCell.d.toFixed(2)}</p>}
-              {activeCell?.state === "假完整" && <p className="attribute-fake-note">{t("Full by count, low by diversity; inspect duplicates before adding more images.", "數量已足、多樣性偏低。補樣本前請先看是否有近重複。")}</p>}
-              {activeRecords.length ? (
-                <div className="coverage-gallery attribute-sample-gallery">
-                  {activeRecords.map(({ index, record }) => (
-                    <article className="coverage-image-card" key={index} data-testid="coverage-completeness-sample" data-index={index}>
-                      <img src={api.coverageThumbnailUrl(run.run_id, index)} alt={record.filename} loading="lazy" />
-                      <strong>{record.filename}</strong>
-                      <span className="coverage-image-label">{record.label || t("(unlabeled)", "（未標註）")}</span>
-                      <small>{record.split}</small>
-                    </article>
-                  ))}
-                  {activeCell && activeCell.n > activeCell.sample_indices.length && <p className="coverage-empty-selection">{t(
-                    `Showing first ${activeCell.sample_indices.length} of ${activeCell.n} images.`, `共 ${activeCell.n} 張影像，顯示前 ${activeCell.sample_indices.length} 張。`,
-                  )}</p>}
-                </div>
-              ) : <p className="coverage-empty-selection">{t("This cell has no images.", "此格沒有影像。")}</p>}
-            </section>
-          </div>
-
-          <section className="attribute-card attribute-calibration" aria-label={t("Frequency prior calibration", "頻率先驗校正")}>
+          <details className="coverage-details attribute-calibration" aria-label={t("Frequency prior calibration", "頻率先驗校正")}>
+            <summary>{t("🎚 Real-world frequency prior", "🎚 真實分佈校正（每格頻率先驗）")}</summary>
             <div className="attribute-card-heading">
-              <div><h4>{t("Real-world frequency prior", "現實頻率先驗")}</h4><p>{t("High doubles the per-cell target, medium keeps it, low scales it to 0.4, and not applicable removes an impossible combination from the denominator. Unedited cells default to medium.", "高：每格目標加倍。中：維持原目標。低：目標乘以 0.4。不適用：將不存在的組合排除。未調整的格視為中。")}</p></div>
+              <p>{t("High doubles the per-cell target, medium keeps it, low scales it to 0.4, and not applicable removes an impossible combination from the denominator. Unedited cells default to medium.", "高：每格目標加倍。中：維持原目標。低：目標乘以 0.4。不適用：將不存在的組合排除。未調整的格視為中。")}</p>
               <button type="button" data-testid="completeness-apply-calibration" onClick={() => void calculate(frequencies)} disabled={busy || !calibrationDirty}>
                 {busy ? t("Applying…", "套用中…") : t("Apply frequency calibration", "套用頻率校正")}
               </button>
@@ -398,38 +374,109 @@ export default function AttributeCompleteness({ run }: { run: CoverageRun }) {
                 </tbody>
               </table>
             </div>
-          </section>
+          </details>
+          </div>
 
-          <section className="attribute-card attribute-mining" aria-label={t("Cell candidate pool", "格內候選池")}>
-            <h4>{t("Retrieve similar images for this cell", "找與此格相似的影像")}</h4>
-            <p>{t("Candidate images are ranked by cosine distance to the selected cell centroid. Empty cells use the selected class as a query seed.", "以候選影像到所選格中心的 cosine 距離排序。空格以同類樣本為查詢種子。")}</p>
-            <button type="button" className="host-picker" onClick={() => void chooseCandidateFolder()}>
-              <span className="folder-icon" aria-hidden="true">▱</span>{t("Choose candidate folder", "選擇候選資料夾")}<span className="picker-hint">{t("Native", "本機")}</span>
-            </button>
-            <label className="field-label" htmlFor="completeness-candidate-folder-path">{t("Candidate pool folder", "候選池資料夾")}</label>
-            <div className="folder-input-row">
-              <input id="completeness-candidate-folder-path" data-testid="completeness-candidate-folder-path"
-                value={candidateFolderDraft} onChange={(event) => setCandidateFolderDraft(event.target.value)}
-                onKeyDown={(event) => event.key === "Enter" && (event.preventDefault(), addCandidateFolder())}
-                placeholder={t("Paste a local folder path", "貼上本機資料夾路徑")} autoComplete="off" />
-              <button type="button" className="add-folder" data-testid="completeness-add-candidate-folder" onClick={() => addCandidateFolder()} aria-label={t("Add candidate pool folder", "加入候選池資料夾")}>+</button>
-            </div>
-            {candidateFolders.length > 0 && <ul className="folder-list" aria-label={t("Completeness candidate folders", "候選池資料夾")}>
-              {candidateFolders.map((folder) => <li key={folder} title={api.folderTitle(folder)}>
-                <span className="folder-chip-dot" /><span className="folder-chip-name">{api.folderName(folder)}</span>
-                <button type="button" aria-label={t(`Remove candidate folder ${api.folderTitle(folder)}`, `移除候選資料夾 ${api.folderName(folder)}`)} onClick={() => {
-                  setCandidateFolders((current) => current.filter((item) => item !== folder));
+          <aside className="attribute-inspector-column" aria-label={t("Cell inspection", "格子檢視")}>
+            <section className="attribute-card" aria-label={t("Missing cell worklist", "缺格清單")}>
+              <h4>{t("Largest gaps", "缺格清單（缺口大→小）")}</h4>
+              {gapCells.length ? <div className="attribute-gap-list">{gapCells.map((cell) => (
+                  <button type="button" className="attribute-gap" key={cellKey(cell.x, cell.y)} data-testid="coverage-completeness-gap"
+                    onClick={() => { setActiveKey(cellKey(cell.x, cell.y)); ++candidateSequence.current; setCandidateBusy(false); setCandidateResult(null); }}>
+                    <span>{cell.x_label} × {cell.y_label}</span>
+                    <small>{cell.state} · n={cell.n}/t={cell.t.toFixed(1)} · {t("gap", "缺額")} {cell.shortfall?.toFixed(1)}</small>
+                  </button>
+              ))}</div> : <p className="coverage-empty-selection">{t("No underfilled cells.", "沒有缺格——每格都達標。")}</p>}
+            </section>
+
+            <section className="attribute-card" aria-label={t("Cell samples", "格內樣本")}>
+              <div className="attribute-card-heading">
+                <h4>{t("Images in selected cell", "檢視格內影像")}</h4>
+                {activeCell && <button type="button" className="attribute-close-cell" onClick={() => {
+                  setActiveKey("");
                   ++candidateSequence.current;
                   setCandidateBusy(false);
                   setCandidateResult(null);
-                }}>×</button>
-              </li>)}
-            </ul>}
-            <button type="button" data-testid="completeness-mine-candidates" className="run-button"
-              onClick={() => void mineCandidates()} disabled={!activeCell || !candidateFolders.length || candidateBusy}>
-              {candidateBusy ? t("Retrieving candidates…", "正在查找候選…") : t("Retrieve candidates for selected cell", "查找所選格的候選")}
-            </button>
-            {candidateResult && <>
+                }}>{t("✕ Close", "✕ 關閉")}</button>}
+              </div>
+              {!activeCell ? <>
+                <p className="coverage-empty-selection">{t("Select a gap or choose a cell to inspect its images.", "點左方缺格，或從下方挑一格檢視影像。")}</p>
+                <label className="attribute-cell-picker">{t("Choose a cell", "挑一格")}
+                  <select aria-label={t("Choose a cell", "挑一格")} value={activeKey} onChange={(event) => {
+                    setActiveKey(event.target.value);
+                    ++candidateSequence.current;
+                    setCandidateBusy(false);
+                    setCandidateResult(null);
+                  }}>
+                    <option value="">—</option>
+                    {grid.cells.filter((cell) => cell.n > 0).map((cell) => <option key={cellKey(cell.x, cell.y)} value={cellKey(cell.x, cell.y)}>
+                      {cell.x_label} × {cell.y_label}（{cell.state} n={cell.n}）
+                    </option>)}
+                  </select>
+                </label>
+              </> : <>
+                <p className="attribute-cell-summary">{activeCell.x_label} × {activeCell.y_label} · {activeCell.state} · n={activeCell.n}/t={activeCell.t.toFixed(1)} · {t("diversity", "多樣性")} d={activeCell.d.toFixed(2)}</p>
+                {activeCell.state === "假完整" && <p className="attribute-fake-note">{t("Full by count, low by diversity; inspect duplicates before adding more images.", "假完整：量夠但多樣性低，多為近重複——建議去重而非再補。")}</p>}
+                {activeRecords.length ? (
+                  <div className="coverage-gallery attribute-sample-gallery">
+                    {activeRecords.slice(0, 30).map(({ index, record }) => (
+                      <article className="coverage-image-card" key={index} data-testid="coverage-completeness-sample" data-index={index}>
+                        <img src={api.coverageThumbnailUrl(run.run_id, index)} alt={record.filename} loading="lazy" />
+                        <strong>{record.filename}</strong>
+                        <span className="coverage-image-label">{record.label || t("(unlabeled)", "（未標註）")}</span>
+                        <small>{record.split}</small>
+                      </article>
+                    ))}
+                    {activeCell.n > activeCell.sample_indices.length && <p className="coverage-empty-selection">{t(
+                      `Showing first ${Math.min(activeCell.sample_indices.length, 30)} of ${activeCell.n} images.`, `共 ${activeCell.n} 張影像，顯示前 ${Math.min(activeCell.sample_indices.length, 30)} 張。`,
+                    )}</p>}
+                  </div>
+                ) : <p className="coverage-empty-selection">{t("This cell has no images.", "此格沒有影像。")}</p>}
+              </>}
+            </section>
+
+            {activeCell && <>
+              <button type="button" className="workspace-secondary attribute-candidate-trigger" aria-haspopup="dialog"
+                aria-controls="attribute-candidate-popover" onClick={() => {
+                  const popover = candidatePopover.current;
+                  if (!popover) return;
+                  if (popover.matches(":popover-open")) popover.hidePopover();
+                  else popover.showPopover();
+                }}>{t("🔎 Retrieve candidates for this cell", "🔎 撈候選補此格")}</button>
+              <div ref={candidatePopover} id="attribute-candidate-popover" className="attribute-candidate-popover" popover="auto"
+                role="dialog" aria-label={t("Retrieve candidates for this cell", "撈候選補此格")}>
+                <h3>{t("Retrieve candidates for this cell", "撈候選補此格")}</h3>
+              <div className="attribute-mining">
+                <p>{t("Candidate images are ranked by cosine distance to the selected cell centroid. Empty cells use the selected class as a query seed.", "候選影像依與所選格中心的 cosine 距離排序。空格以所選類別作為查詢種子。")}</p>
+                <button type="button" className="host-picker" onClick={() => void chooseCandidateFolder()}>
+                  <span className="folder-icon" aria-hidden="true">▱</span>{t("Choose candidate folder", "選擇候選池資料夾")}<span className="picker-hint">{t("Native", "本機")}</span>
+                </button>
+                <label className="field-label" htmlFor="completeness-candidate-folder-path">{t("Candidate pool folder", "候選池資料夾")}</label>
+                <div className="folder-input-row">
+                  <input id="completeness-candidate-folder-path" data-testid="completeness-candidate-folder-path"
+                    value={candidateFolderDraft} onChange={(event) => setCandidateFolderDraft(event.target.value)}
+                    onKeyDown={(event) => event.key === "Enter" && (event.preventDefault(), addCandidateFolder())}
+                    placeholder={t("Paste a local folder path", "貼上本機資料夾路徑")} autoComplete="off" />
+                  <button type="button" className="add-folder" data-testid="completeness-add-candidate-folder" onClick={() => addCandidateFolder()} aria-label={t("Add candidate pool folder", "加入候選池資料夾")}>+</button>
+                </div>
+                {candidateFolders.length > 0 && <ul className="folder-list" aria-label={t("Completeness candidate folders", "候選池資料夾")}>
+                  {candidateFolders.map((folder) => <li key={folder} title={api.folderTitle(folder)}>
+                    <span className="folder-chip-dot" /><span className="folder-chip-name">{api.folderName(folder)}</span>
+                    <button type="button" aria-label={t(`Remove candidate folder ${api.folderTitle(folder)}`, `移除候選資料夾 ${api.folderName(folder)}`)} onClick={() => {
+                      setCandidateFolders((current) => current.filter((item) => item !== folder));
+                      ++candidateSequence.current;
+                      setCandidateBusy(false);
+                      setCandidateResult(null);
+                    }}>×</button>
+                  </li>)}
+                </ul>}
+                <button type="button" data-testid="completeness-mine-candidates" className="run-button"
+                  onClick={() => { candidatePopover.current?.hidePopover(); void mineCandidates(); }} disabled={!candidateFolders.length || candidateBusy}>
+                  {candidateBusy ? t("Retrieving candidates…", "正在查找候選…") : t("Retrieve candidates for selected cell", "開始撈候選")}
+                </button>
+              </div>
+              </div></>}
+            {candidateResult && <section className="attribute-card attribute-candidate-results" aria-label={t("Candidate images", "候選影像")}>
               <div className="attribute-card-heading"><p data-testid="completeness-candidate-count">{t(`${candidateResult.total} candidates · nearest first`, `${candidateResult.total} 筆候選，依距離由近到遠排列`)}</p>
                 <button type="button" data-testid="completeness-export-candidates" onClick={() => void exportCandidates()} disabled={exportBusy}>
                   {exportBusy ? t("Preparing CSV…", "正在準備 CSV…") : t("Export candidate CSV", "匯出候選 CSV")}
@@ -443,11 +490,12 @@ export default function AttributeCompleteness({ run }: { run: CoverageRun }) {
                   <small>{item.split} · {t("cosine distance", "餘弦距離")} {item.distance.toFixed(3)}</small>
                 </article>)}
               </div> : <p className="coverage-empty-selection">{t("The candidate pool contains no readable images.", "候選池沒有可讀取的影像。")}</p>}
-            </>}
-          </section>
+            </section>}
+          </aside>
+          </div>
         </>
       )}
-      {!grid && !error && <div className="job-status" role="status">{busy ? t("Calculating attribute cells…", "正在計算屬性分格…") : t("Choose the axes and recalculate.", "選擇兩軸後重新計算。")}</div>}
+      {!grid && !error && <div className="job-status" role="status">{busy ? t("Calculating attribute cells…", "正在計算屬性分格…") : t("Choose the axes to calculate the grid.", "選擇分析條件以計算屬性分格。")}</div>}
       <footer className="attribute-provenance">{t(`Run ${run.run_id.slice(0, 8)} · ${run.records.length} source images · ${run.model_id} feature model`,
         `本次分析 ${run.run_id.slice(0, 8)} · ${run.records.length} 張來源影像 · 特徵模型 ${run.model_id}`)}</footer>
     </section>

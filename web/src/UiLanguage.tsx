@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useState, type React
 
 export type UiLanguage = "zh-Hant" | "en";
 
-const preferenceKey = "lv.interfaceLanguage";
+const preferenceKey = "lv.interfaceLanguage.v2";
 const LanguageContext = createContext<{
   language: UiLanguage;
   setLanguage: (language: UiLanguage) => void;

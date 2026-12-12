@@ -6,6 +6,7 @@ from typing import Callable
 
 import numpy as np
 from tqdm import tqdm
+from yolo_layout import load_dataset_yaml
 
 # `models` imports torch/torchvision (~6s) at module load. Imported LAZILY inside
 # load_model / load_text_encoder so that `import _utils` (used for available_models /
@@ -23,15 +24,7 @@ def yaml_class_names(yaml_path: Path | str) -> list[str] | None:
     """data.yaml 的 `names:` → 類別名 list。收 Ultralytics/Roboflow 三種寫法:
     inline list(names: ['a','b'])、多行 `- name`、dict(names: {0: a, 1: b})。
     檔案缺席/壞 YAML/無 names 一律回 None(不 raise)。"""
-    p = Path(yaml_path)
-    if not p.exists():
-        return None
-    try:
-        import yaml
-        data = yaml.safe_load(p.read_text(encoding="utf-8", errors="replace")) or {}
-    except Exception:
-        return None
-    names = data.get("names") if isinstance(data, dict) else None
+    names = load_dataset_yaml(Path(yaml_path)).get("names")
     if isinstance(names, dict):
         try:
             keys = sorted(names, key=lambda k: int(k))

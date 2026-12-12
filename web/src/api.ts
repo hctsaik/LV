@@ -353,6 +353,7 @@ export type AnomalyObjectPage = {
 export type AnomalyObjectFilters = {
   verdict?: "good" | "bad";
   class_label?: string;
+  class_labels?: string[];
   score_min?: number;
   score_max?: number;
 };
@@ -812,9 +813,12 @@ export type ClassSimilarityEvaluationPreview = {
 
 export type CoverageRun = {
   run_id: string;
+  unit_run_ids?: Partial<Record<VisualizeUnit, string>>;
   model_id: string;
   unit: VisualizeUnit;
+  available_units?: VisualizeUnit[];
   class_names: string[];
+  dataset_summary?: CoverageDatasetSummary;
   object_policy: ComparisonObjectPolicy | null;
   method: ProjectionMethod;
   requested_method: ProjectionMethod;
@@ -828,6 +832,16 @@ export type CoverageRun = {
   sparse_count: number;
   sparse_percentile: number;
   warnings: string[];
+};
+
+export type CoverageDatasetSummary = {
+  kind: "classification" | "detection";
+  image_count: number;
+  object_count: number | null;
+  class_count: number;
+  classes: Array<{ label: string; count: number }>;
+  missing_classes: string[];
+  imbalance_ratio: number | null;
 };
 
 export type CoverageUnit = VisualizeUnit | "auto";
@@ -1266,6 +1280,7 @@ export type CurationItem = {
 };
 
 export type CurationItemsResponse = { items: CurationItem[]; total: number };
+export type CurationModeSnapshotResponse = { snapshot_id: string; cleared: number; total: number };
 export type RunImageDetails = {
   curation_id: string;
   in_curation: boolean;
@@ -1807,6 +1822,7 @@ async function requestLabelingHandoff<T extends { handoff_id: string }>(path: st
   const result = await request<T>(path, { method: "POST", body: JSON.stringify(input) });
   // The portal handles this existing command when LV is hosted inside it.
   if (window.top && window.top !== window) {
+    window.dispatchEvent(new CustomEvent("lv-labeling-sent", { detail: result.handoff_id }));
     window.top.postMessage({ source: "cim-platform", type: "OPEN_TOOL",
       payload: { toolId: "sheet-annotation", handoffId: result.handoff_id }, timestamp: new Date().toISOString() }, "*");
   }
@@ -1828,7 +1844,9 @@ async function uploadFile<T>(path: string, file: File): Promise<T> {
 }
 
 export const api = {
-  health: (signal?: AbortSignal) => request<{ ok: boolean; api_version: string; models_available: number }>("/api/v1/health", { signal }),
+  health: (signal?: AbortSignal) => request<{
+    ok: boolean; api_version: string; worker_instance_id: string; models_available: number; release_commit?: string;
+  }>("/api/v1/health", { signal }),
   visualizeSetup: (signal?: AbortSignal) => request<{ managed: boolean; setup: VisualizeSetupPreferences | null }>("/api/v1/visualize/setup", { signal }),
   saveVisualizeSetup: (input: VisualizeSetupPreferences) => request<{ saved: boolean }>("/api/v1/visualize/setup", {
     method: "PUT", body: JSON.stringify(input),
@@ -1958,7 +1976,7 @@ export const api = {
     method: "POST",
     body: JSON.stringify(input),
   }),
-  openFewshotMonitorWorkspace: (input: FewshotMonitorLocation) => request<{ monitor: FewshotMonitorStatus | null }>(
+  openFewshotMonitorWorkspace: (input: FewshotMonitorLocation) => request<{ monitor: FewshotMonitorStatus | null; workspace_dir: string }>(
     "/api/v1/fewshot/monitors/workspaces/open", { method: "POST", body: JSON.stringify(input) },
   ),
   createFewshotMonitorScanJob: (monitorWorkspaceId: string) => request<{ job_id: string; state: string }>(
@@ -2010,6 +2028,8 @@ export const api = {
     folder_grant_ids?: Array<string | null>;
     contamination: number;
     class_names?: string[];
+    previous_run_id?: string;
+    confirmed?: Record<string, "good" | "bad" | "">;
   }) =>
     request<{ job_id: string; state: string }>("/api/v1/anomaly/score-jobs", {
       method: "POST",
@@ -2021,7 +2041,9 @@ export const api = {
   anomalyRunObjects: (runId: string, input: AnomalyObjectFilters & { offset?: number; limit?: number }) => {
     const query = new URLSearchParams();
     for (const [key, value] of Object.entries(input)) {
-      if (value !== undefined && value !== "") query.set(key, String(value));
+      if (key === "class_labels" && Array.isArray(value)) {
+        value.forEach((label) => query.append(key, label));
+      } else if (value !== undefined && value !== "") query.set(key, String(value));
     }
     return request<AnomalyObjectPage>(
       "/api/v1/anomaly/runs/" + encodeURIComponent(runId) + "/objects?" + query.toString(),
@@ -2030,7 +2052,9 @@ export const api = {
   anomalyRunProjection: (runId: string, revision: number, filters: AnomalyObjectFilters, signal?: AbortSignal) => {
     const query = new URLSearchParams({ expected_revision: String(revision) });
     for (const [key, value] of Object.entries(filters)) {
-      if (value !== undefined && value !== "") query.set(key, String(value));
+      if (key === "class_labels" && Array.isArray(value)) {
+        value.forEach((label) => query.append(key, label));
+      } else if (value !== undefined && value !== "") query.set(key, String(value));
     }
     return request<AnomalyProjection>(
       "/api/v1/anomaly/runs/" + encodeURIComponent(runId) + "/projection?" + query.toString(), { signal },
@@ -2039,26 +2063,44 @@ export const api = {
   anomalyTrainingProjection: (modelId: string, signal?: AbortSignal) => request<AnomalyProjection>(
     "/api/v1/anomaly/models/" + encodeURIComponent(modelId) + "/training/projection", { signal },
   ),
+  addAnomalyTrainingCuration: (modelId: string, indices: number[]) => request<{ added: number; total: number; anomaly_originals: number }>(
+    "/api/v1/anomaly/models/" + encodeURIComponent(modelId) + "/training/curation/items",
+    { method: "POST", body: JSON.stringify({ expected_revision: 1, indices }) },
+  ),
   anomalyReviewSeeds: (runId: string, revision: number) => request<{ lowest: number[]; confirmed: number[] }>(
     "/api/v1/anomaly/runs/" + encodeURIComponent(runId) + "/review-seeds?expected_revision=" + revision,
   ),
   anomalyTrainingObjectImageUrl: (modelId: string, index: number) =>
     (window.NATIVEAPP_LOCAL_API || "") + "/api/v1/anomaly/models/" + encodeURIComponent(modelId)
       + "/training/objects/" + index + "/preview.jpg",
+  anomalyHeatmapDownload: (runId: string, index: number, format: "png" | "json") => requestGetBlob(
+    "/api/v1/anomaly/runs/" + encodeURIComponent(runId) + "/objects/" + index + "/heatmap." + format,
+  ),
+  anomalyPatchPredictionsDownload: (predictionFolder: string) => requestGetBlob(
+    "/api/v1/anomaly/predictions/" + encodeURIComponent(predictionFolder.replace("lv-anomaly-predictions:", "")) + "/export.zip",
+  ),
   anomalyRunCostCurve: (runId: string, revision: number, costRatio: number, signal?: AbortSignal) => {
     const query = new URLSearchParams({ expected_revision: String(revision), cost_ratio: String(costRatio) });
     return request<AnomalyCostCurve>(
       "/api/v1/anomaly/runs/" + encodeURIComponent(runId) + "/cost-curve?" + query.toString(), { signal },
     );
   },
+  anomalyDraftCostCurve: (runId: string, revision: number, costRatio: number, confirmed: Record<string, "good" | "bad" | "">, signal?: AbortSignal) =>
+    request<AnomalyCostCurve>("/api/v1/anomaly/runs/" + encodeURIComponent(runId) + "/cost-curve", {
+      method: "POST", body: JSON.stringify({ expected_revision: revision, cost_ratio: costRatio, confirmed }), signal,
+    }),
+  preserveAnomalyReviewDraft: (runId: string, revision: number, confirmed: Record<string, "good" | "bad" | "">) =>
+    request<{ saved: number }>("/api/v1/anomaly/runs/" + encodeURIComponent(runId) + "/review-draft", {
+      method: "PUT", body: JSON.stringify({ expected_revision: revision, confirmed }),
+    }),
   anomalyMethodSlots: (signal?: AbortSignal) => request<{ slots: AnomalyMethodSlots }>("/api/v1/anomaly/method-comparison", { signal }),
   pinAnomalyMethod: (slot: AnomalyMethodSlot, runId: string, revision: number) => request<{ slots: AnomalyMethodSlots }>(
     "/api/v1/anomaly/method-comparison/" + slot,
     { method: "PUT", body: JSON.stringify({ run_id: runId, expected_revision: revision }) },
   ),
-  compareAnomalyMethods: (runId: string, revision: number, groupByFolder: boolean, metadataField?: string) => request<AnomalyMethodComparison>(
+  compareAnomalyMethods: (runId: string, revision: number, groupByFolder: boolean, metadataField?: string, confirmed?: Record<string, "good" | "bad" | "">) => request<AnomalyMethodComparison>(
     "/api/v1/anomaly/method-comparison",
-    { method: "POST", body: JSON.stringify({ run_id: runId, expected_revision: revision, group_by_folder: groupByFolder, metadata_field: metadataField }) },
+    { method: "POST", body: JSON.stringify({ run_id: runId, expected_revision: revision, group_by_folder: groupByFolder, metadata_field: metadataField, confirmed }) },
   ),
   anomalyMethodMetadata: (runId: string, revision: number, signal?: AbortSignal) => request<{ metadata: AnomalyMethodMetadata | null }>(
     "/api/v1/anomaly/runs/" + encodeURIComponent(runId) + "/method-comparison/metadata?expected_revision=" + revision, { signal },
@@ -2194,6 +2236,7 @@ export const api = {
   } | {
     kind: "selection"; indices: number[]; selection_source?: "selection" | "viewer";
     selection_task?: "fresh" | "verify" | "relabel" | "adjudicate"; model_id?: string;
+    seed_source?: "gt" | "pred"; prediction_folder?: string; prediction_folder_grant_id?: string | null;
   }) & { include_handled: boolean; new_round?: boolean; round_id?: string | null }) => requestLabelingHandoff<{
     handoff_id: string; round_id: string; sent: number; skipped_handled: number;
   }>(
@@ -2651,8 +2694,17 @@ export const api = {
     (window.NATIVEAPP_LOCAL_API || "") + "/api/v1/comparisons/" + encodeURIComponent(runId)
       + "/images/" + side + "/" + index + (crop ? "?crop=1" : ""),
   curationItems: () => request<CurationItemsResponse>("/api/v1/curation/items"),
+  snapshotAndClearCurationForModeSwitch: () => request<CurationModeSnapshotResponse>("/api/v1/curation/mode-snapshots", { method: "POST" }),
+  restoreCurationModeSnapshot: (snapshotId: string) => request<CurationItemsResponse & { restored: number; skipped: number }>(
+    "/api/v1/curation/mode-snapshots/" + encodeURIComponent(snapshotId) + "/restore", { method: "POST" }),
+  discardCurationModeSnapshot: (snapshotId: string) => request<{ discarded: boolean }>(
+    "/api/v1/curation/mode-snapshots/" + encodeURIComponent(snapshotId), { method: "DELETE" }),
   runImageDetails: (runId: string, index: number, signal?: AbortSignal) =>
     request<RunImageDetails>(`/api/v1/runs/${encodeURIComponent(runId)}/images/${index}/details`, { signal }),
+  runCurationStatus: (runId: string, indices: number[], signal?: AbortSignal) =>
+    request<{ in_curation: number[] }>(`/api/v1/runs/${encodeURIComponent(runId)}/curation/status`, {
+      method: "POST", body: JSON.stringify({ indices }), signal,
+    }),
   anomalyCurationItems: () => request<CurationItemsResponse>("/api/v1/curation/items?source=anomaly&original_images=true"),
   curationJournal: () => request<CurationJournal>("/api/v1/curation/journal"),
   saveCurationJournal: (runId: string, indices: number[], reason: string) =>
@@ -2700,10 +2752,11 @@ export const api = {
   readbackAudit: () => request<ReadbackAuditResponse>("/api/v1/readback/audit"),
   readbackAuditCsv: () => requestGetBlob("/api/v1/readback/audit.csv"),
   createReadbackVersion: () => requestBlob("/api/v1/readback/versions", {}),
-  curationSubsetPreview: (input: CurationSubsetOptions) =>
+  curationSubsetPreview: (input: CurationSubsetOptions, signal?: AbortSignal) =>
     request<CurationSubsetPreview>("/api/v1/curation/subset/preview", {
       method: "POST",
       body: JSON.stringify(input),
+      signal,
     }),
   curationSubsetExport: (input: CurationSubsetOptions & { preview_token: string }) =>
     request<CurationSubsetExport>("/api/v1/curation/subset/export", {

@@ -69,14 +69,18 @@ def test_curation_downloads_follow_the_visible_source_and_inline_zip_uses_unique
             page = browser.new_page(accept_downloads=True)
             page.goto(base_url, wait_until="networkidle")
             page.get_by_test_id("open-curation").click()
-            selector = page.get_by_role("combobox", name="依來源篩選策展清單")
-            rows = page.get_by_test_id("curation-item")
+            curation_rows = page.get_by_test_id("curation-item")
+            expect(curation_rows).to_have_count(3)
+            page.get_by_role("button", name="Visualize", exact=True).click()
+            page.get_by_role("tab").filter(has_text="匯出清單").click()
+            selector = page.get_by_label("策展來源篩選")
+            rows = page.locator(".visualize-export-item")
             expect(selector).to_have_value("all")
             expect(rows).to_have_count(3)
 
             def download(format: str, filename: str) -> bytes:
                 with page.expect_download() as pending:
-                    page.get_by_test_id(f"curation-export-{format}").click()
+                    page.get_by_role("button", name={"csv": "匯出 CSV", "zip": "匯出 ZIP"}[format]).click()
                 result = pending.value
                 assert result.suggested_filename == filename
                 return result.path().read_bytes()
@@ -93,11 +97,7 @@ def test_curation_downloads_follow_the_visible_source_and_inline_zip_uses_unique
             filtered_rows = csv_rows(download("csv", "curation_cart.csv"))
             assert {row["filename"] for row in filtered_rows} == crop_names
             assert {row["source"] for row in filtered_rows} == {"anomaly"}
-            expect(page.get_by_role("status").filter(has_text="已匯出")).to_have_text("已匯出 2 筆項目為 CSV。")
-
-            items = json.loads(download("json", "curation_cart.json"))
-            assert {item["filename"] for item in items} == crop_names
-            assert {item["image_path"] for item in items} == {str(original)}
+            expect(page.locator(".visualize-export-notice")).to_have_text("已匯出策展清單 CSV。")
             manifest, images = _archive_contents(download("zip", "curation_cart_images.zip"))
             assert {row["filename"] for row in manifest} == crop_names
             assert images == {f"images/train/{path.name}": path.read_bytes() for path in (first_crop, second_crop)}
@@ -115,6 +115,7 @@ def test_curation_downloads_follow_the_visible_source_and_inline_zip_uses_unique
             selector.select_option("manual")
             expect(rows).to_have_count(1)
             assert [row["filename"] for row in csv_rows(download("csv", "curation_cart.csv"))] == [manual.name]
+            page.get_by_test_id("open-curation").click()
             subset = tmp_path / "subset"
             page.get_by_test_id("curation-subset-destination").fill(str(subset))
             page.get_by_test_id("curation-subset-preview-button").click()
@@ -188,16 +189,18 @@ def test_curation_downloads_follow_the_visible_source_and_inline_zip_uses_unique
             page.get_by_label("Interface language").select_option("zh-Hant")
             assert label_path.read_bytes() == label_bytes
 
-            rows.get_by_role("button", name=f"從策展清單移除 {manual.name}").click()
+            page.get_by_role("button", name="Visualize", exact=True).click()
+            page.get_by_role("tab").filter(has_text="匯出清單").click()
+            selector = page.get_by_label("策展來源篩選")
+            rows = page.locator(".visualize-export-item")
+            rows.get_by_role("button", name="移除").click()
             expect(rows).to_have_count(0)
-            expect(page.get_by_role("status").filter(has_text="已從策展清單移除")).to_have_text("已從策展清單移除 1 筆。")
-            expect(selector).to_have_value("manual")
-            expect(selector.locator('option[value="manual"]')).to_have_text("手動選取 (0)")
-            for format in ("csv", "json", "zip"):
-                expect(page.get_by_test_id(f"curation-export-{format}")).to_be_disabled()
-            page.get_by_role("button", name="顯示所有來源").click()
+            expect(page.locator(".visualize-export-notice")).to_have_text("已從策展清單移除 1 筆。")
+            for label in ("匯出 CSV", "匯出 ZIP"):
+                expect(page.get_by_role("button", name=label)).to_be_disabled()
+            selector.select_option("all")
             expect(rows).to_have_count(2)
-            expect(page.get_by_test_id("curation-export-zip")).to_be_enabled()
+            expect(page.get_by_role("button", name="匯出 ZIP")).to_be_enabled()
             browser.close()
     finally:
         server.should_exit = True

@@ -31,6 +31,71 @@ const methods: Array<{ value: ProjectionMethod; label: string; zh: string }> = [
 ];
 const narrowComparison = "(max-width: 800px)";
 
+function downloadComparisonCsv(rows: DriftRow[], nameA: string, nameB: string) {
+  const escape = (value: string | number) => `"${String(value).replace(/"/g, '""')}"`;
+  const lines = [
+    ["類別", `${nameA} 數量`, `${nameB} 數量`, "漂移"],
+    ...rows.map((row) => [row.label, row.a_count, row.b_count, row.drift]),
+  ];
+  const url = URL.createObjectURL(new Blob(["\ufeff", lines.map((line) => line.map(escape).join(",")).join("\r\n")], { type: "text/csv;charset=utf-8" }));
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = "comparison_drift.csv";
+  anchor.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function downloadComparisonPlot(svg: SVGSVGElement, filename: string, groups: ComparisonGroups) {
+  const clone = svg.cloneNode(true) as SVGSVGElement;
+  const originalNodes = [svg, ...svg.querySelectorAll<SVGElement>("*")];
+  const clonedNodes = [clone, ...clone.querySelectorAll<SVGElement>("*")];
+  originalNodes.forEach((node, index) => {
+    const style = window.getComputedStyle(node);
+    for (const property of ["fill", "stroke", "stroke-width", "stroke-dasharray", "opacity", "font-family", "font-size", "font-weight", "text-anchor"]) {
+      clonedNodes[index].style.setProperty(property, style.getPropertyValue(property));
+    }
+  });
+  clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+  const viewBox = svg.viewBox.baseVal;
+  const url = URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(clone)], { type: "image/svg+xml;charset=utf-8" }));
+  const image = new Image();
+  image.onload = () => {
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.ceil(viewBox.width * 2);
+    canvas.height = Math.ceil((viewBox.height + 58) * 2);
+    const context = canvas.getContext("2d");
+    if (context) {
+      context.fillStyle = "white";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.scale(2, 2);
+      context.font = "14px sans-serif";
+      const legend = [groups.A, groups.B];
+      legend.forEach((group, index) => {
+        const x = 16;
+        const y = 18 + index * 21;
+        context.fillStyle = group.color;
+        if (group.symbol === "circle") {
+          context.beginPath();
+          context.arc(x + 5, y, 5, 0, Math.PI * 2);
+          context.fill();
+        } else {
+          context.fillRect(x, y - 5, 10, 10);
+        }
+        context.fillStyle = "#17263e";
+        context.fillText(group.name, x + 19, y + 5, viewBox.width - 40);
+      });
+      context.drawImage(image, 0, 58, viewBox.width, viewBox.height);
+      const anchor = document.createElement("a");
+      anchor.href = canvas.toDataURL("image/png");
+      anchor.download = filename;
+      anchor.click();
+    }
+    URL.revokeObjectURL(url);
+  };
+  image.onerror = () => URL.revokeObjectURL(url);
+  image.src = url;
+}
+
 function comparisonWarningZh(warning: string) {
   const overlap = warning.match(/^Groups A and B share (\d+) image\(s\); the drift may be understated\.$/);
   if (overlap) return `A、B 兩組共用 ${overlap[1]} 張影像，漂移分數可能偏低。`;
@@ -351,6 +416,7 @@ function CompareScatter2D({
         <button type="button" aria-label={t("Zoom in", "放大")} title={t("Zoom in", "放大")} onClick={() => moveViewport(zoomProjectionViewport(activeViewport, 0.5))}>+</button>
         <button type="button" aria-label={t("Zoom out", "縮小")} title={t("Zoom out", "縮小")} onClick={() => moveViewport(zoomProjectionViewport(activeViewport, 2))}>−</button>
         <button type="button" disabled={viewport === null} onClick={() => setViewport(null)}>{t("Reset view", "重設視野")}</button>
+        <button type="button" onClick={() => plotRef.current && downloadComparisonPlot(plotRef.current, blockId === undefined ? "comparison.png" : `comparison-block-${blockId}.png`, groups)}>{t("Download PNG", "下載 PNG")}</button>
       </div>
       <svg
         className="scatter compare-scatter comparison-chart"
@@ -610,6 +676,15 @@ export default function CompareDistributions({
     setCurationFeedback(null);
   }
 
+  // Streamlit keeps the last comparison visible while setup controls are edited.
+  // Only explicit object-policy changes or a new run invalidate that result.
+  function prepareSettingsEdit() {
+    setJob(null);
+    setNotice("");
+    setError("");
+    setCurationFeedback(null);
+  }
+
   function applyManualObjectPolicy() {
     const policy = { ...policyDraft, pad: Number(policyDraft.pad.toFixed(2)) };
     setManualPolicy({ key: policyKey, policy });
@@ -703,7 +778,7 @@ export default function CompareDistributions({
     const draft = side === "a" ? draftA : draftB;
     const path = draft.trim();
     if (!path) return;
-    invalidateResult();
+    prepareSettingsEdit();
     if (side === "a") {
       setFoldersA((current) => current.includes(path) ? current : [...current, path]);
       setDraftA("");
@@ -716,7 +791,7 @@ export default function CompareDistributions({
   function addChosenFolder(side: Side, path: string) {
     if (side === "a") setFoldersA((current) => current.includes(path) ? current : [...current, path]);
     else setFoldersB((current) => current.includes(path) ? current : [...current, path]);
-    invalidateResult();
+    prepareSettingsEdit();
   }
 
   async function chooseFolder(side: Side) {
@@ -746,11 +821,6 @@ export default function CompareDistributions({
     setError("");
     setNotice("");
     setCurationFeedback(null);
-    setRun(null);
-    setRunId("");
-    setProjectionResult(null);
-    setSelectedPoints([]);
-    setFocus(null);
     setBusy(true);
     setTuningOnly(tuneOnly);
     setJob(null);
@@ -781,7 +851,7 @@ export default function CompareDistributions({
         await new Promise((resolve) => window.setTimeout(resolve, 350));
       }
       if (!latest || !["completed", "failed", "cancelled"].includes(latest.state)) {
-        throw new Error(t("The comparison is taking too long. Cancel it and retry with a smaller dataset.", "比較耗時過長。請取消後改用較小的資料集再試。"));
+        throw new Error(t("The comparison is taking too long. Retry with a smaller dataset.", "比較耗時過長。請改用較小的資料集再試。"));
       }
       if (latest.state === "failed") throw new Error(latest.error?.message || t("The comparison failed.", "比較失敗。"));
       if (latest.state === "cancelled") {
@@ -799,6 +869,9 @@ export default function CompareDistributions({
       const value = await api.comparison(latest.run_id);
       setRun(value);
       setRunId(latest.run_id);
+      setProjectionResult(null);
+      setSelectedPoints([]);
+      setFocus(null);
       if (value.policy) setPolicyDraft(value.policy);
       setSelectedLabel(value.rows[0]?.label ?? "");
     } catch (reason) {
@@ -806,19 +879,6 @@ export default function CompareDistributions({
       setError(reason instanceof Error ? reason.message : t("The comparison failed.", "比較失敗。"));
     } finally {
       setBusy(false);
-    }
-  }
-
-  async function cancelComparison() {
-    const jobId = job?.job_id;
-    if (!jobId) return;
-    try {
-      await api.cancelComparison(jobId);
-      setJob((current) => current?.job_id === jobId && !["completed", "failed", "cancelled"].includes(current.state)
-        ? { ...current, state: "cancelling", message: "Cancellation requested" }
-        : current);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : t("Could not cancel the comparison.", "無法取消比較。"));
     }
   }
 
@@ -889,7 +949,6 @@ export default function CompareDistributions({
   const objectCropGallery = run?.unit === "object" && galleryView === "crop";
   const selectedPlotPoints = projection?.points.filter((point) => pointRefs.includes(pointKey(point))) ?? [];
   const feedback = (error || notice) && <div className={"alert " + (error ? "alert-error" : "alert-info")} role={error ? "alert" : "status"}>{error ? t(error, comparisonErrorZh(error)) : notice}</div>;
-  const cancel = busy && <button className="cancel-button" type="button" disabled={!job?.can_cancel || job.state === "cancelling"} onClick={() => void cancelComparison()}>{t("Cancel comparison", "取消比較")}</button>;
 
   return (
     <div className={`compare-workspace compare-distributions${setupOpen ? " compare-setup-open" : ""}`}>
@@ -901,24 +960,74 @@ export default function CompareDistributions({
       <aside id="compare-setup" className="compare-controls" hidden={!setupOpen}>
         <h1>{t("Compare image groups", "資料分布比較")}</h1>
         <p className="intro">{t("Measure how much two datasets differ overall or compare their shared object classes.", "比較兩組資料的整體漂移，或針對共有物件類別比較。")}</p>
-        <FolderList side="a" folders={foldersA} draft={draftA} setDraft={setDraftA} add={() => addFolder("a")} remove={(path) => { setFoldersA((current) => current.filter((item) => item !== path)); invalidateResult(); }} choose={() => void chooseFolder("a")} disabled={busy} />
-        <FolderList side="b" folders={foldersB} draft={draftB} setDraft={setDraftB} add={() => addFolder("b")} remove={(path) => { setFoldersB((current) => current.filter((item) => item !== path)); invalidateResult(); }} choose={() => void chooseFolder("b")} disabled={busy} />
+        <FolderList side="a" folders={foldersA} draft={draftA} setDraft={setDraftA} add={() => addFolder("a")} remove={(path) => { setFoldersA((current) => current.filter((item) => item !== path)); prepareSettingsEdit(); }} choose={() => void chooseFolder("a")} disabled={busy} />
+        <FolderList side="b" folders={foldersB} draft={draftB} setDraft={setDraftB} add={() => addFolder("b")} remove={(path) => { setFoldersB((current) => current.filter((item) => item !== path)); prepareSettingsEdit(); }} choose={() => void chooseFolder("b")} disabled={busy} />
 
         <section className="compare-config">
           <div className="section-heading"><h2>{t("Comparison setup", "比較設定")}</h2></div>
           <label className="field-label" htmlFor="compare-model">{t("Feature model", "特徵模型")}</label>
-          <select id="compare-model" value={modelId} onChange={(event) => { invalidateResult(); setModelId(event.target.value); }} disabled={loadingModels || busy}>
+          <select id="compare-model" value={modelId} onChange={(event) => { prepareSettingsEdit(); setModelId(event.target.value); }} disabled={loadingModels || busy}>
             {models.map((model) => <option key={model.model_id} value={model.model_id}>{model.name}</option>)}
           </select>
           {!loadingModels && models.length === 0 && <div className="model-empty">{t("Install a supported LV model to enable comparison.", "請先安裝 LV 支援的特徵模型，再進行比較。")}</div>}
-          <label className="field-label field-label-spaced" htmlFor="compare-unit">{t("Comparison unit", "比較單位")}</label>
-          <select id="compare-unit" value={unit} onChange={(event) => { invalidateResult(); setUnit(event.target.value as "object" | "whole"); }} disabled={busy}>
-            <option value="object">{t("Object by class (YOLO / supported boxes)", "物件級・按類別（YOLO 或支援的標註框）")}</option>
-            <option value="whole">{t("Whole image (no labels required)", "整張影像（免標註）")}</option>
-          </select>
+          <fieldset className="compare-radio-group" disabled={busy}>
+            <legend>{t("Comparison unit", "比較單位")}</legend>
+            <label><input type="radio" name="compare-unit" value="object" checked={unit === "object"}
+              onChange={() => { prepareSettingsEdit(); setUnit("object"); }} />
+              <span><strong>{t("Object by class (YOLO / supported boxes)", "物件級・按類別（YOLO 或支援的標註框）")}</strong>
+                <small>{t("Compare drift class by class using annotation boxes.", "讀取標註框裁出物件，逐類別比較漂移。")}</small></span></label>
+            <label><input type="radio" name="compare-unit" value="whole" checked={unit === "whole"}
+              onChange={() => { prepareSettingsEdit(); setUnit("whole"); }} />
+              <span><strong>{t("Whole image (no labels required)", "整張影像（免標註）")}</strong>
+                <small>{t("Compare the overall image distribution without labels.", "不需標註，比較兩組整體影像分布。")}</small></span></label>
+          </fieldset>
           {unit === "object" ? (
             <>
-              <details className="comparison-disclosure" data-testid="compare-object-settings">
+
+              <details className="comparison-disclosure" data-testid="compare-class-source">
+              <summary>{t("Class source", "類別來源")} <small>{t("Automatic by default", "預設自動偵測 classes.txt")}</small></summary>
+              <label className="field-label field-label-spaced" htmlFor="compare-classes">{t("Class names override (optional)", "手動指定類別名稱（選填）")}</label>
+              <textarea id="compare-classes" rows={3} value={classNamesText} onChange={(event) => { prepareSettingsEdit(); setClassNamesText(event.target.value); }} placeholder={t("One class name per line", "每行一個類別名稱")} disabled={busy} />
+              <label className="field-label field-label-spaced">
+                {t("Choose a classes.txt file", "選擇 classes.txt")}
+                <input type="file" accept=".txt,text/plain" disabled={busy || loadingClassNames}
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    event.currentTarget.value = "";
+                    if (!file) return;
+                    setLoadingClassNames(true);
+                    void file.text().then((contents) => {
+                      const names = contents.replace(/^\uFEFF/, "").split(/\r?\n/).map((name) => name.trim()).filter(Boolean);
+                      if (!names.length) {
+                        setError(t("Use a classes.txt with at least one name.", "請選擇至少包含一個類別名稱的 classes.txt。"));
+                        return;
+                      }
+                      prepareSettingsEdit();
+                      setClassNamesFile({ name: file.name, names });
+                    }).catch(() => setError(t("Could not read classes.txt.", "無法讀取 classes.txt。")))
+                      .finally(() => setLoadingClassNames(false));
+                  }} />
+              </label>
+              {classNamesFile && <button type="button" className="workspace-secondary" disabled={busy}
+                onClick={() => { prepareSettingsEdit(); setClassNamesFile(null); }}>
+                {t(`Clear ${classNamesFile.name}`, `清除 ${classNamesFile.name}`)}
+              </button>}
+              <p className="field-note">{t("An uploaded file takes precedence over manually entered names.", "優先使用選取的檔案，其次使用手動輸入。")}</p>
+              <p className="field-note">{t("Leave blank to use the classes.txt or data.yaml found beside each dataset.", "留空時使用各資料集的 classes.txt 或 data.yaml。")}</p>
+              </details>
+            </>
+          ) : <p className="field-note">{t("Use whole images when your datasets have different labels or no labels.", "資料沒有標註或類別系統不同時，可比較整張影像。")}</p>}
+        </section>
+
+        {setupOpen && feedback}
+        <p className="field-note">{t("For differences in specific regions, use Group difference exploration.", "要找出差異發生在哪些位置，請使用「差異探索」。")}</p>
+        <button className="run-button" type="button" onClick={() => void runComparison()}
+          disabled={busy || loadingModels || loadingClassNames || !connected || !modelId} aria-describedby={runRequirement ? "compare-run-requirement" : undefined}>
+          {busy ? tuningOnly ? t("Measuring object settings…", "量測物件設定中…") : t("Comparison running…", "比較中…") : t("Run comparison", "開始比較")}
+        </button>
+        {runRequirement && !busy && <p id="compare-run-requirement" className="field-note">{runRequirement}</p>}
+        {unit === "object" && (
+              <details className="comparison-disclosure compare-object-settings-after-run" data-testid="compare-object-settings">
                 <summary>{t("Object crop settings", "物件裁切設定")}{appliedObjectPolicy ? t(" · Manual", "・手動") : t(" · Automatic", "・自動")}</summary>
                 <fieldset className="object-policy-editor" aria-label={t("Object embedding settings", "物件特徵設定")} data-testid="object-policy-editor" disabled={busy}>
                 <div className="object-policy-grid">
@@ -945,48 +1054,7 @@ export default function CompareDistributions({
                 <p className="field-note">{appliedObjectPolicy ? t(`Manual policy active: pad ${appliedObjectPolicy.pad} · ${appliedObjectPolicy.target_res} · ${appliedObjectPolicy.head}.`, `已套用手動設定・留白 ${appliedObjectPolicy.pad}・解析度 ${appliedObjectPolicy.target_res}・${appliedObjectPolicy.head}。`) : t("Automatic tuning runs on the smaller group; apply a manual policy here when needed.", "自動調校會在資料量較小的組別量測。有需要時可在此套用手動設定。")}</p>
                 </fieldset>
               </details>
-              <details className="comparison-disclosure" data-testid="compare-class-source">
-              <summary>{t("Class source", "類別來源")} <small>{t("Automatic by default", "預設自動偵測 classes.txt")}</small></summary>
-              <label className="field-label field-label-spaced" htmlFor="compare-classes">{t("Class names override (optional)", "手動指定類別名稱（選填）")}</label>
-              <textarea id="compare-classes" rows={3} value={classNamesText} onChange={(event) => { invalidateResult(); setClassNamesText(event.target.value); }} placeholder={t("One class name per line", "每行一個類別名稱")} disabled={busy} />
-              <label className="field-label field-label-spaced">
-                {t("Choose a classes.txt file", "選擇 classes.txt")}
-                <input type="file" accept=".txt,text/plain" disabled={busy || loadingClassNames}
-                  onChange={(event) => {
-                    const file = event.target.files?.[0];
-                    event.currentTarget.value = "";
-                    if (!file) return;
-                    setLoadingClassNames(true);
-                    void file.text().then((contents) => {
-                      const names = contents.replace(/^\uFEFF/, "").split(/\r?\n/).map((name) => name.trim()).filter(Boolean);
-                      if (!names.length || names.length > 256) {
-                        setError(t("Use a classes.txt with 1 to 256 names.", "請選擇有 1 至 256 個類別名稱的 classes.txt。"));
-                        return;
-                      }
-                      invalidateResult();
-                      setClassNamesFile({ name: file.name, names });
-                    }).catch(() => setError(t("Could not read classes.txt.", "無法讀取 classes.txt。")))
-                      .finally(() => setLoadingClassNames(false));
-                  }} />
-              </label>
-              {classNamesFile && <button type="button" className="workspace-secondary" disabled={busy}
-                onClick={() => { invalidateResult(); setClassNamesFile(null); }}>
-                {t(`Clear ${classNamesFile.name}`, `清除 ${classNamesFile.name}`)}
-              </button>}
-              <p className="field-note">{t("An uploaded file takes precedence over manually entered names.", "優先使用選取的檔案，其次使用手動輸入。")}</p>
-              <p className="field-note">{t("Leave blank to use the classes.txt or data.yaml found beside each dataset.", "留空時使用各資料集的 classes.txt 或 data.yaml。")}</p>
-              </details>
-            </>
-          ) : <p className="field-note">{t("Use whole images when your datasets have different labels or no labels.", "資料沒有標註或類別系統不同時，可比較整張影像。")}</p>}
-        </section>
-
-        {setupOpen && feedback}
-        <button className="run-button" type="button" onClick={() => void runComparison()}
-          disabled={busy || Boolean(runRequirement)} aria-describedby={runRequirement ? "compare-run-requirement" : undefined}>
-          {busy ? tuningOnly ? t("Measuring object settings…", "量測物件設定中…") : t("Comparison running…", "比較中…") : t("Run comparison", "開始比較")}
-        </button>
-        {runRequirement && !busy && <p id="compare-run-requirement" className="field-note">{runRequirement}</p>}
-        {setupOpen && cancel}
+        )}
       </aside>
 
       <main className="compare-results">
@@ -995,7 +1063,6 @@ export default function CompareDistributions({
         </div>
         {!setupOpen && feedback}
         {busy && <div className="progress-card" data-testid="compare-job-status" role="status"><div className="progress-row"><span>{t(job?.message || "Preparing comparison", comparisonProgressZh(job))}</span><strong>{Math.round(job?.percent || 0)}%</strong></div><div className="progress-track"><div className="progress-fill" style={{ width: Math.max(3, job?.percent || 0) + "%" }} /></div><div className="progress-foot">{job?.done || 0} / {job?.total || "—"} {t("images or objects", "筆（影像或物件）")}</div></div>}
-        {!setupOpen && cancel}
         {!busy && job?.state === "completed" && <div className="completion-label" data-testid="compare-job-status">
           {job.tuning_result ? t("✓ Tuning complete", "✓ 量測完成") : t("✓ Completed", "✓ 比較完成")}
         </div>}
@@ -1024,6 +1091,7 @@ export default function CompareDistributions({
             <section className="drift-card comparison-evidence" aria-labelledby="compare-drift-title">
               <h2 id="compare-drift-title">{run.unit === "whole" ? t("Overall image drift", "整體影像漂移") : t("Drift by shared class", "共有類別的分布漂移")}</h2>
               <p className="comparison-chart-caption">{t("A higher cosine distance between the groups’ centers means more drift.", "兩組中心的餘弦距離越大，代表分布漂移越大。")} {run.unit === "object" && t("Choose a class to inspect it below.", "點選類別即可在下方查看。")}</p>
+              <button type="button" className="secondary-action" onClick={() => downloadComparisonCsv(rows, run.name_a, run.name_b)}>{t("Download drift CSV", "下載漂移表 CSV")}</button>
               <div className="drift-table-wrap"><table className="drift-table"><thead><tr><th scope="col">{run.unit === "whole" ? t("Comparison", "比較項目") : t("Class", "類別")}</th><th scope="col">{run.name_a}</th><th scope="col">{run.name_b}</th><th scope="col">{t("Drift score", "漂移分數")}</th></tr></thead><tbody>
                 {rows.map((row: DriftRow) => <tr key={row.label} className={selectedLabel === row.label ? "selected-row" : ""}>
                   <th scope="row"><button type="button" className="class-select" aria-pressed={selectedLabel === row.label} onClick={() => { setSelectedLabel(row.label); setSelectedPoints([]); setFocus(null); }}>{run.unit === "whole" ? t(row.label, "整體影像") : row.label}</button></th>

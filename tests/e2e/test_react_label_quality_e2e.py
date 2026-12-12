@@ -112,14 +112,13 @@ def test_lv_web_01_lq_01_visible_confusion_and_mislabel_review(
 
             page.get_by_test_id("open-label-quality").click()
             expect(page.get_by_test_id("label-quality-workspace")).to_be_visible()
-            expect(page.get_by_label("Label quality K")).to_have_value("10")
-            page.get_by_test_id("label-quality-calculate").click()
             expect(page.get_by_test_id("label-quality-confusion-matrix")).to_be_visible()
             expect(page.get_by_test_id("label-quality-scale")).to_contain_text("鄰居 %")
             expect(page.get_by_test_id("label-quality-scale").get_by_text("0%", exact=True)).to_be_visible()
             expect(page.get_by_test_id("label-quality-scale").get_by_text("100%", exact=True)).to_be_visible()
             expect(page.get_by_text("對角線是分離度", exact=False)).to_be_visible()
             expect(page.get_by_test_id("label-quality-summary")).to_contain_text("1 suspected label issue")
+            page.get_by_test_id("label-quality-tab-suspected").click()
             candidate = page.get_by_test_id("label-quality-candidate")
             expect(candidate).to_have_count(1)
             expect(candidate).to_contain_text("apple → banana")
@@ -194,13 +193,13 @@ def test_lv_web_01_lq_01_visible_streamlit_react_real_model_parity(
             )
             expect(react_page.get_by_test_id("embedding-point")).to_have_count(23)
             react_page.get_by_test_id("open-label-quality").click()
-            react_page.get_by_test_id("label-quality-calculate").click()
             expect(react_page.get_by_test_id("label-quality-confusion-matrix")).to_be_visible()
             assert label_quality_payloads, "React did not request label-quality results"
             react_result = label_quality_payloads[-1]
             assert react_result["model_id"] == "dinov2_vits14"
             assert react_result["k"] == 10
             assert react_result["record_count"] == 23
+            react_page.get_by_test_id("label-quality-tab-suspected").click()
             react_candidates = react_page.get_by_test_id("label-quality-candidate").all_inner_texts()
             assert len(react_candidates) == len(react_result["candidates"])
             for candidate, visible_candidate in zip(
@@ -211,6 +210,7 @@ def test_lv_web_01_lq_01_visible_streamlit_react_real_model_parity(
                 suggested_pct = round(candidate["suggested_frac"] * 100)
                 assert f"Suggested class in {suggested_pct}% of neighbors" in visible_candidate
 
+            react_page.get_by_test_id("label-quality-tab-confusion").click()
             react_matrix = react_page.get_by_test_id("label-quality-confusion-matrix")
             react_visible_confusion = [
                 [float(value.removesuffix("%")) for value in row.locator("td").all_text_contents()]

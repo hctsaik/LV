@@ -25,7 +25,7 @@ class SetupFolder(BaseModel):
 
 class SetupClassFile(BaseModel):
     name: ShortText
-    names: list[ShortText] = Field(max_length=256)
+    names: list[str]
 
 
 class SetupObjectPolicy(BaseModel):
@@ -37,13 +37,13 @@ class SetupObjectPolicy(BaseModel):
 class VisualizeSetup(BaseModel):
     mode: Literal["classifier", "detector"]
     unit: Literal["image", "object"]
-    models: list[ShortText] = Field(max_length=64)
+    models: list[ShortText]
     methods: list[Literal["pca", "tsne", "umap", "lda", "sumap"]] = Field(max_length=5)
     object_policy: SetupObjectPolicy
     umap_reference: bool
-    folders: list[SetupFolder] = Field(max_length=128)
+    folders: list[SetupFolder]
     folder_draft: LocalText = ""
-    class_names: LocalText = ""
+    class_names: str = ""
     class_file: SetupClassFile | None = None
     prediction_folder: SetupFolder | None = None
 
@@ -70,7 +70,7 @@ class VisualizeSetupStore:
             if setup is None:
                 try:
                     with self.path.open("rb") as state:
-                        setup = VisualizeSetup.model_validate_json(state.read(512 * 1024))
+                        setup = VisualizeSetup.model_validate_json(state.read())
                 except (OSError, ValidationError, ValueError):
                     return None
             in_session = self._session is not None

@@ -184,6 +184,8 @@ export default function GroupDiffWorkspace({
   const [exportBusy, setExportBusy] = useState(false);
   const [exportFeedback, setExportFeedback] = useState<{ message: string; complete: boolean } | null>(null);
   const [error, setError] = useState("");
+  const helpPopover = useRef<HTMLDivElement>(null);
+  const advancedPopover = useRef<HTMLDivElement>(null);
   const dinoModels = useMemo(() => models.filter((model) => model.available && model.model_id.startsWith("dinov2_vit")), [models]);
 
   useEffect(() => {
@@ -295,23 +297,55 @@ export default function GroupDiffWorkspace({
 
   return (
     <div className="compare-workspace groupdiff-workspace">
-      <aside className="compare-controls">
-        <h1>良品與不良品差異探索</h1>
-        <p className="intro">比對相同位置的特徵，找出兩群影像的穩定差異。請使用大致對齊的影像。</p>
+      <main className="groupdiff-page">
+        <header className="groupdiff-page-header">
+          <div>
+            <h1>🧪 Good／Bad 差異探索（群組 patch 差異）</h1>
+            <p className="intro">比對相同位置的特徵，找出兩群影像的穩定差異。請使用大致對齊的影像。</p>
+          </div>
+          <button type="button" className="secondary-action groupdiff-help-button" aria-label="差異探索說明"
+            onClick={() => {
+              const popover = helpPopover.current;
+              if (!popover) return;
+              if (popover.matches(":popover-open")) popover.hidePopover();
+              else popover.showPopover();
+            }}>❓</button>
+          <div ref={helpPopover} id="groupdiff-help-popover" className="groupdiff-help-popover" popover="auto">
+            <strong>這是「群對群」的比較</strong>
+            <p>把 Good 與 Bad 各當一群，逐 patch 位置比較特徵分布，找出反覆出現的差異位置。</p>
+            <ul>
+              <li>瑕疵偵測回答「單張影像哪裡怪」；這裡回答「Bad 群和 Good 群差在哪」。</li>
+              <li>差異探索要求兩組影像大致對齊；整體分布比較不需要對齊。</li>
+              <li>若統計上無法區分兩群，系統會明確提醒；熱圖也可以另行查看。</li>
+              <li>匯出只會寫入另選的輸出資料夾，不會修改來源資料夾。</li>
+            </ul>
+          </div>
+        </header>
+
+        <div className="groupdiff-source-grid">
         <FolderList side="good" title={goodLabel} folders={goodFolders} draft={goodDraft} setDraft={setGoodDraft}
           add={() => addFolder("good")} remove={(path) => setGoodFolders((current) => current.filter((item) => item !== path))} choose={() => void chooseFolder("good")} disabled={busy} />
         <FolderList side="bad" title={badLabel} folders={badFolders} draft={badDraft} setDraft={setBadDraft}
           add={() => addFolder("bad")} remove={(path) => setBadFolders((current) => current.filter((item) => item !== path))} choose={() => void chooseFolder("bad")} disabled={busy} />
+        </div>
 
-        <section className="compare-config groupdiff-config">
-          <div className="section-heading"><h2>分析設定</h2></div>
+        <div className="groupdiff-config-row">
+          <section className="groupdiff-model-control">
           <label className="field-label" htmlFor="groupdiff-model">特徵模型</label>
           <select id="groupdiff-model" aria-label="特徵模型" value={modelId} onChange={(event) => setModelId(event.target.value)} disabled={busy || loadingModels || !dinoModels.length}>
             {!dinoModels.length && <option value="">{loadingModels ? "正在載入…" : "沒有已安裝的模型"}</option>}
             {dinoModels.map((model) => <option key={model.model_id} value={model.model_id}>{model.name}</option>)}
           </select>
           {!loadingModels && !dinoModels.length && <div className="model-empty">請先安裝 DINOv2 模型以進行局部差異分析。</div>}
-          <details className="groupdiff-advanced comparison-disclosure"><summary>進階統計參數</summary>
+          </section>
+          <button type="button" className="secondary-action groupdiff-advanced-button" aria-label="進階統計參數"
+            disabled={busy} onClick={() => {
+              const popover = advancedPopover.current;
+              if (!popover) return;
+              if (popover.matches(":popover-open")) popover.hidePopover();
+              else popover.showPopover();
+            }}>⚙ 進階</button>
+          <div ref={advancedPopover} className="groupdiff-advanced-popover" popover="auto">
             <label className="field-label" htmlFor="groupdiff-top-k">最多顯示的差異區域數</label>
             <input id="groupdiff-top-k" type="number" min="1" max="10" value={topK} onChange={(event) => setTopK(Math.max(1, Math.min(10, Number(event.target.value) || 1)))} disabled={busy} />
             <label className="field-label" htmlFor="groupdiff-permutations">隨機重分組次數（校準統計門檻）</label>
@@ -324,8 +358,8 @@ export default function GroupDiffWorkspace({
             </select>
             <label className="field-label" htmlFor="groupdiff-seed">{t("Random seed", "亂數種子")}</label>
             <input id="groupdiff-seed" type="number" min="0" max="9999" value={seed} onChange={(event) => setSeed(Math.max(0, Math.min(9999, Number(event.target.value) || 0)))} disabled={busy} />
-          </details>
-        </section>
+          </div>
+        </div>
 
         {error && <div className="alert alert-error" role="alert">{error}</div>}
         <button className="run-button" type="button" data-testid="groupdiff-run" onClick={() => void runAnalysis()}
@@ -333,11 +367,10 @@ export default function GroupDiffWorkspace({
           {busy ? "正在分析差異…" : "分析差異"}
         </button>
         {runRequirement && !busy && <p id="groupdiff-run-requirement" className="field-note">{runRequirement}</p>}
-      </aside>
 
-      <main className="compare-results groupdiff-results">
+      <section className="compare-results groupdiff-results" aria-labelledby="groupdiff-results-title">
         <div className="results-header"><div>
-          <h2>{run ? "差異分析結果" : "開始群組差異分析"}</h2>
+          <h2 id="groupdiff-results-title">{run ? "差異分析結果" : "準備群組差異分析"}</h2>
           <p>{run ? models.find((model) => model.model_id === run.meta.model)?.name || run.meta.model : "找出良品與不良品反覆出現差異的位置。"}</p></div>
         </div>
         {busy && <div className="progress-card" data-testid="groupdiff-job-status" role="status">
@@ -414,6 +447,7 @@ export default function GroupDiffWorkspace({
             else document.getElementById("groupdiff-model")?.focus();
           }}>{!effectiveGoodFolders.length ? "選擇良品資料夾" : !effectiveBadFolders.length ? "選擇不良品資料夾" : "檢查模型設定"}</button>
         </section>}
+      </section>
       </main>
     </div>
   );

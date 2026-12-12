@@ -68,7 +68,6 @@ function ScoreScatter({ run, filters, onQueueCandidates, onMarkSelection, traini
   const dimmed = plotted?.points.filter((point) => !point.matches_filter) ?? [];
   const byId = new Map(matches.map((point) => [point.index, point]));
   const inspected = inspectedIndex == null ? undefined : byId.get(inspectedIndex);
-  const candidates = selection.filter((index) => byId.get(index)?.verdict === "bad");
   const selectedIndices = new Set(selection);
   const traces: Data[] = [];
   if (plotted?.method) {
@@ -152,11 +151,11 @@ function ScoreScatter({ run, filters, onQueueCandidates, onMarkSelection, traini
             </select>
           </label>
           {selection.length > 0 && <div className="anomaly-plot-selection" role="group" aria-label="散點選取">
-            <span>{selection.length} 點已選取 · {candidates.length} 個異常候選</span>
-            {onQueueCandidates && <button type="button" className="secondary-action" disabled={!candidates.length || disabled} onClick={() => {
-              onQueueCandidates(candidates);
-              setSelectionNotice(`已選取 ${candidates.length} 個候選。可用下方「加入策展清單」確認送出。`);
-            }}>選取這些候選</button>}
+            <span>{selection.length} 點已選取</span>
+            {onQueueCandidates && <button type="button" className="secondary-action" disabled={disabled} onClick={() => {
+              onQueueCandidates(selection);
+              setSelectionNotice(`已選取 ${selection.length} 個物件。`);
+            }}>{training ? "加入策展清單" : "選取這些物件"}</button>}
             {(["good", "bad"] as const).map((verdict) => <button type="button" className="secondary-action" key={verdict}
               data-testid={`${training ? "anomaly-training" : "anomaly-score"}-mark-${verdict}`} disabled={disabled}
               onClick={() => {
@@ -167,6 +166,12 @@ function ScoreScatter({ run, filters, onQueueCandidates, onMarkSelection, traini
           </div>}
         </div>
         {selectionNotice && <p role="status">{selectionNotice}</p>}
+        {selection.length > 0 && <div className="anomaly-gallery" aria-label="選取物件預覽" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(110px, 1fr))", gap: 8 }}>
+          {selection.slice(0, 24).map((index) => <figure key={index}>
+            <img loading="lazy" style={{ width: "100%", maxHeight: 120, objectFit: "contain" }} src={training ? api.anomalyTrainingObjectImageUrl(runId, index) : api.anomalyObjectImageUrl(runId, index, "preview")} alt={byId.get(index)?.filename ?? "物件"} />
+            <figcaption>{byId.get(index)?.filename}</figcaption>
+          </figure>)}
+        </div>}
         {inspected && <figure className="anomaly-projected-preview" data-testid={training ? "anomaly-training-projected-preview" : "anomaly-projected-preview"}>
           <img src={training ? api.anomalyTrainingObjectImageUrl(runId, inspected.index) : api.anomalyObjectImageUrl(runId, inspected.index, "preview")} alt={`${inspected.filename} 物件裁切`} />
           <figcaption><strong>{inspected.filename}</strong><span>{inspected.label || "未命名類別"} · 物件 {inspected.obj_index + 1} · {verdictLabel(inspected.verdict)} · 異常分數 {inspected.score.toFixed(3)}</span></figcaption>
@@ -178,13 +183,13 @@ function ScoreScatter({ run, filters, onQueueCandidates, onMarkSelection, traini
 
 const trainingFilters: AnomalyObjectFilters = {};
 
-export function AnomalyTrainingScatter({ modelId, onMarkSelection, disabled }: {
-  modelId: string; onMarkSelection: AnomalyMarkSelection; disabled: boolean;
+export function AnomalyTrainingScatter({ modelId, onMarkSelection, onQueueCandidates, disabled }: {
+  modelId: string; onMarkSelection: AnomalyMarkSelection; onQueueCandidates: (indices: number[]) => void; disabled: boolean;
 }) {
-  return <ScoreScatter training run={{ run_id: modelId, revision: 1 }} filters={trainingFilters} onMarkSelection={onMarkSelection} disabled={disabled} />;
+  return <ScoreScatter training run={{ run_id: modelId, revision: 1 }} filters={trainingFilters} onMarkSelection={onMarkSelection} onQueueCandidates={onQueueCandidates} disabled={disabled} />;
 }
 
-function ThresholdCost({ run }: { run: AnomalyRun }) {
+function ThresholdCost({ run, draftConfirmed }: { run: AnomalyRun; draftConfirmed: Record<string, "good" | "bad" | ""> }) {
   const { language } = useUiLanguage();
   const [ratio, setRatio] = useState(50);
   const [draft, setDraft] = useState("50");
@@ -195,13 +200,13 @@ function ThresholdCost({ run }: { run: AnomalyRun }) {
     const controller = new AbortController();
     setResult(null);
     setError("");
-    void api.anomalyRunCostCurve(runId, revision, ratio, controller.signal).then((value) => {
+    void api.anomalyDraftCostCurve(runId, revision, ratio, draftConfirmed, controller.signal).then((value) => {
       if (!controller.signal.aborted) setResult(value);
     }).catch((reason: unknown) => {
       if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "無法載入門檻成本試算。");
     });
     return () => controller.abort();
-  }, [runId, revision, ratio]);
+  }, [runId, revision, ratio, draftConfirmed]);
 
   const currentResult = result?.revision === revision && result.cost_ratio === ratio ? result : null;
   const curve = currentResult?.curve;
@@ -228,7 +233,7 @@ function ThresholdCost({ run }: { run: AnomalyRun }) {
   return (
     <details className="anomaly-chart-card anomaly-cost-details" data-testid="anomaly-cost-curve">
       <summary>門檻成本試算{currentResult && !curve ? " · 已確認樣本不足" : ""}</summary>
-      <p>用已保存的人工確認標籤試算漏檢與誤報的相對代價。試算僅供參考，不會套用門檻。</p>
+      <p>用人工確認標籤及目前草稿試算漏檢與誤報的相對代價。試算僅供參考，不會套用門檻。</p>
       {error && <div role="alert">{error}</div>}
       {!error && !currentResult && <p role="status">正在讀取確認標籤…</p>}
       {currentResult && !curve && <p role="status" data-testid="anomaly-cost-insufficient">
@@ -248,16 +253,17 @@ function ThresholdCost({ run }: { run: AnomalyRun }) {
   );
 }
 
-function MethodComparison({ run }: { run: AnomalyRun }) {
+function MethodComparison({ run, draftConfirmed }: { run: AnomalyRun; draftConfirmed: Record<string, "good" | "bad" | ""> }) {
   const { t } = useUiLanguage();
   const [slots, setSlots] = useState<AnomalyMethodSlots>({});
-  const [comparison, setComparison] = useState<{ revision: number; value: AnomalyMethodComparison } | null>(null);
+  const [comparison, setComparison] = useState<{ revision: number; inputs: string; value: AnomalyMethodComparison } | null>(null);
   const [opened, setOpened] = useState(false);
   const [groupBy, setGroupBy] = useState("");
   const [metadata, setMetadata] = useState<AnomalyMethodMetadata | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const { run_id: runId, revision } = run;
+  const comparisonInputs = JSON.stringify([groupBy, draftConfirmed]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -301,8 +307,8 @@ function MethodComparison({ run }: { run: AnomalyRun }) {
         const { slots } = await api.pinAnomalyMethod(slot, runId, revision);
         setSlots(slots);
       } else {
-        const value = await api.compareAnomalyMethods(runId, revision, groupBy === "folder", groupBy.startsWith("metadata:") ? groupBy.slice("metadata:".length) : undefined);
-        setComparison({ revision, value });
+        const value = await api.compareAnomalyMethods(runId, revision, groupBy === "folder", groupBy.startsWith("metadata:") ? groupBy.slice("metadata:".length) : undefined, draftConfirmed);
+        setComparison({ revision, inputs: comparisonInputs, value });
       }
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "無法比較兩種偵測做法。");
@@ -311,7 +317,7 @@ function MethodComparison({ run }: { run: AnomalyRun }) {
     }
   }
 
-  const current = comparison?.revision === revision ? comparison.value : null;
+  const current = comparison?.revision === revision && comparison.inputs === comparisonInputs ? comparison.value : null;
   const stats = current?.stats;
   return <details className="anomaly-chart-card" data-testid="anomaly-method-comparison" onToggle={(event) => setOpened(event.currentTarget.open)}>
     <summary>做法比較（A／B）</summary>
@@ -357,16 +363,17 @@ function MethodComparison({ run }: { run: AnomalyRun }) {
   </details>;
 }
 
-export default function AnomalyScoreCharts({ run, filters, onQueueCandidates, onMarkSelection, disabled }: {
+export default function AnomalyScoreCharts({ run, filters, onQueueCandidates, onMarkSelection, disabled, draftConfirmed }: {
   run: AnomalyRun;
   filters: AnomalyObjectFilters;
   onQueueCandidates: (indices: number[]) => void;
   onMarkSelection: AnomalyMarkSelection;
   disabled: boolean;
+  draftConfirmed: Record<string, "good" | "bad" | "">;
 }) {
   return <>
     <ScoreScatter run={run} filters={filters} onQueueCandidates={onQueueCandidates} onMarkSelection={onMarkSelection} disabled={disabled} />
-    <MethodComparison run={run} />
-    <ThresholdCost run={run} />
+    <MethodComparison run={run} draftConfirmed={draftConfirmed} />
+    <ThresholdCost run={run} draftConfirmed={draftConfirmed} />
   </>;
 }

@@ -7,7 +7,10 @@ export const visualizeClassPalette = [
   "#e84393", "#fdcb6e", "#34495e", "#0984e3", "#6c5ce7", "#badc58", "#576574",
 ];
 
-export const visualizeAxisTitles = ["Component 1", "Component 2"] as const;
+export const visualizeAxisTitles = {
+  en: ["Component 1", "Component 2"],
+  "zh-Hant": ["投影分量 1", "投影分量 2"],
+} as const;
 export const visualizeSceneTitles = ["C1", "C2", "C3"] as const;
 
 // Explicit Python Plotly Turbo stops because the JavaScript name can use a fallback scale.
