@@ -1978,6 +1978,54 @@ export default function App() {
     return () => window.cancelAnimationFrame(frame);
   }, [activeTool]);
 
+  // Pin the callback to the batch and analysis that sent the image.
+  const nativeBatch = useRef<{ id: string; runId: string | null; complete: boolean } | null>(null);
+  useEffect(() => {
+    const host = window.parent;
+    if (host === window) return;
+    let active = true;
+    function rememberBatch(event: Event) {
+      nativeBatch.current = { id: (event as CustomEvent<string>).detail, runId: currentRunId, complete: false };
+    }
+    async function receiveReturn(event: MessageEvent) {
+      const data = event.data;
+      if (event.source !== host || !["null", "file://", window.location.origin].includes(event.origin)
+          || data?.type !== "NATIVEAPP_LABELING_RETURN" || typeof data.requestId !== "string") return;
+      const batch = nativeBatch.current;
+      if (!batch || batch.id !== data.handoffId) return;
+      const reply = (ok: boolean, error?: string) => host.postMessage({
+        type: "NATIVEAPP_LABELING_RETURN_RESULT", requestId: data.requestId, handoffId: batch.id, ok, error,
+      }, event.origin === "null" || event.origin === "file://" ? "*" : event.origin);
+      try {
+        if (!currentRunId || (batch.runId && currentRunId !== batch.runId)) {
+          throw new Error("請先在 LV 載入送標時的資料集，再返回這個批次。");
+        }
+        if (!batch.complete) {
+          const result = await api.applyLabelingReadback(batch.id, currentRunId);
+          batch.complete = result.complete;
+        }
+        const updated = await api.run(currentRunId);
+        if (!active || nativeBatch.current !== batch) {
+          reply(false, "LV 的分析已切換。請在原批次查看已儲存的標註。");
+          return;
+        }
+        setRun(updated);
+        setFeedbackRequest(value => value + 1);
+        setActiveTool("curation");
+        reply(true);
+      } catch (error) {
+        reply(false, error instanceof Error ? error.message : "無法套用此批次的標註。");
+      }
+    }
+    window.addEventListener("lv-labeling-sent", rememberBatch);
+    window.addEventListener("message", receiveReturn);
+    return () => {
+      active = false;
+      window.removeEventListener("lv-labeling-sent", rememberBatch);
+      window.removeEventListener("message", receiveReturn);
+    };
+  }, [currentRunId]);
+
   function retryWorker() {
     setWorkerStatus("connecting");
     setLoadingModels(true);

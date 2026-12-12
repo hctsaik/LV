@@ -1685,6 +1685,7 @@ async function requestLabelingHandoff<T extends { handoff_id: string }>(path: st
   const result = await request<T>(path, { method: "POST", body: JSON.stringify(input) });
   // The portal handles this existing command when LV is hosted inside it.
   if (window.top && window.top !== window) {
+    window.dispatchEvent(new CustomEvent("lv-labeling-sent", { detail: result.handoff_id }));
     window.top.postMessage({ source: "cim-platform", type: "OPEN_TOOL",
       payload: { toolId: "sheet-annotation", handoffId: result.handoff_id }, timestamp: new Date().toISOString() }, "*");
   }

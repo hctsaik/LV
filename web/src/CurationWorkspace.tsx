@@ -141,6 +141,7 @@ export default function CurationWorkspace({ onCountChange, currentRunId, onRunUp
   const feedbackTitle = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     if (!feedbackRequest) return;
+    setInboxStatus("loading");
     feedbackTitle.current?.focus();
     feedbackTitle.current?.scrollIntoView({ block: "start" });
   }, [feedbackRequest]);
