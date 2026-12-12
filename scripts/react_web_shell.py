@@ -171,6 +171,36 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _named_object_crop(crop_path: Path, image_path: Path, obj_index: int) -> Path:
+    """Materialize a verified readable export name under its content digest."""
+    try:
+        content = crop_path.read_bytes()
+        digest = hashlib.sha256(content).hexdigest()
+        if not re.fullmatch(r"[0-9a-f]{64}", crop_path.stem) or digest != crop_path.stem:
+            raise OSError("object crop changed")
+        name = legacy_object_crop_name(image_path, obj_index).replace("\\", "_")
+        folder = crop_path.parent / "named_exports" / digest
+        folder.mkdir(parents=True, exist_ok=True)
+        destination = folder / name
+        if destination.is_file() and _sha256_file(destination) == digest:
+            return destination
+        with tempfile.NamedTemporaryFile(dir=folder, prefix=".crop-", delete=False) as handle:
+            temporary = Path(handle.name)
+            try:
+                handle.write(content)
+                handle.flush()
+            except BaseException:
+                temporary.unlink(missing_ok=True)
+                raise
+        try:
+            os.replace(temporary, destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return destination
+    except (OSError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail="物件裁圖已遺失或變更，請重新分析。") from exc
+
+
 class ComparisonObjectPolicy(BaseModel):
     pad: float = Field(ge=0.0, le=0.5)
     target_res: Literal[168, 196, 224, 280, 336, 392, 448]
@@ -216,6 +246,11 @@ class VisualizeSampling(VisualizePredictionFolder):
 
 class VisualizeSampleExport(BaseModel):
     indices: list[int] = Field(min_length=1, max_length=200)
+
+
+class VisualizeHandoffPreview(BaseModel):
+    indices: list[int] = Field(min_length=1)
+    include_handled: bool = False
 
 
 class VisualizeReviewHandoff(VisualizePredictionMining):
@@ -492,10 +527,7 @@ class FalsePositiveSourceInput(BaseModel):
     source_folder_grant_id: str | None = Field(default=None, min_length=1, max_length=256)
 
 
-class CreateFalsePositiveCaseRequest(BaseModel):
-    source_name: str = Field(min_length=1, max_length=512)
-    source_kind: Literal["original", "screenshot"]
-    source_base64: str = Field(min_length=1, max_length=70_000_000)
+class CreateFalsePositiveCaseRequest(FalsePositiveSourceInput):
     title: str = Field(default="", max_length=240)
     description: str = Field(default="", max_length=10000)
     external_model_id: str = Field(default="", max_length=240)
@@ -503,11 +535,8 @@ class CreateFalsePositiveCaseRequest(BaseModel):
     raw_output: str = Field(default="", max_length=20000)
 
 
-class AddFalsePositiveSourceRequest(BaseModel):
+class AddFalsePositiveSourceRequest(FalsePositiveSourceInput):
     expected_revision: int = Field(ge=1)
-    source_name: str = Field(min_length=1, max_length=512)
-    source_kind: Literal["original", "screenshot"]
-    source_base64: str = Field(min_length=1, max_length=70_000_000)
 
 
 class RestoreFalsePositiveSourceRequest(BaseModel):
@@ -538,6 +567,7 @@ class AddFalsePositiveRegionRequest(BaseModel):
     roi: list[float] = Field(min_length=4, max_length=4)
     label: str = Field(default="", max_length=256)
     score: float | None = None
+    prediction_id: str = Field(default="", max_length=256)
 
 
 class ImportFalsePositivePredictionsRequest(BaseModel):
@@ -659,6 +689,12 @@ class InspectExternalCheckpointRequest(BaseModel):
     runtime_id: Literal["legacy-8.3.203", "modern-8.4.142"]
     trusted: bool = False
     head_path: Literal["one_to_many", "one_to_one"] | None = None
+
+
+class ImportExternalModelPathRequest(BaseModel):
+    folder: str = Field(min_length=1, max_length=4096)
+    filename: str = Field(min_length=1, max_length=256)
+    folder_grant_id: str | None = Field(default=None, max_length=256)
 
 
 class BindDetectorOutputRequest(BaseModel):
@@ -948,9 +984,10 @@ class CreateExternalModelTrialRequest(BaseModel):
 
 class RunFalsePositiveEvaluationRequest(BaseModel):
     expected_revision: int = Field(ge=1)
-    baseline_profile_id: str = Field(min_length=1, max_length=64)
+    model_source: Literal["library", "case"] = "library"
+    baseline_profile_id: str = Field(default="", max_length=64)
     baseline_profile_revision: int = Field(default=1, ge=1)
-    candidate_profile_id: str = Field(min_length=1, max_length=64)
+    candidate_profile_id: str = Field(default="", max_length=64)
     candidate_profile_revision: int = Field(default=1, ge=1)
     manifest: dict | None = None
     reference_dataset: ReferenceEvaluationSelection | None = None
@@ -959,6 +996,23 @@ class RunFalsePositiveEvaluationRequest(BaseModel):
     min_support: int = Field(default=10, ge=1, le=5000)
     max_miss_increase: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     min_fp_reduction: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+
+
+class SaveFalsePositiveEvaluationDefaults(BaseModel):
+    expected_revision: int = Field(ge=1)
+    baseline_profile_id: str = Field(min_length=1, max_length=64)
+    baseline_profile_revision: int = Field(ge=1)
+    candidate_profile_id: str = Field(min_length=1, max_length=64)
+    candidate_profile_revision: int = Field(ge=1)
+
+
+class SaveFalsePositiveCaseModel(BaseModel):
+    expected_revision: int = Field(ge=1)
+    role: Literal["baseline", "candidate"]
+    folder: str = Field(min_length=1, max_length=4096)
+    filename: str = Field(min_length=1, max_length=256)
+    folder_grant_id: str | None = Field(default=None, max_length=256)
+    config: dict
 
 
 class ExportFalsePositiveTrainingRequest(BaseModel):
@@ -1040,7 +1094,7 @@ class CoverageCompletenessRequest(BaseModel):
     bins: int = Field(default=3, ge=2, le=8)
     t_abs: int = Field(default=10, ge=1, le=1_000_000)
     d_star: float = Field(default=0.6, ge=0.0, le=1.0)
-    frequencies: list[CoverageCompletenessFrequency] = Field(default_factory=list, max_length=4096)
+    frequencies: list[CoverageCompletenessFrequency] = Field(default_factory=list)
 
 
 class CoverageCompletenessCandidateRequest(BaseModel):
@@ -1559,6 +1613,8 @@ def create_app(
     app.state.text_vectors = {}
     app.state.block_cache = {}
     app.state.comparison_jobs = {}
+    app.state.comparison_tuning_cache = {}
+    app.state.comparison_tuning_lock = threading.Lock()
     app.state.comparison_runs = {}
     app.state.comparison_projections = {}
     app.state.comparison_block_layouts = {}
@@ -1773,12 +1829,23 @@ def create_app(
         rows = [public_case(model_trial.case_with_legacy_runs(case)) for case in cases]
         return {"items": rows, "total": len(rows)}
 
+    @app.post("/api/v1/fp-cases/source-matches")
+    def matching_fp_sources(request: FalsePositiveSourceInput) -> dict:
+        try:
+            image, _ = read_fp_image(request)
+            digest = hashlib.sha256(image).hexdigest()
+            with app.state.fp_case_lock:
+                cases = app.state.fp_case_store.list()
+            return {"items": [{"id": case["id"], "title": case["title"]} for case in cases
+                              if any(source.get("sha256") == digest for source in case.get("sources", []))]}
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.post("/api/v1/fp-cases", status_code=201)
     def create_fp_case(request: CreateFalsePositiveCaseRequest) -> dict:
         try:
-            source = app.state.fp_case_store.ingest(
-                decode_fp_image(request.source_base64), request.source_name, request.source_kind,
-            )
+            image, name = read_fp_image(request)
+            source = app.state.fp_case_store.ingest(image, name, request.source_kind)
             with app.state.fp_case_lock:
                 case = app.state.fp_case_store.create(
                     source,
@@ -1875,9 +1942,8 @@ def create_app(
             case = get_fp_case(case_id)
             check_fp_revision(case, request.expected_revision)
             try:
-                source = app.state.fp_case_store.ingest(
-                    decode_fp_image(request.source_base64), request.source_name, request.source_kind,
-                )
+                image, name = read_fp_image(request)
+                source = app.state.fp_case_store.ingest(image, name, request.source_kind)
                 app.state.fp_case_store.add_source(case, source)
             except HTTPException:
                 raise
@@ -1925,7 +1991,7 @@ def create_app(
             check_fp_revision(case, request.expected_revision)
             try:
                 item = app.state.fp_case_store.add_region(
-                    case, request.source_id, request.roi, request.label, request.score,
+                    case, request.source_id, request.roi, request.label, request.score, request.prediction_id,
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1980,6 +2046,35 @@ def create_app(
                 raise _folder_permission_error(403, "FOLDER_GRANT_MISMATCH", "請重新選擇對照資料夾。")
             folders[folder_key] = _resolve_nativeapp_folder_list([value], [grant_id])[0] if value else ""
         return folders
+
+    def legacy_comparison_folders(payload, incoming):
+        from types import SimpleNamespace
+
+        values = {}
+        managed = bool(os.environ.get("NATIVEAPP_APP_ID", "").strip())
+        for category in ("normal", "defect"):
+            key = f"{category}_folder"
+            old = payload.get(key, "")
+            if old and managed:
+                if not incoming.get(key) or not incoming.get(f"{key}_grant_id"):
+                    raise ValueError(f"請重新選擇{category}對照資料夾。")
+                values[key] = incoming[key]
+                values[f"{key}_grant_id"] = incoming[f"{key}_grant_id"]
+            else:
+                values[key] = old
+                values[f"{key}_grant_id"] = None
+        resolved = comparison_folders(SimpleNamespace(**values))
+        for category in ("normal", "defect"):
+            key = f"{category}_folder"
+            if payload.get(key) and Path(resolved[key]).resolve() != Path(payload[key]).expanduser().resolve():
+                raise ValueError("選取的對照資料夾與舊工作來源不同，請選擇原資料夾。")
+        return resolved
+
+    app.state.legacy_comparison_folders = legacy_comparison_folders
+    app.state.legacy_prepare_evaluation = lambda case_id, body: case_evaluation.prepare_case_evaluation(
+        app.state.fp_case_store, app.state.external_model_registry, app.state.reference_dataset_registry,
+        case_id, RunFalsePositiveEvaluationRequest.model_validate(body),
+    )
 
     def case_comparison_job_view(job):
         response = {key: job[key] for key in ("id", "state", "progress", "stage")}
@@ -2353,6 +2448,57 @@ def create_app(
         asset = await stage_external_model_asset(filename, request, registry.assets, lambda staged: registry.ingest_file(staged, filename))
         return {key: asset[key] for key in ("sha256", "name", "format", "size", "created_at")}
 
+    @app.post("/api/v1/external-model-assets/from-folder", status_code=201)
+    def import_external_model_from_folder(request: ImportExternalModelPathRequest) -> dict:
+        import shutil
+        import tempfile
+
+        if Path(request.filename).name != request.filename or request.filename in {".", ".."}:
+            raise HTTPException(status_code=422, detail="請輸入所選資料夾中的模型檔名。")
+        folder = Path(_resolve_nativeapp_folder_list([request.folder], [request.folder_grant_id])[0]).resolve(strict=True)
+        source = folder / request.filename
+        registry = app.state.external_model_registry
+        try:
+            if source.is_symlink() or not source.is_file():
+                raise ValueError("找不到所選資料夾中的模型檔案。")
+            before = source.stat()
+            if not 0 < before.st_size <= MAX_MODEL_BYTES:
+                raise ValueError("模型檔案大小超出支援範圍。")
+            fd, name = tempfile.mkstemp(prefix=".import-", suffix=".tmp", dir=registry.assets)
+            try:
+                with os.fdopen(fd, "wb") as target, source.open("rb") as model:
+                    shutil.copyfileobj(model, target, length=1024 * 1024)
+                after = source.stat()
+                if (before.st_size, before.st_mtime_ns, before.st_ino) != (after.st_size, after.st_mtime_ns, after.st_ino):
+                    raise ValueError("匯入期間模型檔案已變更，請重試。")
+                asset = registry.ingest_file(name, request.filename)
+            finally:
+                Path(name).unlink(missing_ok=True)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {key: asset[key] for key in ("sha256", "name", "format", "size", "created_at")}
+
+    @app.post("/api/v1/external-model-assets/{sha256}/inspect-onnx")
+    def inspect_external_onnx(sha256: str, profile_id: str | None = None, revision: int | None = None) -> dict:
+        from fp_external_runtime import _session
+
+        registry = app.state.external_model_registry
+        try:
+            profile = registry.get(profile_id, revision) if profile_id else None
+            asset = profile["asset"] if profile else registry.asset(sha256)
+            if asset["sha256"] != sha256:
+                raise ValueError("模型版本與所選權重不符。")
+            if asset["format"] != "onnx":
+                raise ValueError("請選擇 ONNX 模型。")
+            model_path = registry.runtime_config(profile_id, revision)["model_path"] if profile_id else registry.asset_path(sha256)
+            session, _, version = _session(str(model_path), sha256)
+            def ports(values):
+                return [{"name": value.name, "shape": value.shape, "type": value.type} for value in values]
+            return {"sha256": sha256, "runtime_version": version,
+                    "inputs": ports(session.get_inputs()), "outputs": ports(session.get_outputs())}
+        except (ValueError, OSError, RuntimeError, ImportError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.get("/api/v1/external-model-assets/reattach")
     def external_model_attachment_status(profile_id: str, revision: Annotated[int, Query(ge=1)]) -> dict:
         try:
@@ -2521,6 +2667,8 @@ def create_app(
             "config": safe_config,
             "parity": parity,
         })
+        from fp_external_runtime import compare_imported_records
+        run["reported_comparisons"] = compare_imported_records(case_snapshot, source_snapshot, run)
         if request.reference is not None:
             run["historical_reference"] = copy.deepcopy(request.reference)
         evidence_id = "e_" + uuid.uuid4().hex[:12]
@@ -2584,6 +2732,8 @@ def create_app(
         )
         app.state.detector_job_manager = manager
         return manager
+
+    app.state.detector_manager_factory = detector_manager
 
     trial_path = "/api/v1/external-model-profiles/{profile_id}/trials"
 
@@ -2856,6 +3006,53 @@ def create_app(
         if experiment_result(store, job)["experiment"]["id"] != experiment_id:
             raise HTTPException(status_code=409, detail="已保存的實驗與工作紀錄不符。")
         return read_fp_experiment_artifact(store, job, artifact_name)
+
+    @app.get(experiments_path + "/{experiment_id}/legacy-variants/{variant_index}/{view}.png")
+    def get_fp_legacy_experiment_image(case_id: str, experiment_id: str, variant_index: int, view: str) -> Response:
+        if view not in {"model-input", "overlay"}:
+            raise HTTPException(status_code=404, detail="找不到歷史實驗影像。")
+        case = get_fp_case(case_id)
+        report = next((row for row in case.get("experiments", []) if row.get("id") == experiment_id), None)
+        variants = report.get("variants", []) if report else []
+        if not 0 <= variant_index < len(variants):
+            raise HTTPException(status_code=404, detail="找不到歷史實驗影像。")
+        run = variants[variant_index].get("run") or {}
+        run_id = run.get("id", "")
+        if not re.fullmatch(r"run_[a-f0-9]{16}", run_id) or Path(str(run.get("artifact_dir", ""))).name != run_id:
+            raise HTTPException(status_code=404, detail="找不到歷史實驗影像。")
+        filename = "model_input.png" if view == "model-input" else "source.png"
+        if job_id := report.get("legacy_job_id"):
+            store = detector_manager().store
+            try:
+                job = store.get(job_id)
+                if job["task"] != "experiment" or job.get("context", {}).get("case_id") != case_id:
+                    raise ValueError("工作與案件不符")
+                relative = f"{run_id}/{filename}"
+                manifest = next(row for row in job["artifacts"] if row["path"] == relative)
+                case_root = store.artifact_dir(job_id).resolve()
+                path = (case_root / relative).resolve()
+                if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != manifest["sha256"]:
+                    raise ValueError("影像指紋不符")
+            except (KeyError, OSError, StopIteration, ValueError) as exc:
+                raise HTTPException(status_code=409, detail="歷史實驗影像缺失或內容已變更。") from exc
+        else:
+            case_root = (app.state.fp_case_store.root / "external" / case_id).resolve()
+            path = (case_root / run_id / filename).resolve()
+        if not path.is_relative_to(case_root) or not path.is_file():
+            raise HTTPException(status_code=404, detail="歷史實驗影像不存在。")
+        image = safe_open_image(path)
+        if image is None:
+            raise HTTPException(status_code=404, detail="歷史實驗影像無法讀取。")
+        if view == "overlay":
+            draw = ImageDraw.Draw(image)
+            width, height = image.size
+            for detection in run.get("prediction", {}).get("detections", []):
+                box = detection.get("box", [])
+                if len(box) == 4:
+                    draw.rectangle([box[0] * width, box[1] * height, box[2] * width, box[3] * height], outline="red", width=max(2, width // 200))
+        output = BytesIO()
+        image.save(output, format="PNG")
+        return Response(output.getvalue(), media_type="image/png", headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
     def detector_job_result(store, job, *, verify_all=False):
         try:
@@ -3130,6 +3327,82 @@ def create_app(
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             return detector_assessment(save_fp_case(case), result)
 
+    def saved_attribution(case_id: str, attribution_id: str) -> tuple[dict, dict]:
+        case = get_fp_case(case_id)
+        saved = next((row for row in case.get("attributions", []) if row.get("id") == attribution_id), None)
+        if not saved or not saved.get("evidence_id"):
+            raise HTTPException(status_code=404, detail="找不到已保存的歸因證據。")
+        return case, saved
+
+    def legacy_attribution_variants(saved: dict) -> dict[str, Path]:
+        root = app.state.fp_case_store.root.resolve()
+        relative = saved.get("artifact_relative")
+        if not isinstance(relative, str) or not relative:
+            raise HTTPException(status_code=404, detail="舊版歸因未保存資產位置。")
+        directory = (root / relative).resolve()
+        if directory == root or not directory.is_relative_to(root):
+            raise HTTPException(status_code=409, detail="舊版歸因資產位置無效。")
+        variants = {}
+        for row in saved.get("faithfulness", {}).get("rows", []):
+            name, digest = row.get("modified_image"), row.get("modified_sha256")
+            if not isinstance(name, str) or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                continue
+            normalized = name.replace("\\", "/")
+            filename = normalized.rsplit("/", 1)[-1]
+            if not re.fullmatch(r"variant_\d{3,5}\.png", filename):
+                continue
+            path = (directory / "perturbations" / filename).resolve()
+            if path.is_relative_to(directory):
+                variants[digest] = path
+        return variants
+
+    @app.get("/api/v1/fp-cases/{case_id}/attributions/{attribution_id}/assessment")
+    def get_saved_attribution_assessment(case_id: str, attribution_id: str) -> dict:
+        with app.state.fp_case_lock:
+            case, saved = saved_attribution(case_id, attribution_id)
+            variants = legacy_attribution_variants(saved)
+            return {**detector_assessment(case, saved), "available_variants": sorted(variants)}
+
+    @app.get("/api/v1/fp-cases/{case_id}/attributions/{attribution_id}/variants/{digest}")
+    def get_saved_attribution_variant(case_id: str, attribution_id: str, digest: str) -> Response:
+        with app.state.fp_case_lock:
+            _, saved = saved_attribution(case_id, attribution_id)
+            path = legacy_attribution_variants(saved).get(digest)
+            try:
+                if path is None or hashlib.sha256(data := path.read_bytes()).hexdigest() != digest:
+                    raise OSError("modified image identity mismatch")
+            except OSError as exc:
+                raise HTTPException(status_code=409, detail="修改圖遺失或內容已變更。") from exc
+            return Response(data, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+    @app.patch("/api/v1/fp-cases/{case_id}/attributions/{attribution_id}/assessment/question")
+    def set_saved_attribution_question(case_id: str, attribution_id: str, request: SetDetectorQuestionRequest) -> dict:
+        with app.state.fp_case_lock:
+            case, saved = saved_attribution(case_id, attribution_id)
+            check_fp_revision(case, request.expected_revision)
+            if case.get("explanation_question", {}).get("type", "class_score") != request.question:
+                case["explanation_question"] = {"type": request.question}
+                case = save_fp_case(case)
+            return detector_assessment(case, saved)
+
+    @app.post("/api/v1/fp-cases/{case_id}/attributions/{attribution_id}/assessment/preservation", status_code=201)
+    def review_saved_attribution(case_id: str, attribution_id: str, request: ReviewDetectorPerturbationsRequest) -> dict:
+        if not request.checked:
+            raise HTTPException(status_code=422, detail="請先核對全部修改圖再保存確認。")
+        with app.state.fp_case_lock:
+            case, saved = saved_attribution(case_id, attribution_id)
+            check_fp_revision(case, request.expected_revision)
+            hashes = set(variant_hashes(saved))
+            paths = legacy_attribution_variants(saved)
+            try:
+                if not hashes or hashes != set(paths) or any(_sha256_file(paths[sha]) != sha for sha in hashes):
+                    raise ValueError("修改圖不完整或內容已變更。")
+                record_preservation_review(case, attribution_id, verdict=request.verdict,
+                                           reviewer=request.reviewer, reason=request.reason)
+            except (OSError, ValueError) as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            return detector_assessment(save_fp_case(case), saved)
+
     @app.post(detector_path + "/jobs/{job_id}/comparison-region")
     def prepare_detector_comparison_region(case_id: str, item_id: str, job_id: str,
                                            request: ChooseDetectorComparisonRegionRequest) -> dict:
@@ -3228,7 +3501,7 @@ def create_app(
         with app.state.fp_case_lock:
             case = get_fp_case(case_id)
             try:
-                job = detector_batch.retry(manager, job, case)
+                job = detector_batch.retry(manager, job, case, app.state.external_model_registry)
             except ValueError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
         return detector_batch_view(case, manager.store, job)
@@ -3251,6 +3524,51 @@ def create_app(
             saved = save_fp_case(case) if len(case["evidence"]) != before else public_case(case)
         store.mark_published(batch_id, case_id=case_id, evidence_id=evidence_id)
         return {"case_revision": saved["revision"], "evidence_id": evidence_id, "case": saved}
+
+    @app.put("/api/v1/fp-cases/{case_id}/evaluation-case-model")
+    def save_fp_evaluation_case_model(case_id: str, request: SaveFalsePositiveCaseModel) -> dict:
+        from fp_external_runtime import config_checked, _session
+
+        if Path(request.filename).name != request.filename or Path(request.filename).suffix.lower() != ".onnx":
+            raise HTTPException(status_code=422, detail="請填入所選資料夾中的 ONNX 模型檔名。")
+        try:
+            folder = Path(_resolve_nativeapp_folder_list([request.folder], [request.folder_grant_id])[0]).resolve(strict=True)
+            source = folder / request.filename
+            if source.is_symlink() or not source.is_file() or not 0 < source.stat().st_size <= MAX_MODEL_BYTES:
+                raise ValueError("無法讀取此 ONNX 模型，或檔案超過支援大小。")
+            if "model_path" in request.config:
+                raise ValueError("模型設定請勿包含路徑，請使用模型資料夾與檔名欄位。")
+            config = config_checked({**request.config, "model_path": str(source)})
+            digest = case_evaluation._model_sha(source)
+            _session(str(source), digest)
+        except (OSError, ValueError, ImportError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        with app.state.fp_case_lock:
+            case = get_fp_case(case_id)
+            check_fp_revision(case, request.expected_revision)
+            case.setdefault("runtime_profiles", {})[request.role] = config
+            case.pop("evaluation_profile_defaults", None)
+            return save_fp_case(case)
+
+    @app.put("/api/v1/fp-cases/{case_id}/evaluation-defaults")
+    def save_fp_evaluation_defaults(case_id: str, request: SaveFalsePositiveEvaluationDefaults) -> dict:
+        registry = app.state.external_model_registry
+        try:
+            configs = {
+                "baseline": registry.runtime_config(request.baseline_profile_id, request.baseline_profile_revision),
+                "candidate": registry.runtime_config(request.candidate_profile_id, request.candidate_profile_revision),
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        with app.state.fp_case_lock:
+            case = get_fp_case(case_id)
+            check_fp_revision(case, request.expected_revision)
+            case.setdefault("runtime_profiles", {}).update(configs)
+            case["evaluation_profile_defaults"] = {
+                "baseline": {"id": request.baseline_profile_id, "revision": request.baseline_profile_revision},
+                "candidate": {"id": request.candidate_profile_id, "revision": request.candidate_profile_revision},
+            }
+            return save_fp_case(case)
 
     @app.post("/api/v1/fp-cases/{case_id}/evaluations", status_code=201)
     def evaluate_fp_case_models(
@@ -3440,7 +3758,9 @@ def create_app(
                     row
                     for row in case.get("training_exports", [])
                     if row.get("id") == export_id
-                    and row.get("zip_file") == export_id + ".zip"
+                    and (row.get("zip_file") == export_id + ".zip"
+                         or (isinstance(row.get("zip_path"), str)
+                             and row["zip_path"].replace("\\", "/").rsplit("/", 1)[-1] == export_id + ".zip"))
                 ),
                 None,
             )
@@ -3450,7 +3770,9 @@ def create_app(
             export_root = (training_root / case_id).resolve()
             if not export_root.is_relative_to(training_root):
                 raise HTTPException(status_code=409, detail="案件訓練交接位置無效")
-            archive_path = (export_root / record["zip_file"]).resolve()
+            # Legacy records stored an absolute path. Resolve the known filename
+            # under the current case directory, including after workspace restore.
+            archive_path = (export_root / (export_id + ".zip")).resolve()
             if not archive_path.is_relative_to(export_root) or not archive_path.is_file():
                 raise HTTPException(status_code=404, detail="訓練交接 ZIP 不存在")
             payload = archive_path.read_bytes()
@@ -6577,9 +6899,10 @@ def create_app(
 
                 roots = [Path(folder) for folder in job.request.folders]
                 detector_records, _ = discover_detector_images(roots)
+                class_sources: list[Path] = []
                 try:
                     summary_class_names = list(job.request.class_names) or _detector_class_names(
-                        roots, job.request.class_names, coverage_discovery=True,
+                        roots, job.request.class_names, coverage_discovery=True, class_sources=class_sources,
                     )
                 except VisualizationInputError:
                     summary_class_names = list(job.request.class_names)
@@ -6601,6 +6924,9 @@ def create_app(
                     "image_count": len(image_result["records"]),
                     "object_count": len(summary_objects),
                     "class_count": len(summary_labels),
+                    "class_source": ("手動指定" if job.request.class_names else
+                                     "、".join(dict.fromkeys(f"{path.parent.name}/{path.name}" for path in class_sources))
+                                     or "未找到 classes.txt 或 data.yaml"),
                     "classes": summary_rows,
                     "missing_classes": [row["label"] for row in summary_rows if row["count"] == 0],
                     "imbalance_ratio": (float(max(observed) / min(observed)) if observed else None),
@@ -7654,9 +7980,11 @@ def create_app(
         return {index: Path(folder).expanduser().resolve() for index, folder in zip(folder_indices, folders, strict=True)}
 
     def coverage_ranked_source_path(candidates: dict, index: int, roots: dict[int, Path]) -> Path:
-        path = Path(candidates["image_paths"][index]).resolve(strict=True)
-        if not path.is_file() or not path.is_relative_to(roots[candidates["folder_indices"][index]]):
+        path = Path(candidates["image_paths"][index]).resolve(strict=False)
+        if not path.is_relative_to(roots[candidates["folder_indices"][index]]):
             raise ValueError("source is outside its selected folder")
+        if not candidates.get("_object_crop_paths") and not path.is_file():
+            raise ValueError("source is unavailable")
         return path
 
     @app.post("/api/v1/coverage/runs/{run_id}/candidates/worklist.csv")
@@ -7702,21 +8030,31 @@ def create_app(
                     path = coverage_ranked_source_path(candidates, index, roots)
                     staging = Path(directory) / str(index)
                     staging.mkdir()
-                    staged_source = staging / path.name
-                    shutil.copyfile(path, staged_source)
-                    digest = _sha256_file(staged_source)
-                    if digest != candidates["image_hashes"][index]:
-                        raise ValueError("source content changed since candidate projection")
-                    if candidates["unit"] == "object":
-                        image = safe_open_image(staged_source)
-                        crop = legacy_object_crop_jpeg(image, record["bbox"], pad) if image is not None else None
-                        if crop is None:
-                            raise ValueError("object crop could not be read")
-                        crop_directory = staging / "crop"
-                        crop_directory.mkdir()
-                        staged_source = crop_directory / legacy_object_crop_name(path, record["obj_index"])
-                        staged_source.write_bytes(crop)
+                    crop_paths = candidates.get("_object_crop_paths")
+                    if candidates["unit"] == "object" and crop_paths:
+                        crop_path = Path(crop_paths[index])
+                        crop = crop_path.read_bytes()
                         digest = hashlib.sha256(crop).hexdigest()
+                        if digest != crop_path.stem:
+                            raise ValueError("object crop changed")
+                        staged_source = staging / legacy_object_crop_name(path, record["obj_index"])
+                        staged_source.write_bytes(crop)
+                    else:
+                        staged_source = staging / path.name
+                        shutil.copyfile(path, staged_source)
+                        digest = _sha256_file(staged_source)
+                        if digest != candidates["image_hashes"][index]:
+                            raise ValueError("source content changed since candidate projection")
+                        if candidates["unit"] == "object":
+                            image = safe_open_image(staged_source)
+                            crop = legacy_object_crop_jpeg(image, record["bbox"], pad) if image is not None else None
+                            if crop is None:
+                                raise ValueError("object crop could not be read")
+                            crop_directory = staging / "crop"
+                            crop_directory.mkdir()
+                            staged_source = crop_directory / legacy_object_crop_name(path, record["obj_index"])
+                            staged_source.write_bytes(crop)
+                            digest = hashlib.sha256(crop).hexdigest()
                     records[index] = {"path": str(staged_source), "split": record.get("split", "")}
                     hashes[index] = digest
                     manifest[str(staged_source.resolve())] = {"sha256": digest}
@@ -7866,6 +8204,8 @@ def create_app(
                 ),
                 model_loader=loader,
                 object_model_loader=object_loader,
+                tuning_cache=app.state.comparison_tuning_cache,
+                tuning_lock=app.state.comparison_tuning_lock,
                 progress=update_progress,
                 cancelled=job.cancel_event.is_set,
             )
@@ -9279,8 +9619,15 @@ def create_app(
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
-    def diagnostic_head_summary(head_entry: dict, *, reused: bool) -> dict:
-        diagnostics = dict(head_entry["head"].get("explain_diagnostics") or {})
+    def diagnostic_head_summary(head_entry: dict, context: dict, *, reused: bool) -> dict:
+        from dino_head import predict_head
+
+        head = head_entry["head"]
+        diagnostics = dict(head.get("explain_diagnostics") or {})
+        index = int(context["record_index"])
+        vectors = np.asarray(head_entry["embeddings"], dtype=np.float32)
+        predicted, confidence, _ = predict_head(head, vectors[index:index + 1])
+        source_id = f"{context.get('source_sha256')}:{context.get('object_index') if context.get('object_index') is not None else ''}"
         return {
             "status": "ready",
             "resolution": head_entry["resolution"],
@@ -9292,6 +9639,17 @@ def create_app(
             "embedding_dim": int(head_entry["embeddings"].shape[1]),
             "oof_available": bool(diagnostics.get("available")),
             "oof_balanced_accuracy": diagnostics.get("balanced_accuracy"),
+            "oof_macro_f1": diagnostics.get("macro_f1"),
+            "oof_samples": diagnostics.get("n_samples"),
+            "oof_folds": diagnostics.get("n_splits"),
+            "oof_reason": diagnostics.get("reason"),
+            "oof_limitations": diagnostics.get("limitations"),
+            "oof_per_class": diagnostics.get("per_class", {}),
+            "sample_oof": diagnostics.get("samples", {}).get(source_id),
+            "predicted_class": str(predicted[0]),
+            "predicted_probability": float(confidence[0]),
+            "actual_class": context.get("label", ""),
+            "probability_calibrated": head.get("temperature") is not None,
             "reused": reused,
         }
 
@@ -9318,7 +9676,7 @@ def create_app(
             head_entry = app.state.diagnostic_heads.get(key)
         if head_entry is None:
             return {"status": "not_ready", "resolution": resolution, "reason": "No matching exact-resolution head has been prepared."}
-        return diagnostic_head_summary(head_entry, reused=True)
+        return diagnostic_head_summary(head_entry, context, reused=True)
 
     @app.get("/api/v1/diagnostic-references/{context_id}/heads/{resolution}")
     def get_diagnostic_head_status(
@@ -9375,7 +9733,7 @@ def create_app(
                 "request_id": uuid.uuid4().hex,
             })
         if existing is not None:
-            return diagnostic_head_summary(existing, reused=True)
+            return diagnostic_head_summary(existing, context, reused=True)
         if len(records) < 2 or len(paths) != len(records) or len({str(item.get("label") or "") for item in records}) < 2:
             raise HTTPException(status_code=422, detail={
                 "code": "DIAGNOSTIC_HEAD_DATA_INSUFFICIENT",
@@ -9520,7 +9878,7 @@ def create_app(
                     "request_id": uuid.uuid4().hex,
                 })
             stored = app.state.diagnostic_heads.setdefault(key, entry)
-        return diagnostic_head_summary(stored, reused=stored is not entry)
+        return diagnostic_head_summary(stored, context, reused=stored is not entry)
 
     @app.post("/api/v1/diagnostic-references/{context_id}/explanations")
     def create_diagnostic_explanation(
@@ -9813,7 +10171,7 @@ def create_app(
         })
 
     def public_curation_item(item: dict) -> dict:
-        return {key: value for key, value in item.items() if key not in {"path", "image_path"}}
+        return {key: value for key, value in item.items() if key not in {"path", "image_path", "crop_path"}}
 
     def curation_snapshot(source: str = "all", *, original_images: bool = False) -> list[dict]:
         try:
@@ -9847,17 +10205,27 @@ def create_app(
             }
         return result
 
+    def run_curation_item_id(run: dict, index: int) -> str:
+        record = run["records"][index]
+        item = {
+            "path": run["image_paths"][index],
+            "level": run.get("unit", "image"),
+            "obj_index": record.get("obj_index"),
+        }
+        crop_paths = run.get("_object_crop_paths") if item["level"] == "object" else None
+        if crop_paths:
+            hashes = run.get("_source_sha256") or run.get("image_hashes") or []
+            item.update(crop_path=crop_paths[index], sha256=hashes[index],
+                        bbox=record.get("bbox"), label=str(record.get("label", "")))
+        return curation_item_id(item)
+
     @app.get("/api/v1/runs/{run_id}/images/{index}/details")
     def get_run_image_details(run_id: str, index: int) -> dict:
         with app.state.lock:
             run = app.state.runs.get(run_id)
             if run is None or not 0 <= index < len(run["records"]):
                 raise HTTPException(status_code=404, detail="Image not found")
-            curation_id = curation_item_id({
-                "path": run["image_paths"][index],
-                "level": run.get("unit", "image"),
-                "obj_index": run["records"][index].get("obj_index"),
-            })
+            curation_id = run_curation_item_id(run, index)
             entries = run.get("_record_manifests", [])
             entry = entries[index] if index < len(entries) else None
         items = curation_snapshot()
@@ -9877,11 +10245,7 @@ def create_app(
             if any(not 0 <= index < len(run["records"]) for index in payload.indices):
                 raise HTTPException(status_code=404, detail="Image not found")
             curation_ids = {
-                index: curation_item_id({
-                    "path": run["image_paths"][index],
-                    "level": run.get("unit", "image"),
-                    "obj_index": run["records"][index].get("obj_index"),
-                })
+                index: run_curation_item_id(run, index)
                 for index in payload.indices
             }
         existing_ids = {item["id"] for item in curation_snapshot()}
@@ -9902,24 +10266,13 @@ def create_app(
         run = app.state.runs[run_id]
         if run.get("unit") != "object":
             return {}
-        pad = float((run.get("object_policy") or {}).get("pad", 0.12))
-        items = {}
-        previous = None
-        image = None
-        for index in indices:
-            record = records[index]
-            if not record.get("bbox") or record.get("obj_index") is None:
-                continue
-            path = Path(paths[index])
-            if path != previous:
-                image, previous = safe_open_image(path), path
-            crop = legacy_object_crop_jpeg(image, record["bbox"], pad)
-            if crop is not None:
-                items[index] = {
-                    **record, "sha256": hashlib.sha256(crop).hexdigest(),
-                    "filename": legacy_object_crop_name(path, record["obj_index"]),
-                }
-        return items
+        from react_visualize_review import HandoffSourceError, handoff_media
+
+        try:
+            return {index: {**record, "sha256": digest}
+                    for index, record, digest, _ in handoff_media(run, indices, use_crops=True)}
+        except HandoffSourceError as exc:
+            raise HTTPException(status_code=409, detail="物件裁圖已遺失或變更，請重新分析。") from exc
 
     @app.get("/api/v1/curation/journal")
     def get_curation_journal() -> dict:
@@ -9950,12 +10303,13 @@ def create_app(
             indices = list(dict.fromkeys(request.indices))
             if any(index < 0 or index >= len(records) for index in indices):
                 raise HTTPException(status_code=422, detail="選取範圍包含不屬於本次分析的資料。")
-            for index in indices:
-                try:
-                    if _sha256_file(Path(paths[index])) != hashes[index]:
-                        raise HTTPException(status_code=409, detail="來源影像已更新，請重新分析後再記錄。")
-                except OSError as exc:
-                    raise HTTPException(status_code=409, detail="找不到所選的來源影像。") from exc
+            if app.state.runs[run_id].get("unit") != "object":
+                for index in indices:
+                    try:
+                        if _sha256_file(Path(paths[index])) != hashes[index]:
+                            raise HTTPException(status_code=409, detail="來源影像已更新，請重新分析後再記錄。")
+                    except OSError as exc:
+                        raise HTTPException(status_code=409, detail="找不到所選的來源影像。") from exc
             crops = object_journal_items(run_id, records, paths, indices)
             return append_entry([
                 crops.get(index, {**records[index], "sha256": hashes[index]}) for index in indices
@@ -9975,11 +10329,14 @@ def create_app(
                 crops = object_journal_items(run_id, records, paths, range(len(records)))
             indices = []
             for index in reselect_indices(entry, records, hashes, {i: item["sha256"] for i, item in crops.items()}):
-                try:
-                    if _sha256_file(Path(paths[index])) == hashes[index]:
-                        indices.append(index)
-                except OSError:
-                    continue
+                if index in crops:
+                    indices.append(index)
+                else:
+                    try:
+                        if _sha256_file(Path(paths[index])) == hashes[index]:
+                            indices.append(index)
+                    except OSError:
+                        continue
             return {"indices": indices, "recorded": entry["n"]}
 
     def curation_handoff_plan(item_ids: list[str], include_handled: bool, staging: Path | None = None) -> dict:
@@ -10006,23 +10363,38 @@ def create_app(
             item = by_id[item_id]
             raw_path = item.get("image_path") if item.get("level") == "object" else item.get("path")
             try:
-                source = Path(raw_path or "").expanduser().resolve(strict=True)
-                if not source.is_file():
-                    raise OSError("source is not a file")
+                source = Path(raw_path or "").expanduser().resolve(strict=False)
                 path = source
-                digest = _sha256_file(source)
-                if item.get("level") == "object" and item.get("bbox") and item.get("obj_index") is not None:
-                    if item.get("sha256") and item["sha256"] != digest:
-                        raise ValueError("source changed since curation")
-                    cropped = legacy_object_crop_jpeg(safe_open_image(source), item["bbox"], float(item.get("crop_pad", 0.12)))
-                    if cropped is None or _sha256_file(source) != digest:
-                        raise ValueError("object crop is unavailable")
+                if item.get("level") == "object" and item.get("crop_path"):
+                    crop_path = Path(item["crop_path"]).resolve(strict=True)
+                    cropped = crop_path.read_bytes()
                     digest = hashlib.sha256(cropped).hexdigest()
+                    if digest != crop_path.stem:
+                        raise ValueError("object crop changed")
+                    path = crop_path
                     if staging is not None:
                         folder = staging / str(len(records))
                         folder.mkdir()
                         path = folder / legacy_object_crop_name(source, item["obj_index"])
                         path.write_bytes(cropped)
+                else:
+                    source = source.resolve(strict=True)
+                    if not source.is_file():
+                        raise OSError("source is not a file")
+                    path = source
+                    digest = _sha256_file(source)
+                    if item.get("level") == "object" and item.get("bbox") and item.get("obj_index") is not None:
+                        if item.get("sha256") and item["sha256"] != digest:
+                            raise ValueError("source changed since curation")
+                        cropped = legacy_object_crop_jpeg(safe_open_image(source), item["bbox"], float(item.get("crop_pad", 0.12)))
+                        if cropped is None or _sha256_file(source) != digest:
+                            raise ValueError("object crop is unavailable")
+                        digest = hashlib.sha256(cropped).hexdigest()
+                        if staging is not None:
+                            folder = staging / str(len(records))
+                            folder.mkdir()
+                            path = folder / legacy_object_crop_name(source, item["obj_index"])
+                            path.write_bytes(cropped)
             except (OSError, RuntimeError, ValueError, TypeError):
                 unavailable += 1
                 continue
@@ -10477,28 +10849,18 @@ def create_app(
                 })
 
             if run.get("unit") == "object":
-                # Streamlit sent each cropped object as a Q88 JPEG. Match that
-                # artifact so full-image answers cannot relabel individual boxes.
-                pad = float((run.get("object_policy") or {}).get("pad", 0.12))
+                from react_visualize_review import HandoffSourceError, handoff_media
+
                 readback_records = []
                 crop_shas: set[str] = set()
-                previous_path = None
-                image = None
-                for index, record in enumerate(public_records):
-                    source = Path(paths[index])
-                    if source != previous_path:
-                        image, previous_path = safe_open_image(source), source
-                    bbox = record.get("bbox")
-                    obj_index = record.get("obj_index")
-                    crop = legacy_object_crop_jpeg(image, bbox, pad) if bbox and obj_index is not None else None
-                    digest = hashlib.sha256(crop).hexdigest() if crop else None
-                    if digest:
+                try:
+                    for index, record, digest, _ in handoff_media(run, range(len(public_records)), use_crops=True):
+                        source = Path(paths[index])
+                        filename = legacy_object_crop_name(source, record["obj_index"])
                         crop_shas.add(digest)
-                    filename = legacy_object_crop_name(source, obj_index) if obj_index is not None else source.name
-                    readback_records.append({
-                        **record, "path": str(source.with_name(filename)),
-                        "sha256": digest or f"unavailable-object-{index}",
-                    })
+                        readback_records.append({**record, "path": str(source.with_name(filename)), "sha256": digest})
+                except HandoffSourceError as exc:
+                    raise HTTPException(status_code=409, detail="物件裁圖已遺失或變更，請重新分析。") from exc
                 run_shas = crop_shas
             else:
                 readback_records = [
@@ -10693,6 +11055,12 @@ def create_app(
                 item["image_path"] if is_object else item["path"],
             ).expanduser()
             image_path = image_path.resolve(strict=False)
+            if is_object and item.get("crop_path") and item.get("sha256"):
+                try:
+                    if _sha256_file(image_path) != item["sha256"]:
+                        raise HTTPException(status_code=409, detail="原始影像已變更，無法匯出與分析一致的 YOLO 子集。請重新分析。")
+                except OSError as exc:
+                    raise HTTPException(status_code=409, detail="原始影像已遺失，無法匯出 YOLO 子集。") from exc
             source_root = source_root_for(
                 image_path, str(item.get("split") or ""),
             ).resolve(strict=False)
@@ -10954,12 +11322,22 @@ def create_app(
             journal_items = []
             for index in indices:
                 record = records[index]
+                crop_paths = candidate_set.get("_object_crop_paths") or []
                 try:
-                    path = Path(paths[index]).expanduser().resolve(strict=True)
-                    if not path.is_file():
-                        raise OSError("source is not a file")
-                    digest = _sha256_file(path)
-                except OSError as exc:
+                    path = Path(paths[index]).expanduser().resolve(strict=False)
+                    crop_path = None
+                    if crop_paths:
+                        crop_path = Path(crop_paths[index]).resolve(strict=True)
+                        crop_digest = _sha256_file(crop_path)
+                        if crop_digest != crop_path.stem:
+                            raise OSError("object crop changed")
+                        digest = candidate_set["image_hashes"][index]
+                    else:
+                        path = path.resolve(strict=True)
+                        if not path.is_file():
+                            raise OSError("source is not a file")
+                        digest = _sha256_file(path)
+                except (OSError, IndexError, TypeError) as exc:
                     raise HTTPException(status_code=404, detail={
                         "code": "CURATION_IMAGE_UNAVAILABLE",
                         "message": "A selected candidate image is no longer available.",
@@ -10982,16 +11360,19 @@ def create_app(
                         "image_path": str(path),
                         "bbox": record.get("bbox"),
                         "obj_index": record.get("obj_index"),
+                        "crop_pad": crop_pad,
                     })
-                    if crop_pad != 0.12:
-                        entry["crop_pad"] = crop_pad
+                    if crop_path is not None:
+                        entry["crop_path"] = str(crop_path)
                 if block:
-                    if digest != candidate_set["image_hashes"][index]:
-                        raise HTTPException(status_code=409, detail="候選影像已變更，請重新投影後再加入。")
-                    crop = legacy_object_crop_jpeg(safe_open_image(path), record["bbox"], crop_pad)
-                    if crop is None:
-                        raise HTTPException(status_code=409, detail="無法讀取候選物件裁切影像。")
-                    journal_items.append({**entry, "sha256": hashlib.sha256(crop).hexdigest(),
+                    if crop_path is None:
+                        if digest != candidate_set["image_hashes"][index]:
+                            raise HTTPException(status_code=409, detail="候選影像已變更，請重新投影後再加入。")
+                        crop = legacy_object_crop_jpeg(safe_open_image(path), record["bbox"], crop_pad)
+                        if crop is None:
+                            raise HTTPException(status_code=409, detail="無法讀取候選物件裁切影像。")
+                        crop_digest = hashlib.sha256(crop).hexdigest()
+                    journal_items.append({**entry, "sha256": crop_digest,
                                           "filename": legacy_object_crop_name(path, record["obj_index"])})
                 entries.append(entry)
             try:
@@ -11047,15 +11428,23 @@ def create_app(
             entries = []
             for index in dict.fromkeys(request.indices):
                 record = records[index]
+                crop_paths = run.get("_object_crop_paths") if level == "object" else None
+                path = Path(paths[index]).expanduser().resolve(strict=False)
+                crop_path = None
                 try:
-                    path = Path(paths[index]).expanduser().resolve(strict=True)
-                    if not path.is_file():
-                        raise OSError("source is not a file")
-                    digest = hashlib.sha256()
-                    with path.open("rb") as handle:
-                        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                            digest.update(chunk)
-                except OSError as exc:
+                    if crop_paths:
+                        crop_path = Path(crop_paths[index]).resolve(strict=True)
+                        crop_digest = _sha256_file(crop_path)
+                        if crop_digest != crop_path.stem:
+                            raise OSError("object crop changed")
+                        source_hashes = run.get("_source_sha256") or run.get("image_hashes") or []
+                        digest_value = source_hashes[index]
+                    else:
+                        path = path.resolve(strict=True)
+                        if not path.is_file():
+                            raise OSError("source is not a file")
+                        digest_value = _sha256_file(path)
+                except (OSError, IndexError, TypeError) as exc:
                     raise HTTPException(status_code=404, detail={
                         "code": "CURATION_IMAGE_UNAVAILABLE",
                         "message": "A selected image is no longer available.",
@@ -11067,7 +11456,7 @@ def create_app(
                     "path": str(path),
                     "label": str(record.get("label", "")),
                     "split": str(record.get("split", "")),
-                    "sha256": digest.hexdigest(),
+                    "sha256": digest_value,
                     "source": request.source,
                     "score": request.scores.get(index),
                     "reason": request.reason.strip(),
@@ -11078,6 +11467,8 @@ def create_app(
                     entry["bbox"] = record.get("bbox")
                     entry["obj_index"] = record.get("obj_index")
                     entry["crop_pad"] = float((run.get("object_policy") or {}).get("pad", 0.12))
+                    if crop_path is not None:
+                        entry["crop_path"] = str(crop_path)
                 entries.append(entry)
             try:
                 added, skipped = app.state.curation_store.add(entries)
@@ -11184,7 +11575,10 @@ def create_app(
             raise HTTPException(status_code=404, detail="Curation item not found")
         path = Path(item["path"])
         try:
+            path = Path(item.get("crop_path") or item["path"])
             content = path.read_bytes()
+            if item.get("crop_path") and hashlib.sha256(content).hexdigest() != path.stem:
+                raise OSError("cached object crop changed")
         except OSError as exc:
             raise HTTPException(status_code=404, detail="Image is no longer available") from exc
         media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
@@ -11193,7 +11587,16 @@ def create_app(
     @app.get("/api/v1/curation.csv")
     def export_curation_csv(source: str = "all") -> Response:
         items = curation_snapshot(source)
-        content = snapshots_to_csv(items).encode("utf-8")
+        snapshots = []
+        for item in items:
+            if item.get("crop_path"):
+                source_path = Path(item.get("image_path") or item["path"])
+                crop = Path(item["crop_path"])
+                path = _named_object_crop(crop, source_path, item["obj_index"])
+                snapshots.append({**item, "path": str(path), "sha256": crop.stem, "filename": path.name})
+            else:
+                snapshots.append(item)
+        content = snapshots_to_csv(snapshots).encode("utf-8")
         return Response(content=content, media_type="text/csv; charset=utf-8",
                         headers={"Content-Disposition": 'attachment; filename="curation_cart.csv"'})
 
@@ -11207,10 +11610,25 @@ def create_app(
     @app.get("/api/v1/curation.zip")
     def export_curation_zip(source: str = "all", original_images: bool = False) -> Response:
         items = curation_snapshot(source, original_images=original_images)
-        records = [
-            {"path": Path(item["path"]), "label": item.get("label", ""), "split": item.get("split", "")}
-            for item in items
-        ]
+        if not original_images:
+            for item in items:
+                if not item.get("crop_path"):
+                    continue
+                path = Path(item["crop_path"])
+                try:
+                    if _sha256_file(path) != path.stem:
+                        raise OSError("object crop changed")
+                except OSError as exc:
+                    raise HTTPException(status_code=409, detail="物件裁圖已遺失或變更，請重新分析。") from exc
+        records = []
+        for item in items:
+            crop_path = item.get("crop_path") if not original_images else None
+            if crop_path:
+                path = _named_object_crop(Path(crop_path), Path(item.get("image_path") or item["path"]), item["obj_index"])
+            else:
+                path = Path(item["path"])
+            record = {"path": path, "label": item.get("label", ""), "split": item.get("split", "")}
+            records.append(record)
         content = zip_selected_images(records, list(range(len(records))))
         filename = "anomaly_subset.zip" if source == "anomaly" and original_images else "curation_cart_images.zip"
         return Response(content=content, media_type="application/zip",
@@ -11338,6 +11756,10 @@ def create_app(
         indices = list(dict.fromkeys(request.indices))
         if any(not 0 <= index < len(records) for index in indices):
             raise HTTPException(status_code=422, detail="抽樣索引不屬於此分析結果。")
+        crop_paths = run.get("_object_crop_paths")
+        if crop_paths:
+            for index in indices:
+                records[index]["path"] = _named_object_crop(Path(crop_paths[index]), Path(run["image_paths"][index]), records[index]["obj_index"])
         return Response(content=records_to_csv(records, indices), media_type="text/csv; charset=utf-8",
                         headers={"Content-Disposition": 'attachment; filename="active_learning_picks.csv"'})
 
@@ -11436,6 +11858,26 @@ def create_app(
         run, _, _ = visualize_review_run(run_id)
         return Response(content=all_view_html(run), media_type="text/html; charset=utf-8",
                         headers={"Content-Disposition": 'attachment; filename="embedding_visualization.html"'})
+
+    @app.post("/api/v1/runs/{run_id}/review-handoff/preview")
+    def preview_visualize_review(run_id: str, request: VisualizeHandoffPreview) -> dict:
+        import pool_registry
+        from react_visualize_review import HandoffSourceError, handoff_media
+
+        run, _, _ = visualize_review_run(run_id)
+        indices = list(dict.fromkeys(request.indices))
+        if app.state.current_run_id != run_id:
+            raise HTTPException(status_code=409, detail="分析結果已變更，請重新挑選影像。")
+        if any(not 0 <= index < len(run["records"]) for index in indices):
+            raise HTTPException(status_code=422, detail="所選佇列沒有有效的影像。")
+        try:
+            hashes = list(dict.fromkeys(digest for _, _, digest, _ in handoff_media(
+                run, indices, use_crops=run.get("unit") == "object")))
+        except HandoffSourceError as exc:
+            raise HTTPException(status_code=409, detail="影像或物件裁圖已變更或無法讀取，請重新分析。") from exc
+        new, handled = pool_registry.partition_new(hashes)
+        return {"selected": len(indices), "unique": len(hashes), "new": len(new),
+                "handled": len(handled), "sendable": len(hashes) if request.include_handled else len(new)}
 
     @app.post("/api/v1/runs/{run_id}/review-handoff", status_code=201)
     def send_visualize_review(run_id: str, request: VisualizeReviewHandoff) -> dict:
@@ -11686,10 +12128,10 @@ def create_app(
     def export_similar_images(run_id: str, request: SimilarSearchRequest) -> Response:
         run, indices, _distances = similar_result(run_id, request)
         paths: list[Path] = run["image_paths"]
-        records = [
-            {**record, "path": paths[index]}
-            for index, record in enumerate(run["records"])
-        ]
+        records = [{**record, "path": paths[index]} for index, record in enumerate(run["records"])]
+        if crop_paths := run.get("_object_crop_paths"):
+            for index in [request.query_index, *indices]:
+                records[index]["path"] = _named_object_crop(Path(crop_paths[index]), Path(paths[index]), records[index]["obj_index"])
         csv_text = records_to_csv(records, [request.query_index, *indices])
         return Response(
             content=csv_text,
@@ -11771,11 +12213,11 @@ def create_app(
     @app.post("/api/v1/runs/{run_id}/text-search.csv")
     def export_text_search(run_id: str, request: TextSearchRequest) -> Response:
         run, indices, _distances = text_search_result(run_id, request)
-        paths: list[Path] = run.get("_object_crop_paths") or run["image_paths"]
-        records = [
-            {**record, "path": paths[index]}
-            for index, record in enumerate(run["records"])
-        ]
+        paths: list[Path] = run["image_paths"]
+        records = [{**record, "path": paths[index]} for index, record in enumerate(run["records"])]
+        if crop_paths := run.get("_object_crop_paths"):
+            for index in indices:
+                records[index]["path"] = _named_object_crop(Path(crop_paths[index]), Path(paths[index]), records[index]["obj_index"])
         return Response(
             content=records_to_csv(records, indices),
             media_type="text/csv; charset=utf-8",

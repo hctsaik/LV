@@ -125,6 +125,10 @@ export default function AnomalyObjectExplanation({ run, index, filename, classes
           ? t("Patch evidence for the selected class", "選定類別的 Patch 證據") : t("DINO attention within this image", "DINO 在此圖的注意力")} />}
       </div>
       {resultIsGradcam && <GradcamEvidence metadata={result.metadata} />}
+      <details>
+        <summary>{t("Method details and warnings", "方法細節與警告")}</summary>
+        <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{JSON.stringify(result.metadata, null, 2)}</pre>
+      </details>
       <div className="anomaly-sampling-actions">
         {repaint && <button type="button" onClick={() => void exportDiagnosticOverlay(repaint, opacity, grid)}>{t("Download overlay", "下載疊圖")}</button>}
         <a href={`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify({ ...result.metadata, display_mode: displayMode, overlay_opacity: opacity, patch_grid_visible: grid }, null, 2))}`} download={`${filename}-evidence.json`}>{t("Download method details", "下載方法細節")}</a>

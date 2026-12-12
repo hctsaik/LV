@@ -1971,6 +1971,12 @@ def test_case_lv_web_04_head_01_exact_resolution_head_build_and_reuse(
     assert head_224.json()["status"] == "ready"
     assert head_224.json()["resolution"] == 224
     assert head_224.json()["training_samples"] == len(run["records"])
+    assert head_224.json()["predicted_class"] in {"apple", "banana"}
+    assert head_224.json()["actual_class"] == run["records"][0]["label"]
+    assert head_224.json()["oof_available"] is True
+    assert head_224.json()["oof_folds"] == 2
+    assert head_224.json()["sample_oof"]["actual"] == run["records"][0]["label"]
+    assert "grouped holdout" in head_224.json()["oof_limitations"]
     assert set(head_224.json()["classes"]) == {"apple", "banana"}
     assert reused_224["reused"] is True
     assert head_336["resolution"] == 336
@@ -3803,3 +3809,152 @@ def test_case_lv_web_10_eval_01_demo_is_explicit_sample_with_fn_and_gray_band(
         exported = client.get(f"/api/v1/evaluations/{result['evaluation_id']}/escapes.csv")
         assert exported.status_code == 200
         assert len(list(csv.DictReader(StringIO(exported.text)))) == result["escape_count"]
+
+
+def test_named_object_crop_exports_are_verified_and_collision_free(tmp_path):
+    from fastapi import HTTPException
+    from react_web_shell import _named_object_crop
+
+    source = tmp_path / "photo.png"
+    content_a, content_b = b"first frozen crop", b"second frozen crop"
+    crop_a = tmp_path / (hashlib.sha256(content_a).hexdigest() + ".jpg")
+    crop_b = tmp_path / (hashlib.sha256(content_b).hexdigest() + ".jpg")
+    crop_a.write_bytes(content_a)
+    crop_b.write_bytes(content_b)
+    first = _named_object_crop(crop_a, source, 0)
+    second = _named_object_crop(crop_b, source, 0)
+    assert first.name == second.name == "photo__obj0.jpg"
+    assert first != second and first.read_bytes() == content_a and second.read_bytes() == content_b
+    first.write_bytes(b"modified")
+    assert _named_object_crop(crop_a, source, 0).read_bytes() == content_a
+    crop_a.unlink()
+    with pytest.raises(HTTPException) as failure:
+        _named_object_crop(crop_a, source, 0)
+    assert failure.value.status_code == 409
+    crop_b.write_bytes(b"modified")
+    with pytest.raises(HTTPException) as failure:
+        _named_object_crop(crop_b, source, 0)
+    assert failure.value.status_code == 409
+
+
+def test_new_object_analysis_does_not_deduplicate_a_different_frozen_crop(monkeypatch, tmp_path):
+    dataset = tmp_path / "dataset"
+    image = dataset / "images" / "sample.png"
+    image.parent.mkdir(parents=True)
+    (dataset / "labels").mkdir()
+    (dataset / "classes.txt").write_text("item\n", encoding="utf-8")
+    label = dataset / "labels" / "sample.txt"
+    label.write_text("0 0.25 0.5 0.25 0.5\n", encoding="utf-8")
+    Image.new("RGB", (64, 64), (180, 30, 10)).save(image)
+
+    def loader(_model, **_policy):
+        return lambda pixels: np.asarray(pixels).mean(axis=(0, 1)).astype(np.float32) / 255.0
+
+    with _client(monkeypatch, tmp_path, object_model_loader=loader) as client:
+        payload = {"folders": [str(dataset)], "mode": "detector", "unit": "object",
+                   "model_ids": ["dinov2_vits14"], "methods": ["pca"]}
+        first = _run_custom(client, payload)
+        assert first["state"] == "completed", first
+        added = client.post(f"/api/v1/runs/{first['run_id']}/curation/items", json={"indices": [0], "source": "manual"})
+        assert added.status_code == 201 and added.json()["added"] == 1
+        first_item = added.json()["items"][0]["id"]
+        details = client.get(f"/api/v1/runs/{first['run_id']}/images/0/details").json()
+        assert details["in_curation"] and details["curation_id"] == first_item
+        assert client.post(f"/api/v1/runs/{first['run_id']}/curation/status", json={"indices": [0]}).json()["in_curation"] == [0]
+        first_image = client.get(f"/api/v1/curation/items/{first_item}/thumbnail").content
+
+        Image.new("RGB", (64, 64), (10, 30, 210)).save(image)
+        label.write_text("0 0.75 0.5 0.25 0.5\n", encoding="utf-8")
+        second = _run_custom(client, payload)
+        assert second["state"] == "completed", second
+        assert not client.get(f"/api/v1/runs/{second['run_id']}/images/0/details").json()["in_curation"]
+        assert client.post(f"/api/v1/runs/{second['run_id']}/curation/status", json={"indices": [0]}).json()["in_curation"] == []
+        added = client.post(f"/api/v1/runs/{second['run_id']}/curation/items", json={"indices": [0], "source": "manual"})
+        assert added.status_code == 201 and added.json()["added"] == 1
+        second_item = next(item["id"] for item in added.json()["items"] if item["id"] != first_item)
+        assert client.get(f"/api/v1/runs/{second['run_id']}/images/0/details").json()["curation_id"] == second_item
+        assert client.post(f"/api/v1/runs/{second['run_id']}/curation/status", json={"indices": [0]}).json()["in_curation"] == [0]
+        assert client.get(f"/api/v1/curation/items/{first_item}/thumbnail").content == first_image
+        assert client.get(f"/api/v1/curation/items/{second_item}/thumbnail").content != first_image
+
+
+def test_object_snapshot_survives_source_change_in_review_and_curation(monkeypatch, tmp_path):
+    import csv
+    import io
+    import zipfile
+    import labeling_handoff
+
+    dataset = tmp_path / "train"
+    source = dataset / "images" / "example.png"
+    source.parent.mkdir(parents=True)
+    (dataset / "labels").mkdir()
+    (dataset / "classes.txt").write_text("apple\nbanana\n", encoding="utf-8")
+    (dataset / "labels" / "example.txt").write_text(
+        "0 0.25 0.50 0.25 0.50\n0 0.75 0.50 0.25 0.50\n", encoding="utf-8")
+    image = Image.new("RGB", (80, 48), (180, 30, 10))
+    image.paste((20, 75, 220), (40, 0, 80, 48))
+    image.save(source)
+    monkeypatch.setenv("CIM_LOG_DIR", str(tmp_path / "inbox"))
+    monkeypatch.setenv("LV_OUTPUT_DIR", str(tmp_path / "output"))
+
+    def object_loader(_model, **_policy):
+        return lambda pixels: np.asarray(pixels).mean(axis=(0, 1)).astype(np.float32) / 255.0
+
+    with _client(monkeypatch, tmp_path, object_model_loader=object_loader) as client:
+        job = _run_custom(client, {"folders": [str(dataset)], "mode": "detector", "unit": "object",
+                                   "model_ids": ["dinov2_vits14"], "methods": ["pca"]})
+        assert job["state"] == "completed", job
+        run_id = job["run_id"]
+        base = f"/api/v1/runs/{run_id}"
+        crops = [client.get(f"{base}/images/{i}/crop").content for i in range(2)]
+        assert crops[0] != crops[1]
+        Image.new("RGB", (80, 48), (0, 255, 0)).save(source)
+        for route, body in (("/similar.csv", {"model_id": "dinov2_vits14", "query_index": 0}),
+                            ("/sampling.csv", {"indices": [0, 1]})):
+            response = client.post(base + route, json=body)
+            assert response.status_code == 200, response.text
+            rows = list(csv.DictReader(io.StringIO(response.text)))
+            assert len({row["path"] for row in rows}) == 2
+            assert {Path(row["path"]).read_bytes() for row in rows} == set(crops)
+            assert all(row["filename"] == Path(row["path"]).name for row in rows)
+            assert {row["filename"] for row in rows} == {"example__obj0.jpg", "example__obj1.jpg"}
+        cart = client.post(base + "/curation/items", json={"indices": [0, 1], "source": "manual"})
+        assert cart.status_code == 201, cart.text
+        ids = [item["id"] for item in cart.json()["items"]]
+        assert {client.get(f"/api/v1/curation/items/{item_id}/thumbnail").content for item_id in ids} == set(crops)
+        csv_rows = list(csv.DictReader(io.StringIO(client.get("/api/v1/curation.csv").text)))
+        assert {Path(row["path"]).read_bytes() for row in csv_rows} == set(crops)
+        assert all(row["filename"] == Path(row["path"]).name for row in csv_rows)
+        assert {row["filename"] for row in csv_rows} == {"example__obj0.jpg", "example__obj1.jpg"}
+        assert {row["sha256"] for row in csv_rows} == {hashlib.sha256(crop).hexdigest() for crop in crops}
+        archive = client.get("/api/v1/curation.zip")
+        with zipfile.ZipFile(io.BytesIO(archive.content)) as data:
+            assert {data.read(name) for name in data.namelist() if name.startswith("images/")} == set(crops)
+            assert {Path(name).name for name in data.namelist() if name.startswith("images/")} == {"example__obj0.jpg", "example__obj1.jpg"}
+        source.unlink()
+        preview = client.post(base + "/review-handoff/preview", json={"indices": [0, 1]})
+        assert preview.status_code == 200, preview.text
+        assert preview.json() == {"selected": 2, "unique": 2, "new": 2, "handled": 0, "sendable": 2}
+        direct = client.post(base + "/review-handoff", json={"kind": "selection", "indices": [0],
+                             "selection_source": "viewer", "model_id": "dinov2_vits14", "include_handled": True})
+        assert direct.status_code == 201, direct.text
+        preview = client.post(base + "/review-handoff/preview", json={"indices": [0, 1]})
+        assert preview.json() == {"selected": 2, "unique": 2, "new": 1, "handled": 1, "sendable": 1}
+        preview = client.post(base + "/review-handoff/preview", json={"indices": [0], "include_handled": False})
+        assert preview.json()["sendable"] == 0
+        preview = client.post(base + "/review-handoff/preview", json={"indices": [0], "include_handled": True})
+        assert preview.json()["sendable"] == 1
+        journal = client.post(base + "/curation/journal", json={"indices": [0, 1], "reason": "檢查物件"})
+        assert journal.status_code == 201, journal.text
+        replay = client.get(base + "/curation/journal/" + journal.json()["id"] + "/selection")
+        assert replay.json()["indices"] == [0, 1]
+        sent = client.post("/api/v1/curation/labeling-handoff/send", json={"item_ids": ids, "include_handled": True})
+        assert sent.status_code == 201, sent.text
+        folder = labeling_handoff.handoff_root() / sent.json()["handoff_id"]
+        spec = labeling_handoff.load_spec(folder)
+        assert {item["sha256"] for item in spec["items"]} == {hashlib.sha256(crop).hexdigest() for crop in crops}
+        digest = spec["items"][0]["sha256"]
+        (folder / "answers.csv").write_text(f"sha256,label\n{digest},banana\n", encoding="utf-8")
+        response = client.post(f"/api/v1/labeling/handoffs/{sent.json()['handoff_id']}/readback", json={"run_id": run_id})
+        assert response.status_code == 200, response.text
+        assert response.json()["n_changed"] == 1

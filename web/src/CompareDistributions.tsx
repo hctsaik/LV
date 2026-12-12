@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import "./comparisonCharts.css";
 import { boxProjectionViewport, isUsableProjectionViewport, panProjectionViewport, zoomProjectionViewport, type ProjectionViewport } from "./projectionViewport";
 import { useChartWidth } from "./useChartWidth";
@@ -135,6 +135,9 @@ function comparisonErrorZh(error: string) {
   if (group && /has no readable /.test(error)) return `${group[1]} 組沒有可讀取的 JPG、JPEG 或 PNG 影像。`;
   if (group && /has no supported detection boxes/.test(error)) {
     return `${group[1]} 組找不到支援的物件標註框。請選擇有標註的資料集，或改用整張影像比較。`;
+  }
+  if (group && /contains incompatible class lists/.test(error)) {
+    return `${group[1]} 組內的類別清單不一致。請分開比較使用相同類別表的資料，或指定類別名稱。`;
   }
   if (group && /A selected (?:folder|path)/.test(error)) return `${group[1]} 組的資料夾無法開啟。請重新選取。`;
   return error;
@@ -554,7 +557,7 @@ function selectedRecord(
   return record ? { record, side } : null;
 }
 
-function galleryRecords(points: ComparisonPoint[], run: ComparisonRun, side: Side, crop: boolean, limit: number) {
+function galleryRecords(points: PointRef[], run: ComparisonRun, side: Side, crop: boolean, limit: number) {
   const group = side === "a" ? "A" : "B";
   const source = side === "a" ? run.records_a : run.records_b;
   const seen = new Set<string>();
@@ -581,7 +584,7 @@ function ImageCard({
   runId: string;
   side: Side;
   record: ComparisonRecord;
-  point: ComparisonPoint;
+  point: PointRef;
   crop: boolean;
   onSelect: () => void;
 }) {
@@ -595,7 +598,7 @@ function ImageCard({
       </span>
       <strong>{record.filename}</strong>
       <small>{record.label}{record.score === null ? "" : t(` · conf ${record.score.toFixed(2)}`, ` · 信心 ${record.score.toFixed(2)}`)}</small>
-      <span className="sr-only">{t(`At ${point.x.toFixed(2)}, ${point.y.toFixed(2)}`, `座標 ${point.x.toFixed(2)}, ${point.y.toFixed(2)}`)}</span>
+      <span className="sr-only">{point.group} · {record.label}</span>
     </button>
   );
 }
@@ -657,16 +660,6 @@ export default function CompareDistributions({
   const [notice, setNotice] = useState("");
   const [curationFeedback, setCurationFeedback] = useState<{ message: string; complete: boolean } | null>(null);
   const resultHeading = useRef<HTMLHeadingElement>(null);
-  const selectionFilterKey = JSON.stringify([minShortPx, minConfidence, maxConfidence]);
-  const previousSelectionFilterKey = useRef(selectionFilterKey);
-  useLayoutEffect(() => {
-    if (previousSelectionFilterKey.current === selectionFilterKey) return;
-    previousSelectionFilterKey.current = selectionFilterKey;
-    setSelectedPoints([]);
-    setFocus(null);
-    setSelectedBlock(null);
-    setCurationFeedback(null);
-  }, [selectionFilterKey]);
   const effectiveA = foldersWithDraft(foldersA, draftA);
   const effectiveB = foldersWithDraft(foldersB, draftB);
   const policyKey = JSON.stringify([effectiveA, effectiveB, modelId]);
@@ -708,7 +701,7 @@ export default function CompareDistributions({
   function restoreAutomaticObjectPolicy() {
     setManualPolicy(null);
     invalidateResult();
-    setNotice(t("Automatic object tuning restored. Run the comparison again to retune.", "已恢復自動物件調校。請重新執行比較以再次量測。"));
+    setNotice(t("Automatic object tuning restored. Existing measurements will be reused when the data and model match.", "已恢復自動物件調校。資料與模型相同時會沿用先前量測結果。"));
   }
 
   useEffect(() => {
@@ -836,6 +829,7 @@ export default function CompareDistributions({
       setError(t("Install a supported LV model to enable comparison.", "請安裝支援的 LV 模型後再比較。"));
       return;
     }
+    if (tuneOnly) invalidateResult();
     setError("");
     setNotice("");
     setCurationFeedback(null);
@@ -900,7 +894,7 @@ export default function CompareDistributions({
     }
   }
 
-  function selectPoint(point: ComparisonPoint, additive: boolean) {
+  function selectPoint(point: PointRef, additive: boolean) {
     const ref = { group: point.group, index: point.index };
     setFocus(ref);
     setSelectedPoints((current) => {
@@ -965,7 +959,8 @@ export default function CompareDistributions({
     return record ? [record.source_id] : [];
   })).size;
   const objectCropGallery = run?.unit === "object" && galleryView === "crop";
-  const selectedPlotPoints = projection?.points.filter((point) => pointRefs.includes(pointKey(point))) ?? [];
+  const selectedPlotPoints = selectedPoints;
+  const projectionPointKeys = new Set(projection?.points.map(pointKey));
   const failedClasses = error && job?.error?.code === "NO_COMMON_CLASSES" ? job.error : null;
   const feedback = (error || notice) && <div className={"alert " + (error ? "alert-error" : "alert-info")} role={error ? "alert" : "status"}>
     {error ? t(error, comparisonErrorZh(error)) : notice}
@@ -1073,7 +1068,7 @@ export default function CompareDistributions({
                   <button type="button" className="secondary-action" onClick={applyManualObjectPolicy} disabled={busy}>{t("Apply manual settings", "套用手動設定")}</button>
                   {appliedObjectPolicy && <button type="button" className="text-action" onClick={restoreAutomaticObjectPolicy}>{t("Use automatic tuning", "改用自動調校")}</button>}
                 </div>
-                <p className="field-note">{appliedObjectPolicy ? t(`Manual policy active: pad ${appliedObjectPolicy.pad} · ${appliedObjectPolicy.target_res} · ${appliedObjectPolicy.head}.`, `已套用手動設定・留白 ${appliedObjectPolicy.pad}・解析度 ${appliedObjectPolicy.target_res}・${appliedObjectPolicy.head}。`) : t("Automatic tuning runs on the smaller group; apply a manual policy here when needed.", "自動調校會在資料量較小的組別量測。有需要時可在此套用手動設定。")}</p>
+                <p className="field-note">{appliedObjectPolicy ? t(`Manual policy active: pad ${appliedObjectPolicy.pad} · ${appliedObjectPolicy.target_res} · ${appliedObjectPolicy.head}.`, `已套用手動設定・留白 ${appliedObjectPolicy.pad}・解析度 ${appliedObjectPolicy.target_res}・${appliedObjectPolicy.head}。`) : t("Automatic tuning uses the smaller group. Matching measurements are reused; select Retune to measure again.", "自動調校會在資料量較小的組別量測。資料與模型相同時會沿用結果；可按「重新量測」再次量測。")}</p>
                 </fieldset>
               </details>
         )}
@@ -1148,11 +1143,11 @@ export default function CompareDistributions({
                 </div>}
                 {run.unit === "object" && <div className="object-filters">
                   {availableConfidence && <label>{t("Confidence", "信心區間")} {objectConfidenceLabel(minConfidence)}–{objectConfidenceLabel(maxConfidence)}<div>
-                    <input aria-label={t("Minimum confidence", "最低信心")} type="range" min="0" max={maxConfidence} step="any" value={minConfidence} onKeyDown={(event) => stepObjectConfidence(event, setMinConfidence)} onChange={(event) => { setMinConfidence(Math.min(Number(event.target.value), maxConfidence)); setSelectedPoints([]); setFocus(null); }} />
-                    <input aria-label={t("Maximum confidence", "最高信心")} type="range" min={minConfidence} max="1" step="any" value={maxConfidence} onKeyDown={(event) => stepObjectConfidence(event, setMaxConfidence)} onChange={(event) => { setMaxConfidence(Math.max(Number(event.target.value), minConfidence)); setSelectedPoints([]); setFocus(null); }} />
+                    <input aria-label={t("Minimum confidence", "最低信心")} type="range" min="0" max={maxConfidence} step="any" value={minConfidence} onKeyDown={(event) => stepObjectConfidence(event, setMinConfidence)} onChange={(event) => setMinConfidence(Math.min(Number(event.target.value), maxConfidence))} />
+                    <input aria-label={t("Maximum confidence", "最高信心")} type="range" min={minConfidence} max="1" step="any" value={maxConfidence} onKeyDown={(event) => stepObjectConfidence(event, setMaxConfidence)} onChange={(event) => setMaxConfidence(Math.max(Number(event.target.value), minConfidence))} />
                   </div></label>}
                   <label>{t("Hide objects with source short edge below", "隱藏原圖短邊低於")} {minShortPx}px
-                    <input aria-label={t("Minimum object short edge", "物件最小短邊")} type="range" min="0" max="4096" step="1" value={minShortPx} onChange={(event) => { setMinShortPx(Number(event.target.value)); setSelectedPoints([]); setFocus(null); }} />
+                    <input aria-label={t("Minimum object short edge", "物件最小短邊")} type="range" min="0" max="4096" step="1" value={minShortPx} onChange={(event) => setMinShortPx(Number(event.target.value))} />
                   </label>
                 </div>}
                 {selectedPoints.length > 0 && <button type="button" className="clear-selection" onClick={() => { setSelectedPoints([]); setFocus(null); }}>{t(`Clear selection (${selectedPoints.length})`, `清除選取（${selectedPoints.length}）`)}</button>}
@@ -1218,17 +1213,19 @@ export default function CompareDistributions({
                 </> : <div className="plot-frame plot-loading">{t("No points match the selected class and filters.", "沒有符合類別與篩選條件的資料點。")}</div>}
             </section>
 
-            {projection && <section className="compare-galleries">
+            {(projection || selectedPoints.length > 0) && <section className="compare-galleries">
               <div className="gallery-heading"><h2>{selectedPoints.length ? t(`Selected records (${selectedPoints.length})`, `選取結果（${selectedPoints.length}）`) : t("Sample records", "影像樣本")}</h2><span>{selectedGroups.length === 1 ? groups[selectedGroups[0]].name : t("Both groups", "兩組資料")}</span></div>
+              {projection && selectedPoints.some((point) => !projectionPointKeys.has(pointKey(point))) &&
+                <p className="comparison-chart-caption">部分已選物件不符合目前篩選條件，仍保留在選取結果中。</p>}
               {run.unit === "object" && <div className="dimension-switch comparison-gallery-view" role="group" aria-label={t("Image previews", "預覽影像")}>
                 <button type="button" aria-pressed={galleryView === "crop"} onClick={() => setGalleryView("crop")}>{t("Object crops", "物件裁切圖")}</button>
                 <button type="button" aria-pressed={galleryView === "source"} onClick={() => setGalleryView("source")}>{t("Source images", "原圖與標註框")}</button>
               </div>}
-              {!selectedPoints.length && <p className="comparison-chart-caption">{t(`Showing up to 12 samples per group (${groups.A.name}: ${projection.a_count} · ${groups.B.name}: ${projection.b_count}).`, `每組最多顯示 12 筆樣本（${groups.A.name}：${projection.a_count} · ${groups.B.name}：${projection.b_count}）。`)}</p>}
+              {!selectedPoints.length && projection && <p className="comparison-chart-caption">{t(`Showing up to 12 samples per group (${groups.A.name}: ${projection.a_count} · ${groups.B.name}: ${projection.b_count}).`, `每組最多顯示 12 筆樣本（${groups.A.name}：${projection.a_count} · ${groups.B.name}：${projection.b_count}）。`)}</p>}
               <div className="compare-gallery-columns">
                 {(["a", "b"] as const).map((side) => {
                   const groupHasSelection = selectedGroups.includes(side === "a" ? "A" : "B");
-                  const cards = galleryRecords(groupHasSelection ? selectedPlotPoints : projection.points, run, side, objectCropGallery, groupHasSelection ? 60 : 12);
+                  const cards = galleryRecords(groupHasSelection ? selectedPlotPoints : projection?.points ?? [], run, side, objectCropGallery, groupHasSelection ? 60 : 12);
                   const name = side === "a" ? run.name_a : run.name_b;
                   const sample = selectedPoints.length > 0 && !groupHasSelection;
                   return <div className={`compare-gallery ${side}`} key={side}>

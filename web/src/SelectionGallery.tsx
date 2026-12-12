@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { api, type EmbeddingPoint, type RankingMetric, type RankingResult, type RunRecord } from "./api";
+import { api, localApiUrl, type EmbeddingPoint, type RankingMetric, type RankingResult, type RunRecord } from "./api";
 import { useUiLanguage } from "./UiLanguage";
 import "./selectionGallery.css";
 
@@ -181,7 +181,7 @@ export default function SelectionGallery({ runId, unit, records, selectedIndex, 
         return <button type="button" key={index} data-testid={hasSelection ? "selection-thumbnail" : "default-ranking-thumbnail"} data-index={index}
           aria-label={(inCuration ? t("Already in curation · ", "已加入策展清單・") : "") + t(`Open ${record.filename}`, `開啟 ${record.filename}`) + object}
           aria-pressed={selectedIndex === index} data-in-curation={inCuration || undefined} onClick={() => onOpen(index)}>
-          <img src={`/api/v1/runs/${encodeURIComponent(runId)}/images/${index}/${objectMode ? "crop" : "thumbnail"}`} alt="" loading="lazy" />
+          <img src={localApiUrl(`/api/v1/runs/${encodeURIComponent(runId)}/images/${index}/${objectMode ? "crop" : "thumbnail"}`)} alt="" loading="lazy" />
           <span title={`${inCuration ? "✓ " : ""}${record.label} ｜ ${record.filename}${object}`}>{inCuration ? "✓ " : ""}{record.label}{object} ｜ {record.filename}</span>
         </button>;
       })}

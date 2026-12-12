@@ -6,6 +6,7 @@ import { api, type GroupDiffPca, type GroupDiffRegion, type GroupDiffRun, type J
 import { LocalFolderInput } from "./AnomalyFolderFields";
 import { plotlyToolbar } from "./plotlyToolbar";
 import { useUiLanguage } from "./UiLanguage";
+import AvailableImage from "./AvailableImage";
 import "./comparisonCharts.css";
 
 type Side = "good" | "bad";
@@ -148,7 +149,7 @@ function RegionGallery({ runId, region, side }: { runId: string; region: GroupDi
   return <div className={`groupdiff-gallery ${side}`}>
     <h3>{label}</h3>
     {count ? <div className="groupdiff-gallery-grid">{Array.from({ length: Math.min(count, 3) }, (_, index) =>
-      <img key={index} data-testid={`groupdiff-${side}-region-image`} loading="lazy"
+      <AvailableImage key={index} data-testid={`groupdiff-${side}-region-image`} loading="lazy"
         src={api.groupDiffRegionImageUrl(runId, region.rank, side, index)} alt={label + " " + (index + 1)} />,
     )}</div> : <p className="field-note">代表圖已無法讀取。</p>}
   </div>;
@@ -411,9 +412,9 @@ export default function GroupDiffWorkspace({
               <label>顯示寬度 {displayWidth}px<input aria-label="顯示寬度" type="range" min="320" max="1200" step="20" value={displayWidth} onChange={(event) => setDisplayWidth(Number(event.target.value))} /></label>
             </div>
             {base && <div className="groupdiff-heat-images" style={{ "--groupdiff-width": `${displayWidth}px` } as CSSProperties}>
-              <figure><img src={api.groupDiffBaseUrl(run.run_id, base.side, base.index, false, overlayAlpha)} alt={(base.side === "good" ? goodLabel : badLabel) + "原始底圖"} />
+              <figure><AvailableImage src={api.groupDiffBaseUrl(run.run_id, base.side, base.index, false, overlayAlpha)} alt={(base.side === "good" ? goodLabel : badLabel) + "原始底圖"} />
                 <figcaption>原圖：{(base.side === "good" ? run.bases_good : run.bases_bad)[base.index]}</figcaption></figure>
-              <figure><img data-testid="groupdiff-heatmap" src={api.groupDiffBaseUrl(run.run_id, base.side, base.index, true, overlayAlpha)} alt="群組局部差異熱圖" />
+              <figure><AvailableImage data-testid="groupdiff-heatmap" src={api.groupDiffBaseUrl(run.run_id, base.side, base.index, true, overlayAlpha)} alt="群組局部差異熱圖" />
                 <figcaption>越紅，表示兩群在該位置的差異越大。底圖用來定位，顏色反映整組影像的差異。</figcaption></figure>
             </div>}
           </details>

@@ -96,7 +96,7 @@ export default function FalsePositiveWorkLogResult({ detail, onOpenJob }: {
           <figcaption>{label}</figcaption>
         </figure>)}
       </div>}
-    {!item.legacy && result.batch != null && <BatchResult batch={result.batch as DetectorAttributionBatchRecord} onOpenJob={onOpenJob} />}
+    {result.batch != null && <BatchResult batch={result.batch as DetectorAttributionBatchRecord} onOpenJob={onOpenJob} />}
     {legacyBatch.length > 0 && <div className="fp-ext-table-wrap"><table className="fp-ext-table">
       <thead><tr><th>舊版批次目標</th><th>狀態</th><th>保存紀錄</th></tr></thead>
       <tbody>{legacyBatch.map((row, index) => <tr key={index}>

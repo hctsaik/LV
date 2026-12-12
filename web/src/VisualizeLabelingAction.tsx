@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "./api";
 import { useUiLanguage } from "./UiLanguage";
 
@@ -26,18 +26,45 @@ export default function VisualizeLabelingAction({ runId, modelId, indices, sourc
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState<Awaited<ReturnType<typeof api.visualizeReviewHandoff>>>();
+  const [preview, setPreview] = useState<{ key: string; data: Awaited<ReturnType<typeof api.visualizeReviewHandoffPreview>> }>();
+  const [previewError, setPreviewError] = useState("");
+  const [previewRevision, setPreviewRevision] = useState(0);
+  const indicesKey = JSON.stringify(indices);
+  const previewKey = `${runId}:${indicesKey}:${includeHandled}:${previewRevision}`;
+  const currentPreview = preview?.key === previewKey ? preview.data : undefined;
+
+  useEffect(() => {
+    let active = true;
+    setPreviewError("");
+    const selected = JSON.parse(indicesKey) as number[];
+    if (selected.length) {
+      void api.visualizeReviewHandoffPreview(runId, selected, includeHandled).then((data) => {
+        if (active) setPreview({ key: previewKey, data });
+      }).catch((reason: unknown) => {
+        if (active) setPreviewError(reason instanceof Error ? reason.message : "無法預覽送標樣本。");
+      });
+    }
+    return () => { active = false; };
+  }, [runId, indicesKey, includeHandled, previewKey]);
+
+  useEffect(() => {
+    const refresh = () => setPreviewRevision((value) => value + 1);
+    window.addEventListener("lv-labeling-sent", refresh);
+    return () => window.removeEventListener("lv-labeling-sent", refresh);
+  }, []);
 
   async function send() {
     setError("");
     setBusy(true);
     setResult(undefined);
     try {
-      setResult(await api.visualizeReviewHandoff(runId, {
+      const sent = await api.visualizeReviewHandoff(runId, {
         kind: "selection", indices, model_id: modelId, selection_source: source,
         selection_task: taskChoice ?? defaultTask, include_handled: includeHandled, new_round: newRound,
         seed_source: seedSource, prediction_folder: predictionFolder,
         prediction_folder_grant_id: predictionFolder ? api.folderGrantIds([predictionFolder])[0] : undefined,
-      }));
+      });
+      setResult(sent);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : t("Unable to send this batch.", "這批樣本無法送標。"));
     } finally {
@@ -64,9 +91,15 @@ export default function VisualizeLabelingAction({ runId, modelId, indices, sourc
         {t("Include previously handled samples", "包含已送標或已標的樣本")}</label>
       <label><input type="checkbox" checked={newRound} onChange={(event) => setNewRound(event.target.checked)} />
         {t("Record as a new round", "記為新回合")}</label>
-      <button type="button" className="workspace-secondary" onClick={() => void send()}>{busy ? t("Sending…", "正在送標…") : t("Send", "送標")}</button>
+      {currentPreview ? <p aria-live="polite">{t(
+        `${currentPreview.selected} selected · ${currentPreview.new} new · ${currentPreview.handled} previously handled · ${currentPreview.sendable} to send`,
+        `已選 ${currentPreview.selected} 筆 · 新樣本 ${currentPreview.new} 筆 · 已處理 ${currentPreview.handled} 筆 · 預計送出 ${currentPreview.sendable} 筆`,
+      )}{currentPreview.unique < currentPreview.selected && t(` · ${currentPreview.selected - currentPreview.unique} duplicates`, ` · 重複 ${currentPreview.selected - currentPreview.unique} 筆`)}</p>
+        : !previewError && <p aria-live="polite">{t("Checking samples…", "正在檢查樣本…")}</p>}
+      <button type="button" className="workspace-secondary" disabled={!currentPreview || currentPreview.sendable === 0} onClick={() => void send()}>{busy ? t("Sending…", "正在送標…") : t("Send", "送標")}</button>
     </fieldset>
     {result && <p role="status">{t(`Sent ${result.sent} samples. Open Labeling to start this batch.`, `已送出 ${result.sent} 筆樣本。可在 Labeling 開始此批次。`)}</p>}
+    {previewError && <p role="alert">{previewError}</p>}
     {error && <p role="alert">{error}</p>}
   </section>;
 }

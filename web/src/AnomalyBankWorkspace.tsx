@@ -6,6 +6,7 @@ import AnomalyPatchPredictions from "./AnomalyPatchPredictions";
 import AnomalyObjectExplanation from "./AnomalyObjectExplanation";
 import { LocalFolderInput, LocalFolderListInput } from "./AnomalyFolderFields";
 import { useUiLanguage } from "./UiLanguage";
+import AvailableImage from "./AvailableImage";
 
 const AnomalyScoreCharts = lazy(() => import("./AnomalyScoreCharts"));
 const AnomalyTrainingScatter = lazy(() => import("./AnomalyScoreCharts").then(({ AnomalyTrainingScatter }) => ({ default: AnomalyTrainingScatter })));
@@ -74,6 +75,7 @@ export default function AnomalyBankWorkspace({ active, models, connected, curati
   const [heatmapIndex, setHeatmapIndex] = useState<number | null>(null);
   const [heatmapDownloadError, setHeatmapDownloadError] = useState("");
   const [selectedCuration, setSelectedCuration] = useState<Set<number>>(() => new Set());
+  const [semanticHintFolders, setSemanticHintFolders] = useState("");
   const [curationWorking, setCurationWorking] = useState(false);
   const [anomalyCurationCount, setAnomalyCurationCount] = useState(0);
   const [prelabelMinConf, setPrelabelMinConf] = useState(0.5);
@@ -235,6 +237,7 @@ export default function AnomalyBankWorkspace({ active, models, connected, curati
         throw new Error(job.error?.message || job.message || "無法建立模型。");
       }
       setActiveModel(job.result);
+      setSemanticHintFolders(foldersText);
       setRun(null);
       setObjects([]);
       setPrelabelPreview(null);
@@ -769,6 +772,8 @@ export default function AnomalyBankWorkspace({ active, models, connected, curati
               onChange={() => setSemantic("defect")} />
               <span><strong>瑕疵類別</strong><small>名稱指缺陷本身（如刮傷、污漬）；資料達門檻時訓練分類頭</small></span></label>
           </fieldset>
+          {semantic === "defect" && semanticHintFolders === foldersText && activeModel?.meta.semantic_hint?.suggested === "object" &&
+            <p className="alert alert-warning" role="status">{activeModel.meta.semantic_hint.hint} 確定是瑕疵類別嗎？</p>}
           <details className="comparison-disclosure">
             <summary>{t("Classification-head training settings", "分類頭訓練進階設定")}</summary>
             <label>分類頭最小樣本數
@@ -876,7 +881,7 @@ export default function AnomalyBankWorkspace({ active, models, connected, curati
           <div><strong>{run.verdict_counts.bad}</strong><span>異常候選</span></div>
           <div><strong>{run.threshold.toFixed(5)}</strong><span>目前門檻</span></div>
           <div><strong>{run.auroc === null ? "—" : run.auroc.toFixed(3)}</strong><span>確認標籤 AUROC</span></div>
-          <small>結果 {run.run_id.slice(0, 12)} · {t("bank SHA-256", "參考庫 SHA-256")} {run.model_bank_sha256.slice(0, 16)}… · {t("revision", "評分版本")} {run.revision} · 已對應 {run.fewshot_aligned} 筆人工標記</small>
+          <small>結果 {run.run_id.slice(0, 12)} · {t("bank SHA-256", "參考庫 SHA-256")} {run.model_bank_sha256.slice(0, 16)}… · {t("revision", "評分版本")} {run.revision} · 已對應 {run.fewshot_aligned} 筆人工標記 · 未對應 {run.fewshot_unmatched} 筆</small>
         </div>}
         {run && run.skipped_count > 0 && <p className="alert alert-warning" role="status">已略過 {run.skipped_count} 張無法讀取的影像。</p>}
         {run && run.n_objects > 0 && run.n_bad === run.n_objects && run.confirmed_count === 0 && !Object.values(draftConfirmed).some(Boolean) &&
@@ -936,6 +941,7 @@ export default function AnomalyBankWorkspace({ active, models, connected, curati
           <AnomalyScoreCharts key={run.run_id} run={run} filters={appliedFilters} disabled={working || scoreWorking}
             draftConfirmed={draftConfirmed}
             onQueueCandidates={(indices) => setSelectedCuration((current) => new Set([...current, ...indices]))}
+            onAddToCuration={(indices) => void addToCuration(indices)}
             onMarkSelection={(indices, verdict) => setDraftConfirmed((current) => ({
               ...current, ...Object.fromEntries(indices.map((index) => [String(index), verdict])),
             }))} />
@@ -965,7 +971,7 @@ export default function AnomalyBankWorkspace({ active, models, connected, curati
           {objects.map((item) => {
             const confirmation = draftConfirmed[String(item.index)] ?? item.confirmed;
             return <article key={item.index} className="anomaly-object" data-testid={`anomaly-object-${item.index}`}>
-              <img className="anomaly-object-preview" src={api.anomalyObjectImageUrl(run.run_id, item.index, "preview")} alt={`${item.filename} 物件裁切`} loading="lazy" />
+              <AvailableImage className="anomaly-object-preview" src={api.anomalyObjectImageUrl(run.run_id, item.index, "preview")} alt={`${item.filename} 物件裁切`} loading="lazy" />
               <div className="anomaly-object-details">
                 <strong>{item.filename}</strong>
                 <span>{item.label || "未命名類別"} · 物件 {item.obj_index + 1} · {item.verdict === "bad" ? "異常候選" : "正常候選"}</span>

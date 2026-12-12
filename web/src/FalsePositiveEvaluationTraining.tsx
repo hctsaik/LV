@@ -78,6 +78,16 @@ export default function FalsePositiveEvaluationTraining({ caseData, datasets, on
   const [candidateId, setCandidateId] = useState("");
   const [baselineRevision, setBaselineRevision] = useState("1");
   const [candidateRevision, setCandidateRevision] = useState("1");
+  const [modelSource, setModelSource] = useState<"library" | "case">(
+    caseData.runtime_profiles?.baseline && caseData.runtime_profiles?.candidate ? "case" : "library",
+  );
+  const [caseModelRole, setCaseModelRole] = useState<"baseline" | "candidate">("baseline");
+  const [caseModelFolder, setCaseModelFolder] = useState("");
+  const [caseModelFilename, setCaseModelFilename] = useState("");
+  const [caseModelConfig, setCaseModelConfig] = useState(() => JSON.stringify(caseData.runtime_profiles?.baseline ?? {
+    output_format: "classification", class_names: ["good", "defect"], normal_classes: ["good"],
+    input_size: [224, 224], resize: "stretch", threshold: 0.5,
+  }, null, 2));
   const [evaluationSource, setEvaluationSource] = useState<"dataset" | "json">("dataset");
   const [preparedDataset, setPreparedDataset] = useState<PreparedReferenceEvaluation | null>(null);
   const [manifestText, setManifestText] = useState("");
@@ -89,6 +99,8 @@ export default function FalsePositiveEvaluationTraining({ caseData, datasets, on
   const [classNamesText, setClassNamesText] = useState("crack");
   const [selectedImages, setSelectedImages] = useState<string[]>([]);
   const [classAssignments, setClassAssignments] = useState<Record<string, string>>({});
+  const [advancedAssignments, setAdvancedAssignments] = useState(false);
+  const [assignmentJson, setAssignmentJson] = useState("{}");
   const [reviewer, setReviewer] = useState("");
   const [reason, setReason] = useState("");
   const [confirmedComplete, setConfirmedComplete] = useState(false);
@@ -148,21 +160,32 @@ export default function FalsePositiveEvaluationTraining({ caseData, datasets, on
 
   useEffect(() => {
     let current = true;
-    void api.externalModelProfiles().then(({ items }) => {
+    void api.externalModelProfiles().then(async ({ items }) => {
       if (!current) return;
       setProfiles(items);
-      if (items[0]) {
-        setBaselineId(items[0].id);
-        setCandidateId(items[0].id);
-        setBaselineRevision(String(items[0].latest_revision));
-        setCandidateRevision(String(items[0].latest_revision));
-        const names = Array.isArray(items[0].config.class_names)
-          ? items[0].config.class_names as string[]
+      const preferred = items.find((item) => item.id === caseData.model_profile?.id) ?? items[0];
+      if (preferred) {
+        const revision = caseData.model_profile?.id === preferred.id
+          ? caseData.model_profile.revision : preferred.latest_revision;
+        const saved = caseData.evaluation_profile_defaults;
+        setBaselineId(items.some((item) => item.id === saved?.baseline.id) ? saved!.baseline.id : preferred.id);
+        setCandidateId(items.some((item) => item.id === saved?.candidate.id) ? saved!.candidate.id : preferred.id);
+        setBaselineRevision(String(saved?.baseline.revision ?? revision));
+        setCandidateRevision(String(saved?.candidate.revision ?? revision));
+        const selected = revision === preferred.latest_revision ? preferred
+          : await api.externalModelProfile(preferred.id, revision).catch(() => preferred);
+        if (!current) return;
+        const names = Array.isArray(selected.config.class_names)
+          ? selected.config.class_names as string[]
           : [];
-        const normal = Array.isArray(items[0].config.normal_classes)
-          ? items[0].config.normal_classes as string[]
+        const normal = Array.isArray(selected.config.normal_classes)
+          ? selected.config.normal_classes as string[]
           : [];
         const defects = names.filter((name) => !normal.includes(name));
+        if (defects.length) setClassNamesText(defects.join(", "));
+      } else {
+        const config = caseData.runtime_profiles?.baseline;
+        const defects = (config?.class_names ?? []).filter((name) => !(config?.normal_classes ?? []).includes(name));
         if (defects.length) setClassNamesText(defects.join(", "));
       }
     }).catch((reasonValue: unknown) => {
@@ -211,6 +234,7 @@ export default function FalsePositiveEvaluationTraining({ caseData, datasets, on
       }
       const response = await api.startFalsePositiveEvaluation(caseData.id, {
         expected_revision: caseData.revision,
+        model_source: modelSource,
         baseline_profile_id: baselineId,
         baseline_profile_revision: Number(baselineRevision),
         candidate_profile_id: candidateId,
@@ -230,15 +254,52 @@ export default function FalsePositiveEvaluationTraining({ caseData, datasets, on
     }
   }
 
+  async function saveModelDefaults() {
+    if (!baselineId || !candidateId || busy) return;
+    setBusy(true); setError("");
+    try {
+      const updated = await api.saveFalsePositiveEvaluationDefaults(caseData.id, {
+        expected_revision: caseData.revision, baseline_profile_id: baselineId,
+        baseline_profile_revision: Number(baselineRevision), candidate_profile_id: candidateId,
+        candidate_profile_revision: Number(candidateRevision),
+      });
+      onCaseUpdated(updated);
+      setNotice("已將改善前後模型設定保存為此案件預設。");
+    } catch (reasonValue) { setError(errorMessage(reasonValue)); }
+    finally { setBusy(false); }
+  }
+
+  async function saveCaseModel() {
+    setBusy(true); setError("");
+    try {
+      const config: unknown = JSON.parse(caseModelConfig);
+      if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("模型設定須為 JSON 物件。");
+      const updated = await api.saveFalsePositiveCaseModel(caseData.id, {
+        expected_revision: caseData.revision, role: caseModelRole, folder: caseModelFolder,
+        filename: caseModelFilename.trim(), config: config as Record<string, unknown>,
+      });
+      onCaseUpdated(updated);
+      setNotice(`已保存案件${caseModelRole === "baseline" ? "改善前" : "改善後"} ONNX 設定。`);
+      if (updated.runtime_profiles?.baseline && updated.runtime_profiles?.candidate) setModelSource("case");
+    } catch (reasonValue) { setError(errorMessage(reasonValue)); }
+    finally { setBusy(false); }
+  }
+
   async function createTrainingExport(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setBusy(true);
     setError("");
     setNotice("");
     try {
-      const assignments = Object.fromEntries(
-        Object.entries(classAssignments).filter(([, value]) => value),
-      );
+      let assignments = Object.fromEntries(Object.entries(classAssignments).filter(([, value]) => value));
+      if (advancedAssignments) {
+        const parsed: unknown = JSON.parse(assignmentJson);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)
+            || Object.values(parsed).some((value) => typeof value !== "string")) {
+          throw new Error("類別 JSON 必須是區域 ID 對應類別名稱的物件。 ");
+        }
+        assignments = parsed as Record<string, string>;
+      }
       const response = await api.exportFalsePositiveTraining(caseData.id, {
         expected_revision: caseData.revision,
         complete_images: selectedImages,
@@ -320,6 +381,27 @@ export default function FalsePositiveEvaluationTraining({ caseData, datasets, on
       </div>
       <form className="fp-ext-run-form" onSubmit={(event) => void runEvaluation(event)}>
         <h4>固定資料集：改善前後模型成對評估</h4>
+        <details className="fp-ext-wide"><summary>編輯案件內的本機 ONNX 設定</summary>
+          <label>要設定的模型 <select value={caseModelRole} disabled={busy} onChange={(event) => {
+            const role = event.target.value as "baseline" | "candidate";
+            setCaseModelRole(role);
+            setCaseModelConfig(JSON.stringify(caseData.runtime_profiles?.[role] ?? {
+              output_format: "classification", class_names: ["good", "defect"], normal_classes: ["good"],
+              input_size: [224, 224], resize: "stretch", threshold: 0.5,
+            }, null, 2));
+          }}><option value="baseline">改善前</option><option value="candidate">改善後</option></select></label>
+          <label>模型所在資料夾 <input value={api.folderTitle(caseModelFolder)} disabled={busy || caseModelFolder.startsWith("@nativeapp-folder:")} onChange={(event) => setCaseModelFolder(event.target.value)} /></label>
+          {window.cimHost?.chooseFile && <button type="button" className="fp-secondary-button" disabled={busy} onClick={() => void api.chooseNativeFolders().then((folders) => { if (folders.length) setCaseModelFolder(folders[0]); }).catch((errorValue) => setError(errorMessage(errorValue)))}>選擇模型資料夾</button>}
+          <label>ONNX 檔名 <input value={caseModelFilename} disabled={busy} onChange={(event) => setCaseModelFilename(event.target.value)} /></label>
+          <label>模型契約 JSON <textarea rows={8} value={caseModelConfig} disabled={busy} onChange={(event) => setCaseModelConfig(event.target.value)} /></label>
+          <button type="button" className="fp-secondary-button" disabled={busy || !caseModelFolder || !caseModelFilename.trim()} onClick={() => void saveCaseModel()}>檢查並保存案件模型</button>
+        </details>
+        {caseData.runtime_profiles?.baseline && caseData.runtime_profiles?.candidate && <fieldset disabled={busy || evaluationRunning}>
+          <legend>模型設定來源</legend>
+          <label><input type="radio" name="evaluation-model-source" checked={modelSource === "case"} onChange={() => setModelSource("case")} />使用案件已保存的 ONNX 設定</label>
+          <label><input type="radio" name="evaluation-model-source" checked={modelSource === "library"} onChange={() => setModelSource("library")} />從模型庫選擇</label>
+        </fieldset>}
+        {modelSource === "library" && <>
         <label>改善前模型設定
           <select aria-label="評估改善前模型" value={baselineId} disabled={busy || profiles.length === 0} onChange={(event) => setProfile("baseline", event.target.value)}>
             {profiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
@@ -340,6 +422,8 @@ export default function FalsePositiveEvaluationTraining({ caseData, datasets, on
             {candidateRevisions.map((revision) => <option key={revision} value={revision}>v{revision}</option>)}
           </select>
         </label>
+        <button type="button" className="fp-secondary-button" disabled={busy || !baselineId || !candidateId} onClick={() => void saveModelDefaults()}>保存這兩個模型為案件預設</button>
+        </>}
         {evaluationSource === "json" && <>
         <label className="fp-ext-wide">評估清單 JSON
           <input aria-label="評估 JSON 檔案" type="file" accept=".json,application/json" disabled={busy} onChange={(event) => void loadManifestFile(event.target.files?.[0])} />
@@ -361,7 +445,7 @@ export default function FalsePositiveEvaluationTraining({ caseData, datasets, on
             <input aria-label="要求誤逮率下降" type="number" min={0} max={100} step={0.1} value={minFpReduction} disabled={busy} onChange={(event) => setMinFpReduction(event.target.value)} />
           </label>
           <button type="submit" className="run-button" data-testid="fp-run-paired-evaluation" disabled={
-            busy || evaluationRunning || !baselineId || !candidateId || (evaluationSource === "dataset" ? !preparedDataset : !manifestText.trim())
+            busy || evaluationRunning || (modelSource === "library" && (!baselineId || !candidateId)) || (evaluationSource === "dataset" ? !preparedDataset : !manifestText.trim())
           }>
             {busy || evaluationRunning ? "正在逐圖執行兩個模型…" : "執行前後模型評估"}
           </button>
@@ -403,8 +487,9 @@ export default function FalsePositiveEvaluationTraining({ caseData, datasets, on
         <div className={"fp-ext-parity " + (latestEvaluation.gate.status === "passed" ? "fp-ext-parity-matched" : "")}>
           <strong>{gateLabels[latestEvaluation.gate.status] ?? latestEvaluation.gate.status}</strong>
           <span>{latestEvaluation.gate.reasons.join("；")}</span>
-          <span>{latestEvaluation.baseline_profile.name} v{latestEvaluation.baseline_profile.revision} → {latestEvaluation.candidate_profile.name} v{latestEvaluation.candidate_profile.revision} · 資料集 {latestEvaluation.dataset_fingerprint.slice(0, 16)}</span>
+          <span>{latestEvaluation.baseline_profile ? `${latestEvaluation.baseline_profile.name} v${latestEvaluation.baseline_profile.revision}` : "舊版改善前模型"} → {latestEvaluation.candidate_profile ? `${latestEvaluation.candidate_profile.name} v${latestEvaluation.candidate_profile.revision}` : "舊版改善後模型"} · 資料集 {latestEvaluation.dataset_fingerprint.slice(0, 16)}</span>
         </div>
+        {(!latestEvaluation.baseline_profile || !latestEvaluation.candidate_profile) && <details><summary>舊版模型身分</summary><pre>{JSON.stringify({ baseline: latestEvaluation.baseline_identity, candidate: latestEvaluation.candidate_identity }, null, 2)}</pre></details>}
         <div className="fp-ext-table-wrap">
           <table className="fp-ext-table">
             <thead><tr><th>模型</th><th>正常圖</th><th>瑕疵圖</th><th>誤逮</th><th>誤逮率</th><th>漏檢</th><th>漏檢率</th><th>拒判</th></tr></thead>
@@ -429,6 +514,10 @@ export default function FalsePositiveEvaluationTraining({ caseData, datasets, on
           <label className="fp-ext-wide">訓練瑕疵類別順序（逗號分隔）
             <input aria-label="訓練瑕疵類別" value={classNamesText} disabled={busy} onChange={(event) => setClassNamesText(event.target.value)} />
           </label>
+          <label className="fp-ext-wide"><input type="checkbox" checked={advancedAssignments} disabled={busy} onChange={(event) => setAdvancedAssignments(event.target.checked)} />進階：直接貼上區域類別 JSON</label>
+          {advancedAssignments && <label className="fp-ext-wide">真瑕疵區域 ID 對應類別 JSON
+            <textarea aria-label="訓練區域類別 JSON" rows={5} value={assignmentJson} disabled={busy} onChange={(event) => setAssignmentJson(event.target.value)} />
+          </label>}
           <div className="fp-ext-wide fp-ext-training-images">
             <strong>已確認整張標註完整的影像</strong>
             {images.map((image) => <label key={image.sha256}>
@@ -440,7 +529,7 @@ export default function FalsePositiveEvaluationTraining({ caseData, datasets, on
             <table className="fp-ext-table"><thead><tr><th>區域</th><th>影像</th><th>範圍</th><th>覆核</th><th>人工訓練類別</th></tr></thead>
               <tbody>{rows.map((row) => <tr key={row.id}>
                 <td>{row.id}</td><td>{row.sourceName}</td><td>{row.roi.map((value) => value.toFixed(3)).join(", ")}</td><td>{row.verdict}</td>
-                <td>{row.verdict === "defect" ? <select aria-label={"訓練類別 " + row.id} value={classAssignments[row.id] || ""} disabled={busy || classNames.length === 0} onChange={(event) => setClassAssignments((current) => ({ ...current, [row.id]: event.target.value }))}>
+                <td>{row.verdict === "defect" && !advancedAssignments ? <select aria-label={"訓練類別 " + row.id} value={classAssignments[row.id] || ""} disabled={busy || classNames.length === 0} onChange={(event) => setClassAssignments((current) => ({ ...current, [row.id]: event.target.value }))}>
                   <option value="">請人工指定</option>{classNames.map((name) => <option key={name} value={name}>{name}</option>)}
                 </select> : "—"}</td>
               </tr>)}</tbody>

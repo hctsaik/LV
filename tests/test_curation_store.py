@@ -61,6 +61,36 @@ def test_curation_store_distinguishes_objects_from_the_same_image(tmp_path: Path
     assert items[0]["id"] != items[1]["id"]
 
 
+def test_curation_keeps_distinct_snapshots_but_deduplicates_the_same_observation(tmp_path: Path):
+    image = tmp_path / "image.png"
+    store = CurationStore(tmp_path / "curation_log.jsonl")
+    original = {**_entry(image, level="object", obj_index=0), "crop_path": str(tmp_path / ("1" * 64 + ".jpg"))}
+    updated = {**original, "sha256": "b" * 64, "bbox": [0.7, 0.5, 0.25, 0.25],
+               "crop_path": str(tmp_path / ("2" * 64 + ".jpg"))}
+    assert store.add([original, {**original, "source": "search"}, updated]) == (2, 1)
+    ids = [row["id"] for row in store.list_items()]
+    assert len(set(ids)) == 2
+    assert store.set_reason([ids[0]], "first observation") == 1
+    assert store.list_items()[0]["reason"] == "first observation"
+    assert store.remove(ids[1]) is True
+    assert [row["id"] for row in CurationStore(store.path).list_items()] == ids[:1]
+    assert store.add([{**original, "label": "corrected"}]) == (1, 0)
+
+
+def test_historical_curation_id_survives_reload_and_mode_switch(tmp_path: Path):
+    path = tmp_path / "curation_log.jsonl"
+    legacy_id = "a" * 64
+    legacy = {**_entry(tmp_path / "image.png", level="object", obj_index=0), "id": legacy_id}
+    path.write_text(json.dumps({"event": "add", "id": legacy_id, "item": legacy}) + "\n", encoding="utf-8")
+    store = CurationStore(path)
+    assert store.list_items()[0]["id"] == legacy_id
+    snapshot = store.snapshot_and_clear()
+    assert store.restore_snapshot(snapshot) == (1, 0)
+    assert CurationStore(path).set_reason([legacy_id], "historical") == 1
+    assert CurationStore(path).list_items()[0]["reason"] == "historical"
+    assert CurationStore(path).remove(legacy_id)
+
+
 def test_curation_store_surfaces_corrupt_log_without_overwriting_it(tmp_path: Path):
     log = tmp_path / "curation_log.jsonl"
     original = '{"event":"add"}\nnot-json\n'

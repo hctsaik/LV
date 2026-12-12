@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import warnings as warning_filters
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -14,7 +16,7 @@ from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from sklearn.exceptions import ConvergenceWarning
 
-from _utils import extract_embeddings, load_model
+from _utils import _DEFAULT_MODELS_DIR, extract_embeddings, load_model
 from interaction import discover_yolo_objects
 from object_eval import DEFAULT_CANDIDATES, DEFAULT_POLICY, classes_for, embed_objects, run_autotune
 from react_visualize import (JobCancelled, VisualizationInputError, _store_object_crop,
@@ -58,6 +60,20 @@ def _normalize_object_policy(value: dict | None) -> dict | None:
 def _check_cancelled(cancelled: Callable[[], bool] | None) -> None:
     if cancelled is not None and cancelled():
         raise JobCancelled()
+
+
+@contextmanager
+def _tuning_lock(lock, cancelled):
+    if lock is None:
+        yield
+        return
+    while not lock.acquire(timeout=0.2):
+        _check_cancelled(cancelled)
+    try:
+        _check_cancelled(cancelled)
+        yield
+    finally:
+        lock.release()
 
 
 def _resolve_folders(values: Sequence[str | Path], side: str) -> list[Path]:
@@ -131,6 +147,21 @@ def _resolve_group(values: Sequence[str | Path], side: str):
     return folders, readable, name, notes, len(unreadable)
 
 
+def _group_class_names(paths: Sequence[Path], roots: Sequence[Path], side: str) -> list[str] | None:
+    """Resolve each image directory and reject conflicting class ID mappings."""
+    found = []
+    for folder in dict.fromkeys(path.parent for path in paths):
+        names = classes_for(folder)
+        if names and names not in found:
+            found.append(names)
+    if len(found) > 1:
+        raise ComparisonInputError(
+            f"CLASS_NAMES_MISMATCH_{side}",
+            f"Group {side} contains incompatible class lists. Compare matching datasets separately or specify class names.",
+        )
+    return found[0] if found else classes_for(roots[0])
+
+
 def _content_keys(paths: Sequence[Path]) -> list[str]:
     output = []
     for path in paths:
@@ -160,6 +191,43 @@ def _cache_key(paths: Sequence[Path], model: str, unit: str, content_keys=None) 
         digest.update(str(path.resolve()).encode("utf-8"))
         digest.update(key.encode("ascii"))
     return digest.hexdigest()
+
+
+def _comparison_model_identity(model: str, loader: Callable) -> str:
+    """Bind reuse to the model files actually selected by the shared loader."""
+    root = _DEFAULT_MODELS_DIR
+    if model.startswith("chinese-clip"):
+        model_dir = root / model
+        files = sorted(path for path in model_dir.rglob("*") if path.is_file()) if model_dir.exists() else []
+    else:
+        nested = root / model / f"{model}.pth"
+        loose = root / f"{model}.pth"
+        files = [nested] if nested.is_file() else [loose] if loose.is_file() else []
+    value = hashlib.sha256()
+    value.update(model.encode())
+    # Injected loaders are scoped to the owning worker and must not share with
+    # another extractor, even when they use the same display name.
+    if loader is not load_model:
+        value.update(str(id(loader)).encode())
+    for path, content_hash in zip(files, _content_keys(files)):
+        value.update(str(path.resolve()).encode())
+        value.update(content_hash.encode())
+    return value.hexdigest()
+
+
+def _comparison_tuning_identity(model: str, model_identity: str, paths_a, paths_b,
+                                hashes_a, hashes_b, names_a, names_b, meta_a, meta_b) -> str:
+    def objects(meta):
+        return [{"path": str(Path(row["image_path"]).resolve()), "index": int(row["obj_index"]),
+                 "class_id": int(row["class_id"]), "label": row["label"],
+                 "bbox": [float(value) for value in row["bbox"]], "score": row.get("score")}
+                for row in meta]
+    value = {"version": 1, "model": model, "model_identity": model_identity,
+             "a": [(str(path), hashes_a[path]) for path in paths_a],
+             "b": [(str(path), hashes_b[path]) for path in paths_b],
+             "names_a": names_a, "names_b": names_b, "objects_a": objects(meta_a), "objects_b": objects(meta_b),
+             "candidates": DEFAULT_CANDIDATES}
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()).hexdigest()
 
 
 def _group_embedding(paths, model, loader, cache_path, progress, offset, total, cancelled, content_keys=None):
@@ -228,6 +296,8 @@ def run_comparison(
     progress: Callable[[str, int, int, str], None] | None = None,
     cancelled: Callable[[], bool] | None = None,
     snapshot_object_crops: bool = False,
+    tuning_cache: dict | None = None,
+    tuning_lock=None,
 ) -> dict:
     """Run current LV Compare semantics without importing the Streamlit UI."""
     if unit not in {"whole", "object"}:
@@ -279,8 +349,9 @@ def run_comparison(
         b_only: dict[str, int] = {}
     else:
         names_override = [str(name).strip() for name in (class_names or []) if str(name).strip()]
-        names_a = names_override or classes_for(roots_a[0])
-        names_b = names_override or classes_for(roots_b[0])
+        # Dataset roots may contain split-specific class files beside images/.
+        names_a = names_override or _group_class_names(paths_a, roots_a, "A")
+        names_b = names_override or _group_class_names(paths_b, roots_b, "B")
         meta_a = discover_yolo_objects(paths_a, names_a)
         meta_b = discover_yolo_objects(paths_b, names_b)
         if not tune_only and not meta_a:
@@ -296,16 +367,17 @@ def run_comparison(
         small_paths, small_names, small_meta = (paths_a, names_a, meta_a) if tune_a else (paths_b, names_b, meta_b)
         tuned_count = min(800, len(small_meta))
         full_total = 0 if tune_only else len(meta_a) + len(meta_b)
-        autotune_total = len(DEFAULT_CANDIDATES) * tuned_count
+        autotune_total = len(DEFAULT_CANDIDATES) * tuned_count if manual_policy is None else 0
         total = max(1, autotune_total + full_total)
         source_hashes_a = dict(zip(paths_a, _content_keys(paths_a)))
         source_hashes_b = dict(zip(paths_b, _content_keys(paths_b)))
         content_a = _cache_key(paths_a, model, "object", list(source_hashes_a.values()))
         content_b = _cache_key(paths_b, model, "object", list(source_hashes_b.values()))
         object_loader = object_model_loader or load_model
-        tune_dir = _cache_root() / "object" / model / hashlib.sha256(
-            (content_a + content_b).encode("ascii")
-        ).hexdigest() / "autotune"
+        model_identity = _comparison_model_identity(model, object_loader)
+        tuning_identity = _comparison_tuning_identity(model, model_identity, paths_a, paths_b,
+            source_hashes_a, source_hashes_b, names_a, names_b, meta_a, meta_b)
+        tune_dir = _cache_root() / "object" / model / tuning_identity / "autotune"
 
         def tune_progress(candidate, candidate_count, policy_value, done, count):
             _check_cancelled(cancelled)
@@ -314,10 +386,42 @@ def run_comparison(
                 progress("autotune", stage_done, total,
                          f"Tuning object settings ({candidate + 1}/{candidate_count}) · {done}/{count}")
 
-        autotune_rows, automatic_policy, _fingerprint = run_autotune(
-            small_paths, small_names, model=model, cache_dir=tune_dir,
-            progress=tune_progress, model_loader=object_loader,
-        )
+        def verify_tuning_source():
+            _, current_paths_a, *_ = _resolve_group(folders_a, "A")
+            _, current_paths_b, *_ = _resolve_group(folders_b, "B")
+            if current_paths_a != paths_a or current_paths_b != paths_b:
+                raise ComparisonInputError("SOURCE_CHANGED", "量測期間資料夾內容已變更，請重新量測。")
+            current_a = dict(zip(paths_a, _content_keys(paths_a)))
+            current_b = dict(zip(paths_b, _content_keys(paths_b)))
+            current_names_a = names_override or _group_class_names(paths_a, roots_a, "A")
+            current_names_b = names_override or _group_class_names(paths_b, roots_b, "B")
+            current_meta_a = discover_yolo_objects(paths_a, current_names_a)
+            current_meta_b = discover_yolo_objects(paths_b, current_names_b)
+            current_key = _comparison_tuning_identity(model, _comparison_model_identity(model, object_loader),
+                paths_a, paths_b, current_a, current_b, current_names_a, current_names_b, current_meta_a, current_meta_b)
+            if current_key != tuning_identity:
+                raise ComparisonInputError("SOURCE_CHANGED", "量測期間影像、標註或模型已變更，請重新量測。")
+
+        autotune_rows, automatic_policy = [], None
+        if manual_policy is None:
+            with _tuning_lock(tuning_lock, cancelled):
+                verify_tuning_source()
+                cached = tuning_cache.get(tuning_identity) if tuning_cache is not None and not tune_only else None
+                if cached is not None:
+                    autotune_rows, automatic_policy = cached
+                    if progress is not None:
+                        progress("autotune", autotune_total, total, "Using the previously measured object settings")
+                else:
+                    autotune_rows, automatic_policy, _fingerprint = run_autotune(
+                        small_paths, small_names, model=model, cache_dir=tune_dir,
+                        progress=tune_progress, model_loader=object_loader,
+                    )
+                    _check_cancelled(cancelled)
+                    if tuning_cache is not None and autotune_rows:
+                        verify_tuning_source()
+                        if len(tuning_cache) >= 8 and tuning_identity not in tuning_cache:
+                            tuning_cache.pop(next(iter(tuning_cache)))
+                        tuning_cache[tuning_identity] = (autotune_rows, automatic_policy)
         if not automatic_policy:
             automatic_policy = dict(DEFAULT_POLICY)
         policy = manual_policy or automatic_policy
@@ -370,7 +474,7 @@ def run_comparison(
                     except VisualizationInputError as exc:
                         raise ComparisonInputError("CROP_CACHE_FAILED", str(exc)) from exc
             crop_paths.append(side_crops)
-            cache_path = _cache_root() / "object" / model / cache_key / (
+            cache_path = _cache_root() / "object" / model / tuning_identity / cache_key / (
                 f"{policy['pad']}_{policy['target_res']}_{policy['head']}.npz"
             )
             local_done = 0

@@ -988,7 +988,7 @@ def test_lv_web_02_obj_01_no_shared_classes_shows_visible_error(tmp_path: Path, 
         thread.join(timeout=10)
 
 
-def test_lv_web_02_state_01_filters_reset_selection_and_compare_images_handoff_visible_journey(
+def test_lv_web_02_state_01_filters_preserve_selection_and_compare_images_handoff_visible_journey(
     tmp_path: Path, monkeypatch,
 ):
     roots = [tmp_path / "det-a", tmp_path / "det-b"]
@@ -1081,8 +1081,9 @@ def test_lv_web_02_state_01_filters_reset_selection_and_compare_images_handoff_v
                 max_confidence.press("ArrowLeft")
             expect(page.get_by_text("Confidence 0.00–0.50")).to_be_visible()
             expect(points).to_have_count(3, timeout=60_000)
-            expect(page.get_by_test_id("comparison-focused-record")).to_have_count(0)
-            expect(page.locator(".clear-selection")).to_have_count(0)
+            expect(page.get_by_test_id("comparison-focused-record")).to_contain_text("group-1.png")
+            expect(page.locator(".clear-selection")).to_have_count(1)
+            expect(page.get_by_role("heading", name="Selected records (1)")).to_be_visible()
             expect(page.get_by_test_id("comparison-plot-3d").locator('[data-testid="comparison-point"][aria-pressed="true"]')).to_have_count(0)
 
             expect(page.get_by_role("slider", name="Number of blocks")).to_have_count(0)

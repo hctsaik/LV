@@ -4,6 +4,7 @@ import Plotly from "plotly.js-dist-min";
 import type { Data, Layout, PlotMouseEvent, PlotSelectionEvent } from "plotly.js";
 import { api, type AnomalyCostCurve, type AnomalyMethodComparison, type AnomalyMethodMetadata, type AnomalyMethodSlot, type AnomalyMethodSlots, type AnomalyObjectFilters, type AnomalyProjection, type AnomalyProjectionPoint, type AnomalyRun } from "./api";
 import { useUiLanguage } from "./UiLanguage";
+import AvailableImage from "./AvailableImage";
 import { plotlyToolbar } from "./plotlyToolbar";
 import { streamlitTurboColorscale } from "./visualizeChartPresentation";
 import "./anomalyScoreCharts.css";
@@ -30,10 +31,11 @@ function projectionTrace(type: "scatter" | "scattergl", points: AnomalyProjectio
 
 type AnomalyMarkSelection = (indices: number[], verdict: "good" | "bad") => void;
 
-function ScoreScatter({ run, filters, onQueueCandidates, onMarkSelection, training = false, disabled = false }: {
+function ScoreScatter({ run, filters, onQueueCandidates, onAddToCuration, onMarkSelection, training = false, disabled = false }: {
   run: Pick<AnomalyRun, "run_id" | "revision"> & Partial<Pick<AnomalyRun, "score_mode">>;
   filters: AnomalyObjectFilters;
   onQueueCandidates?: (indices: number[]) => void;
+  onAddToCuration?: (indices: number[]) => void;
   onMarkSelection: AnomalyMarkSelection;
   training?: boolean;
   disabled?: boolean;
@@ -47,6 +49,7 @@ function ScoreScatter({ run, filters, onQueueCandidates, onMarkSelection, traini
   const [selection, setSelection] = useState<number[]>([]);
   const [selectionRevision, setSelectionRevision] = useState(1);
   const [selectionNotice, setSelectionNotice] = useState("");
+  const [galleryHeight, setGalleryHeight] = useState(400);
   const { run_id: runId, revision } = run;
   useEffect(() => {
     const controller = new AbortController();
@@ -162,6 +165,8 @@ function ScoreScatter({ run, filters, onQueueCandidates, onMarkSelection, traini
               onQueueCandidates(selection);
               setSelectionNotice(`已選取 ${selection.length} 個物件。`);
             }}>{training ? "加入策展清單" : "選取這些物件"}</button>}
+            {onAddToCuration && <button type="button" className="secondary-action" disabled={disabled}
+              onClick={() => onAddToCuration(selection)}>將選取物件加入策展</button>}
             {(["good", "bad"] as const).map((verdict) => <button type="button" className="secondary-action" key={verdict}
               data-testid={`${training ? "anomaly-training" : "anomaly-score"}-mark-${verdict}`} disabled={disabled}
               onClick={() => {
@@ -172,15 +177,16 @@ function ScoreScatter({ run, filters, onQueueCandidates, onMarkSelection, traini
           </div>}
         </div>
         {selectionNotice && <p role="status">{selectionNotice}</p>}
-        {selection.length > 0 && <div className="anomaly-gallery" aria-label="選取物件預覽" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(110px, 1fr))", gap: 8 }}>
-          {selection.slice(0, 24).map((index) => <figure key={index}>
-            <img loading="lazy" style={{ width: "100%", maxHeight: 120, objectFit: "contain" }} src={training ? api.anomalyTrainingObjectImageUrl(runId, index) : api.anomalyObjectImageUrl(runId, index, "preview")} alt={byId.get(index)?.filename ?? "物件"} />
+        {selection.length > 0 && <><label>選取物件預覽高度 {galleryHeight}px<input type="range" min="200" max="1000" step="50" value={galleryHeight} onChange={(event) => setGalleryHeight(Number(event.target.value))} /></label>
+        <div className="anomaly-gallery" aria-label="選取物件預覽" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(110px, 1fr))", gap: 8, maxHeight: galleryHeight, overflowY: "auto" }}>
+          {selection.map((index) => <figure key={index}>
+            <AvailableImage loading="lazy" style={{ width: "100%", maxHeight: 120, objectFit: "contain" }} src={training ? api.anomalyTrainingObjectImageUrl(runId, index) : api.anomalyObjectImageUrl(runId, index, "preview")} alt={byId.get(index)?.filename ?? "物件"} />
             <figcaption>{byId.get(index)?.filename}</figcaption>
           </figure>)}
-        </div>}
+        </div></>}
         {inspected && <figure className="anomaly-projected-preview" data-testid={training ? "anomaly-training-projected-preview" : "anomaly-projected-preview"}>
-          <img src={training ? api.anomalyTrainingObjectImageUrl(runId, inspected.index) : api.anomalyObjectImageUrl(runId, inspected.index, run.score_mode === "patch" && heatmapFailedIndex !== inspected.index ? "heatmap" : "preview")} alt={`${inspected.filename} 物件預覽`} onError={() => {
-            if (!training && run.score_mode === "patch") setHeatmapFailedIndex(inspected.index);
+          <AvailableImage src={training ? api.anomalyTrainingObjectImageUrl(runId, inspected.index) : api.anomalyObjectImageUrl(runId, inspected.index, run.score_mode === "patch" && heatmapFailedIndex !== inspected.index ? "heatmap" : "preview")} alt={`${inspected.filename} 物件預覽`} onError={() => {
+            if (!training && run.score_mode === "patch" && heatmapFailedIndex !== inspected.index) setHeatmapFailedIndex(inspected.index);
           }} />
           {heatmapFailedIndex === inspected.index && <p role="status">無法產生此物件的異常熱圖，顯示裁切影像。</p>}
           <figcaption><strong>{inspected.filename}</strong><span>{inspected.label || "未命名類別"} · 物件 {inspected.obj_index + 1} · {verdictLabel(inspected.verdict)} · 異常分數 {inspected.score.toFixed(3)}</span></figcaption>
@@ -372,16 +378,17 @@ function MethodComparison({ run, draftConfirmed }: { run: AnomalyRun; draftConfi
   </details>;
 }
 
-export default function AnomalyScoreCharts({ run, filters, onQueueCandidates, onMarkSelection, disabled, draftConfirmed }: {
+export default function AnomalyScoreCharts({ run, filters, onQueueCandidates, onAddToCuration, onMarkSelection, disabled, draftConfirmed }: {
   run: AnomalyRun;
   filters: AnomalyObjectFilters;
   onQueueCandidates: (indices: number[]) => void;
+  onAddToCuration: (indices: number[]) => void;
   onMarkSelection: AnomalyMarkSelection;
   disabled: boolean;
   draftConfirmed: Record<string, "good" | "bad" | "">;
 }) {
   return <>
-    <ScoreScatter run={run} filters={filters} onQueueCandidates={onQueueCandidates} onMarkSelection={onMarkSelection} disabled={disabled} />
+    <ScoreScatter run={run} filters={filters} onQueueCandidates={onQueueCandidates} onAddToCuration={onAddToCuration} onMarkSelection={onMarkSelection} disabled={disabled} />
     <MethodComparison run={run} draftConfirmed={draftConfirmed} />
     <ThresholdCost run={run} draftConfirmed={draftConfirmed} />
   </>;

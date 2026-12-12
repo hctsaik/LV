@@ -1,6 +1,7 @@
-import { useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import {
   api,
+  localApiUrl,
   type ClassSimilarityBoxSummary,
   type ClassSimilarityItem,
   type ClassSimilarityMetric,
@@ -66,7 +67,7 @@ function PrecisionRecallPlot({ points, operatingPoint }: {
 }
 
 function ScatterPlot({
-  items, rows, labels, metric, metricLabel, domain, threshold, candidateIds, selectedIds,
+  items, rows, labels, metric, metricLabel, domain, threshold, candidateIds, selectedIds, selectionMode,
   onInspect, onBoxSelect,
 }: {
   items: ClassSimilarityScatterItem[];
@@ -78,6 +79,7 @@ function ScatterPlot({
   threshold: number | null;
   candidateIds: Set<string>;
   selectedIds: string[];
+  selectionMode: "box" | "lasso";
   onInspect: (recordId: string) => void;
   onBoxSelect: (recordIds: string[]) => void;
 }) {
@@ -99,6 +101,8 @@ function ScatterPlot({
   const maxLabelLength = Math.max(3, Math.floor((step - 4) / 8));
   const startRef = useRef<{ x: number; y: number } | null>(null);
   const draggedRef = useRef(false);
+  const pathRef = useRef<Array<{ x: number; y: number }>>([]);
+  const [path, setPath] = useState<Array<{ x: number; y: number }>>([]);
   const [drag, setDrag] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
 
   function point(event: ReactPointerEvent<SVGSVGElement>) {
@@ -110,6 +114,8 @@ function ScatterPlot({
     if (event.button !== 0) return;
     const p = point(event);
     startRef.current = p;
+    pathRef.current = [p];
+    setPath([p]);
     draggedRef.current = false;
     setDrag({ x1: p.x, y1: p.y, x2: p.x, y2: p.y });
   }
@@ -122,11 +128,17 @@ function ScatterPlot({
       event.currentTarget.setPointerCapture(event.pointerId);
     }
     setDrag({ x1: startRef.current.x, y1: startRef.current.y, x2: p.x, y2: p.y });
+    if (selectionMode === "lasso") {
+      pathRef.current = [...pathRef.current, p];
+      setPath(pathRef.current);
+    }
   }
 
   function clearDrag() {
     startRef.current = null;
     setDrag(null);
+    pathRef.current = [];
+    setPath([]);
   }
 
   function pointerUp(event: ReactPointerEvent<SVGSVGElement>) {
@@ -138,6 +150,16 @@ function ScatterPlot({
       const y1 = Math.min(start.y, end.y), y2 = Math.max(start.y, end.y);
       const selected = points.filter((item) => {
         const x = xAt(item), y = yAt(item.value);
+        if (selectionMode === "lasso") {
+          const polygon = [...pathRef.current, end];
+          if (polygon.length < 3) return false;
+          let inside = false;
+          for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+            const a = polygon[i], b = polygon[j];
+            if ((a.y > y) !== (b.y > y) && x < (b.x - a.x) * (y - a.y) / (b.y - a.y) + a.x) inside = !inside;
+          }
+          return inside;
+        }
         return x >= x1 && x <= x2 && y >= y1 && y <= y2;
       }).map((item) => item.record_id);
       if (selected.length) onBoxSelect(selected);
@@ -180,7 +202,9 @@ function ScatterPlot({
       <title>{label}</title>{label.length > maxLabelLength ? `${label.slice(0, maxLabelLength - 1)}…` : label}
     </text>)}
     {points.map((item) => <circle key={item.record_id} cx={xAt(item)} cy={yAt(item.value)} r={selected.has(item.record_id) ? 5.5 : 4} className={candidateIds.has(item.record_id) ? "class-similarity-scatter-point candidate" : "class-similarity-scatter-point"} data-record-id={item.record_id} onClick={(event) => { event.stopPropagation(); if (!draggedRef.current) onInspect(item.record_id); }}><title>{`${item.label || t("Unclassified", "未分類")} · ${item.value.toFixed(4)} · ${item.record_id}`}</title></circle>)}
-    {draggedRef.current && drag && <rect x={Math.min(drag.x1, drag.x2)} y={Math.min(drag.y1, drag.y2)} width={Math.abs(drag.x2 - drag.x1)} height={Math.abs(drag.y2 - drag.y1)} className="class-similarity-scatter-selection" />}
+    {draggedRef.current && drag && (selectionMode === "lasso"
+      ? <polygon points={path.map((p) => `${p.x},${p.y}`).join(" ")} className="class-similarity-scatter-selection" />
+      : <rect x={Math.min(drag.x1, drag.x2)} y={Math.min(drag.y1, drag.y2)} width={Math.abs(drag.x2 - drag.x1)} height={Math.abs(drag.y2 - drag.y1)} className="class-similarity-scatter-selection" />)}
     <text x={(left + right) / 2} y={height - 5} textAnchor="middle" className="class-similarity-scatter-axis">類別</text>
     <text transform={`translate(15 ${(top + bottom) / 2}) rotate(-90)`} textAnchor="middle" className="class-similarity-scatter-axis">{metricLabel}</text>
   </svg>;
@@ -210,6 +234,7 @@ export default function ClassSimilarityWorkspace({ runId, modelId, unit, records
   const [metric, setMetric] = useState<ClassSimilarityMetric>("margin");
   const [visibleClasses, setVisibleClasses] = useState<string[]>([]);
   const [axisMode, setAxisMode] = useState<"full" | "data">("full");
+  const [selectionMode, setSelectionMode] = useState<"box" | "lasso">("box");
   const [onlyCandidates, setOnlyCandidates] = useState(false);
   const [onlyNegative, setOnlyNegative] = useState(false);
   const [confusionFilter, setConfusionFilter] = useState<"tp" | "fp" | "fn" | "tn" | null>(null);
@@ -219,7 +244,7 @@ export default function ClassSimilarityWorkspace({ runId, modelId, unit, records
   const [result, setResult] = useState<ClassSimilarityResult | null>(null);
   const [error, setError] = useState("");
   const [selected, setSelected] = useState<ClassSimilarityItem | null>(null);
-  const [visibleRows, setVisibleRows] = useState(40);
+  const [page, setPage] = useState(1);
   const [busy, setBusy] = useState(false);
   const [threshold, setThreshold] = useState(0);
   const [candidateMode, setCandidateMode] = useState<"threshold" | "none" | "all_eligible">("threshold");
@@ -232,6 +257,7 @@ export default function ClassSimilarityWorkspace({ runId, modelId, unit, records
   const [evaluationPreview, setEvaluationPreview] = useState<ClassSimilarityEvaluationPreview | null>(null);
   const [evaluationBusy, setEvaluationBusy] = useState(false);
   const [evaluationMessage, setEvaluationMessage] = useState("");
+  const [evaluationManifest, setEvaluationManifest] = useState<Record<string, unknown> | null>(null);
   const [reportBusy, setReportBusy] = useState(false);
 
   const candidateIds = useMemo(() => {
@@ -312,6 +338,32 @@ export default function ClassSimilarityWorkspace({ runId, modelId, unit, records
     && evaluationPreview.policy.threshold === currentPolicy.threshold;
   const heldoutLocked = evaluationPreview?.evaluation?.purpose === "heldout"
     && evaluationPreview.frozen_policy !== null;
+  const pendingItems = useMemo(() => {
+    if (!evaluationManifest || !evaluationPreview?.evaluation) return [];
+    const reviews = Array.isArray(evaluationManifest.reviews) ? evaluationManifest.reviews : [];
+    const reviewed = new Map(reviews.filter((row): row is { record_id: string; verdict: string } =>
+      typeof row === "object" && row !== null && typeof row.record_id === "string")
+      .map((row) => [row.record_id, row.verdict]));
+    return evaluationPreview.evaluation.frozen_ids
+      .filter((id) => !reviewed.has(id) || reviewed.get(id) === "unreviewed")
+      .map((id) => itemById.get(id)).filter((item): item is ClassSimilarityItem => Boolean(item)).slice(0, 20);
+  }, [evaluationManifest, evaluationPreview, itemById]);
+
+  useEffect(() => {
+    if (!jobId || !evaluationPreview?.evaluation || heldoutLocked || evaluationPreviewIsCurrent) return;
+    let cancelled = false;
+    const policy = { mode: candidateMode, threshold: candidateMode === "threshold" ? threshold : null, comparator: "lt" as const, score: "margin" as const };
+    const timer = window.setTimeout(() => {
+      api.previewClassSimilarityEvaluation(jobId, policy).then((preview) => {
+        if (!cancelled) setEvaluationPreview(preview);
+      }).catch((reason) => {
+        if (!cancelled) setEvaluationMessage(reason instanceof Error ? reason.message : "無法評估目前門檻。");
+      });
+    }, 200);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [jobId, candidateMode, threshold, evaluationPreview?.evaluation, evaluationPreviewIsCurrent, heldoutLocked]);
+
+  useEffect(() => { setPage(1); }, [onlyCandidates, onlyNegative, confusionFilter, result]);
 
   async function calculate() {
     if (busy) return;
@@ -322,8 +374,9 @@ export default function ClassSimilarityWorkspace({ runId, modelId, unit, records
     setSelectedIds([]);
     setCartMessage("");
     setEvaluationPreview(null);
+    setEvaluationManifest(null);
     setEvaluationMessage("");
-    setVisibleRows(40);
+    setPage(1);
     try {
       const created = await api.createClassSimilarityJob(runId, { model_id: modelId, k, analysis_split: analysisSplit });
       setJobId(created.job_id);
@@ -432,6 +485,7 @@ export default function ClassSimilarityWorkspace({ runId, modelId, unit, records
       const manifest = JSON.parse(await file.text()) as Record<string, unknown>;
       const preview = await api.importClassSimilarityEvaluation(jobId, manifest, currentPolicy);
       setEvaluationPreview(preview);
+      setEvaluationManifest(manifest);
       setEvaluationPurpose(preview.evaluation?.purpose || "tuning");
       if (preview.evaluation?.purpose === "heldout") {
         setCandidateMode(preview.policy.mode);
@@ -442,10 +496,26 @@ export default function ClassSimilarityWorkspace({ runId, modelId, unit, records
         : t("Tuning review set validated against this Visualize source snapshot.", "調校覆核集已與本次資料快照核對。"));
     } catch (reason) {
       setEvaluationPreview(null);
+      setEvaluationManifest(null);
       setEvaluationMessage(t(reason instanceof Error ? reason.message : "Could not validate this review JSON.", "無法驗證覆核 JSON。請確認格式、資料快照與覆核目的。"));
     } finally {
       setEvaluationBusy(false);
     }
+  }
+
+  async function switchToTuning() {
+    if (!jobId || !evaluationManifest || evaluationBusy) return;
+    setEvaluationBusy(true);
+    try {
+      const manifest = { ...evaluationManifest, purpose: "tuning" };
+      const preview = await api.importClassSimilarityEvaluation(jobId, manifest, currentPolicy);
+      setEvaluationManifest(manifest);
+      setEvaluationPreview(preview);
+      setEvaluationPurpose("tuning");
+      setEvaluationMessage("已切換為門檻調校資料。此資料不得再作為獨立驗證集。 ");
+    } catch (reason) {
+      setEvaluationMessage(reason instanceof Error ? reason.message : "無法切換至門檻調校。");
+    } finally { setEvaluationBusy(false); }
   }
 
   async function previewEvaluation() {
@@ -590,6 +660,9 @@ export default function ClassSimilarityWorkspace({ runId, modelId, unit, records
                 <option value="full">{t("Full metric range", "指標完整範圍")}</option><option value="data">{t("Visible data range", "依顯示資料縮放")}</option>
               </select></label>
               <button type="button" className="secondary-action" onClick={() => setAxisMode("full")}>{t("Reset full range", "重設完整範圍")}</button>
+              <label><span>{t("Selection", "選取方式")}</span><select aria-label={t("Selection mode", "選取方式")} value={selectionMode} onChange={(event) => setSelectionMode(event.target.value as "box" | "lasso")}>
+                <option value="box">{t("Box", "框選")}</option><option value="lasso">{t("Lasso", "套索")}</option>
+              </select></label>
             </div>
             <p className="class-similarity-empty">{visibleClasses.length ? t(`Showing ${visibleClasses.length} class(es); analysis and candidate counts still use all records.`, `圖表顯示 ${visibleClasses.length} 個類別。分析與候選統計以全體紀錄計算。`) : t("No class filter is selected; showing every class.", "目前顯示所有類別。")}</p>
             <div className="class-similarity-chart-key">
@@ -609,10 +682,11 @@ export default function ClassSimilarityWorkspace({ runId, modelId, unit, records
               threshold={activeThreshold}
               candidateIds={candidateIdSet}
               selectedIds={selectedIds}
+              selectionMode={selectionMode}
               onInspect={(recordId) => setSelected(itemById.get(recordId) || null)}
               onBoxSelect={(recordIds) => setSelectedIds((current) => [...new Set([...current, ...recordIds])])}
             />
-            <p className="class-similarity-chart-instructions">拖曳框選可加入多個資料點。點一下可查看對應紀錄。</p>
+            <p className="class-similarity-chart-instructions">拖曳框選或套索可加入多個資料點。點一下可查看對應紀錄。</p>
             <details className="class-similarity-class-summary">
               <summary>{t("Per-class candidate summary", "各類候選摘要")}</summary>
               <table><thead><tr><th>{t("Class", "類別")}</th><th>{t("Records", "紀錄")}</th><th>{t("Scored", "有分數")}</th><th>{t("Candidates", "候選")}</th><th>{t("Candidate ratio", "候選比例")}</th></tr></thead>
@@ -668,6 +742,7 @@ export default function ClassSimilarityWorkspace({ runId, modelId, unit, records
               </select></label>
               <button type="button" className="secondary-action" onClick={() => void downloadEvaluationTemplate()} disabled={evaluationBusy || (evaluationScope === "selected" && !selectedIds.length)}>{t("Download evaluation template", "下載覆核範本")}</button>
               <label className="class-similarity-file-input"><span>{t("Upload reviewed JSON", "上傳覆核結果 JSON")}</span><input aria-label={t("Upload class similarity evaluation JSON", "上傳類別相似度覆核結果 JSON")} type="file" accept="application/json,.json" disabled={evaluationBusy} onChange={(event) => { void importEvaluationFile(event.target.files?.[0]); event.currentTarget.value = ""; }} /></label>
+              {heldoutLocked && <button type="button" className="secondary-action" disabled={evaluationBusy} onClick={() => void switchToTuning()}>將此覆核集用於門檻調校</button>}
               {evaluationPreview?.evaluation && <button type="button" className="secondary-action" onClick={() => void previewEvaluation()} disabled={evaluationBusy}>{evaluationBusy ? t("Calculating…", "計算中…") : t("Evaluate current threshold", "評估目前門檻")}</button>}
               {evaluationPreview?.evaluation?.purpose === "tuning" && <button type="button" className="secondary-action" onClick={() => void saveOperatingPoint()} disabled={evaluationBusy || evaluationPreview.counts?.status !== "ready"}>{t("Save operating point", "儲存目前門檻")}</button>}
               {evaluationPreview?.frozen_policy && <button type="button" className="secondary-action" onClick={() => void restoreOperatingPoint()} disabled={evaluationBusy}>{t("Restore saved operating point", "還原已儲存門檻")}</button>}
@@ -681,6 +756,13 @@ export default function ClassSimilarityWorkspace({ runId, modelId, unit, records
                 <span><strong>{evaluationPreview.counts?.precision === null || evaluationPreview.counts?.precision === undefined ? "—" : evaluationPreview.counts.precision.toFixed(3)}</strong> {t("precision", "精確率")}</span>
                 <span><strong>{evaluationPreview.counts?.recall === null || evaluationPreview.counts?.recall === undefined ? "—" : evaluationPreview.counts.recall.toFixed(3)}</strong> {t("recall", "召回率")}</span>
               </div>
+              {pendingItems.length > 0 && <div aria-label="待覆核紀錄">
+                <strong>待覆核紀錄（最多顯示 20 筆）</strong>
+                {pendingItems.map((item) => <button type="button" className="secondary-action" key={item.record_id} onClick={() => {
+                  setSelected(item);
+                  document.getElementById("class-similarity-selected-evidence")?.scrollIntoView({ behavior: "smooth", block: "start" });
+                }}>{item.filename}{unit === "object" && item.obj_index !== null ? ` · 物件 ${item.obj_index + 1}` : ""}</button>)}
+              </div>}
               {evaluationPreview.counts?.status === "ready" ? <div className="class-similarity-confusion-drill" aria-label={t("Filter records by confusion category", "依真陽性、偽陽性、偽陰性或真陰性篩選")}>{(["tp", "fp", "fn", "tn"] as const).map((key) => <button type="button" className={confusionFilter === key ? "active" : ""} key={key} onClick={() => setConfusionFilter((current) => current === key ? null : key)}>{key.toUpperCase()} {evaluationPreview.counts?.[key]}</button>)}<span>{evaluationPreview.evaluation.purpose === "heldout" ? t("heldout", "獨立驗證") : t("tuning", "門檻調校")}</span></div> : <p className="class-similarity-empty">{t(`Precision / Recall unavailable: ${unavailableReason || "review enough frozen items first"}.`, `暫無精確率與召回率。${unavailableReasons[unavailableReason || ""] || "請先完成足夠的人工覆核"}。`)}</p>}
               {evaluationPreview.evaluation.purpose === "tuning" && <div className="class-similarity-pr-panel">
                 <h3>PR 曲線（找出誤標）</h3>
@@ -711,7 +793,7 @@ export default function ClassSimilarityWorkspace({ runId, modelId, unit, records
               <div className="class-similarity-table-scroll">
                 <table>
                   <thead><tr><th>{t("Image / object", "影像／物件")}</th><th>{t("Class", "類別")}</th><th>{t("Same", "同類")}</th><th>{t("Rival", "最相近異類")}</th><th>{t("Margin", "差值")}</th><th>{t("Status", "狀態")}</th></tr></thead>
-                  <tbody>{rows.slice(0, visibleRows).map((item) => (
+                  <tbody>{rows.slice((Math.min(page, Math.max(1, Math.ceil(rows.length / 50))) - 1) * 50, Math.min(page, Math.max(1, Math.ceil(rows.length / 50))) * 50).map((item) => (
                     <tr key={item.record_id} data-testid="class-similarity-row" data-index={item.index} className={selected?.record_id === item.record_id ? "selected" : ""}>
                       <td><input type="checkbox" aria-label={t(`Select ${item.filename}`, `選取 ${item.filename}`)} checked={selectedIds.includes(item.record_id)} onChange={(event) => setSelectedIds((current) => event.target.checked ? (current.includes(item.record_id) ? current : [...current, item.record_id]) : current.filter((id) => id !== item.record_id))} /><button type="button" className="class-similarity-record-link" onClick={() => setSelected(item)}>{item.filename}{unit === "object" && item.obj_index !== null ? t(` · object ${item.obj_index + 1}`, ` · 物件 ${item.obj_index + 1}`) : ""}</button></td>
                       <td>{item.label || "—"}</td>
@@ -723,23 +805,27 @@ export default function ClassSimilarityWorkspace({ runId, modelId, unit, records
                   ))}</tbody>
                 </table>
               </div>
-              {visibleRows < rows.length && <button type="button" className="secondary-action" onClick={() => setVisibleRows((count) => count + 40)}>{t(`Show more (${rows.length - visibleRows} remaining)`, `顯示更多（剩餘 ${rows.length - visibleRows} 筆）`)}</button>}
+              {rows.length > 50 && <label>頁碼 <input aria-label="類別相似度頁碼" type="number" min={1} max={Math.ceil(rows.length / 50)} value={Math.min(page, Math.ceil(rows.length / 50))} onChange={(event) => setPage(Math.max(1, Math.min(Math.ceil(rows.length / 50), Number(event.target.value) || 1)))} /> / {Math.ceil(rows.length / 50)}（每頁 50 筆）</label>}
             </section>
 
-            <aside className="class-similarity-evidence" aria-label={t("Selected similarity evidence", "所選紀錄的相似度證據")}>
+            <aside id="class-similarity-selected-evidence" className="class-similarity-evidence" aria-label={t("Selected similarity evidence", "所選紀錄的相似度證據")}>
               {selected ? (
                 <>
                   <div className="eyebrow">{t("SELECTED RECORD", "已選紀錄")}</div>
                   <h2>{selected.filename}</h2>
-                  <img className="class-similarity-preview" data-testid="class-similarity-preview" src={`/api/v1/runs/${encodeURIComponent(runId)}/images/${selected.index}`} alt={selected.filename} />
+                  <div className="class-similarity-image-pair">
+                    {unit === "object" && <div><strong>物件裁圖</strong><img className="class-similarity-preview" data-testid="class-similarity-crop" src={localApiUrl(`/api/v1/runs/${encodeURIComponent(runId)}/images/${selected.index}/crop`)} alt={`${selected.filename} 物件裁圖`} /></div>}
+                    <div><strong>{unit === "object" ? "來源原圖" : "影像"}</strong><img className="class-similarity-preview" data-testid="class-similarity-preview" src={localApiUrl(`/api/v1/runs/${encodeURIComponent(runId)}/images/${selected.index}`)} alt={selected.filename} /></div>
+                  </div>
                   <p>{selected.label || t("Unlabeled", "未標註")} · {selected.split || t("No split", "無分割")} · {statusName(selected.status)}</p>
                   {selected.rival_class && <p>{t("Closest rival class:", "最相近異類")} <strong>{selected.rival_class}</strong></p>}
+                  {selected.tied_rival_count > 1 && <p>同分異類：{selected.tied_rival_classes.join("、")}</p>}
                   <button type="button" className="secondary-action" onClick={() => onOpenRecord(selected.index)}>{t("Open record in Visualize", "在資料探索檢視")}</button>
                   <div className="class-similarity-neighbors">
                     <h3>{t("Same-class neighbors", "同類近鄰")}</h3>
-                    {selected.same_neighbors.map((neighbor) => <button type="button" className="class-similarity-neighbor" key={`${neighbor.index}-same`} onClick={() => onOpenRecord(neighbor.index)}><img src={`/api/v1/runs/${encodeURIComponent(runId)}/images/${neighbor.index}/thumbnail`} alt="" /><span>{neighbor.filename}<small>{neighbor.label} · {t("cosine", "餘弦相似度")} {neighbor.cosine.toFixed(4)}</small></span></button>)}
+                    {selected.same_neighbors.map((neighbor) => <button type="button" className="class-similarity-neighbor" key={`${neighbor.index}-same`} onClick={() => { const item = (result?.items || []).find((row) => row.index === neighbor.index); if (item) setSelected(item); else onOpenRecord(neighbor.index); }}><img src={localApiUrl(`/api/v1/runs/${encodeURIComponent(runId)}/images/${neighbor.index}/${unit === "object" ? "crop" : "thumbnail"}`)} alt="" /><span>{neighbor.filename}<small>{neighbor.label} · {t("cosine", "餘弦相似度")} {neighbor.cosine.toFixed(4)}</small></span></button>)}
                     <h3>{t("Rival-class neighbors", "最相近異類的近鄰")}</h3>
-                    {selected.rival_neighbors.map((neighbor) => <button type="button" className="class-similarity-neighbor" key={`${neighbor.index}-rival`} onClick={() => onOpenRecord(neighbor.index)}><img src={`/api/v1/runs/${encodeURIComponent(runId)}/images/${neighbor.index}/thumbnail`} alt="" /><span>{neighbor.filename}<small>{neighbor.label} · {t("cosine", "餘弦相似度")} {neighbor.cosine.toFixed(4)}</small></span></button>)}
+                    {selected.rival_neighbors.map((neighbor) => <button type="button" className="class-similarity-neighbor" key={`${neighbor.index}-rival`} onClick={() => { const item = (result?.items || []).find((row) => row.index === neighbor.index); if (item) setSelected(item); else onOpenRecord(neighbor.index); }}><img src={localApiUrl(`/api/v1/runs/${encodeURIComponent(runId)}/images/${neighbor.index}/${unit === "object" ? "crop" : "thumbnail"}`)} alt="" /><span>{neighbor.filename}<small>{neighbor.label} · {t("cosine", "餘弦相似度")} {neighbor.cosine.toFixed(4)}</small></span></button>)}
                   </div>
                 </>
               ) : <p>{t("Select a row to inspect its original image and Top-K neighbor evidence.", "點選一筆紀錄即可查看原圖與前 K 個近鄰。")}</p>}

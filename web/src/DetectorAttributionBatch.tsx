@@ -347,7 +347,7 @@ export default function DetectorAttributionBatch({ caseId, initialRegionId, onCa
         <h3>{t("Batch progress and saved results", "批次進度與已保存結果")}</h3>
         <p role="status" data-testid="detector-batch-status">
           {labels[batch.state]} · {t(`${complete.length}/${batch.items.length} targets completed`, `完成 ${complete.length}／${batch.items.length} 個目標`)}
-          {batch.settings.fractions.length > 0 && ` · ${batch.settings.fractions.map((value) => `${Math.round(value * 100)}%`).join(" / ")}`}
+          {batch.mixed_settings ? " · 每個目標保留原有設定" : batch.settings.fractions.length > 0 && ` · ${batch.settings.fractions.map((value) => `${Math.round(value * 100)}%`).join(" / ")}`}
         </p>
         {batch.error && <p role="alert">{batch.error}</p>}
         {active && <progress aria-label={t("Batch progress", "批次進度")} value={Math.max(0, Math.min(1, batch.progress))} max={1} />}

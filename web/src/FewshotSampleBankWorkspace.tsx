@@ -12,7 +12,7 @@ import { LocalFolderInput, LocalFolderListInput } from "./AnomalyFolderFields";
 import { useUiLanguage } from "./UiLanguage";
 import "./anomalySampling.css";
 
-type Props = { models: ModelOption[]; connected: boolean };
+type Props = { models: ModelOption[]; connected: boolean; active: boolean };
 type FewshotStep = "samples" | "scan" | "monitor";
 const stepOrder: FewshotStep[] = ["samples", "scan", "monitor"];
 
@@ -24,12 +24,13 @@ function pause(ms: number) {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
-export default function FewshotSampleBankWorkspace({ models, connected }: Props) {
+export default function FewshotSampleBankWorkspace({ models, connected, active }: Props) {
   const { t } = useUiLanguage();
   const [step, setStep] = useState<FewshotStep>("samples");
   const availableModels = useMemo(() => models.filter((model) => model.available), [models]);
   const [sampleFolders, setSampleFolders] = useState("");
   const [modelId, setModelId] = useState("");
+  const modelChosenManually = useRef(false);
   const [objectSource, setObjectSource] = useState<"yolo" | "whole_image">("yolo");
   const [classNames, setClassNames] = useState("");
   const [bankIdInput, setBankIdInput] = useState("");
@@ -104,7 +105,7 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
   }
 
   useEffect(() => {
-    if (modelId || !availableModels.length) return;
+    if (!active || modelChosenManually.current || !availableModels.length) return;
     const preferred = availableModels.find((item) => item.model_id === "dinov2_vits14") || availableModels[0];
     if (!connected) {
       setModelId(preferred.model_id);
@@ -113,14 +114,14 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
     let current = true;
     void api.anomalyModels().then(({ items }) => {
       if (!current) return;
-      const saved = items.find((model) => model.active && model.saved);
-      const compatible = availableModels.find((model) => model.model_id === saved?.meta.model);
-      setModelId((selected) => selected || compatible?.model_id || preferred.model_id);
+      const currentModel = items.find((model) => model.active);
+      const compatible = availableModels.find((model) => model.model_id === currentModel?.meta.model);
+      if (!modelChosenManually.current) setModelId(compatible?.model_id || preferred.model_id);
     }).catch(() => {
-      if (current) setModelId((selected) => selected || preferred.model_id);
+      if (current && !modelChosenManually.current) setModelId(preferred.model_id);
     });
     return () => { current = false; };
-  }, [availableModels, connected, modelId]);
+  }, [availableModels, connected, active]);
 
   useEffect(() => {
     if (step !== "monitor") {
@@ -239,6 +240,7 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
       const response = source === "legacy" ? await api.importFewshotSampleBank(id, api.folderGrantIds([id])[0] || undefined)
         : await api.getFewshotSampleBank(id);
       activateBank(response.sample_bank);
+      modelChosenManually.current = true;
       setModelId(response.sample_bank.model_id);
       setObjectSource(response.sample_bank.object_source);
       setNotice(source === "legacy" ? "已匯入舊版樣本集並保存副本，原始樣本集未變更。" : "已從 LV_CACHE_DIR 重新讀回樣本集摘要。");
@@ -529,7 +531,7 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
               <label>特徵模型
                 <select aria-label="以樣搜樣特徵模型" data-testid="fewshot-model" value={modelId}
                   disabled={working || availableModels.length === 0}
-                  onChange={(event) => setModelId(event.target.value)}>
+                  onChange={(event) => { modelChosenManually.current = true; setModelId(event.target.value); }}>
                   {availableModels.map((model) => <option key={model.model_id} value={model.model_id}>{model.name}</option>)}
                 </select>
               </label>

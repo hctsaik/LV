@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { guardInvestigationWorkspace, localApiUrl, request, type FalsePositiveCase } from "./api";
+import { api, guardInvestigationWorkspace, localApiUrl, request, type FalsePositiveCase } from "./api";
+import DetectorAttributionAssessment from "./DetectorAttributionAssessment";
 
 type Relation = "support" | "opposition" | "pending";
 type Props = { caseData: FalsePositiveCase; onCaseUpdated: (value: FalsePositiveCase) => void };
@@ -11,6 +12,61 @@ function saveDownload(blob: Blob, filename: string) {
   anchor.download = filename;
   anchor.click();
   URL.revokeObjectURL(url);
+}
+
+function ReplyAttributionReview({ caseData, attribution, onCaseUpdated }: Props & { attribution: Record<string, unknown> }) {
+  const itemId = String(attribution.item_id || "");
+  const jobId = String(attribution.job_id || "");
+  const attributionId = String(attribution.id || "");
+  const [images, setImages] = useState<Array<{ name: string; sha: string }>>([]);
+  const [requiredCount, setRequiredCount] = useState(0);
+  const [loaded, setLoaded] = useState<string[]>([]);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    setImages([]); setLoaded([]); setRequiredCount(0); setError("");
+    if (!itemId || !attributionId) { setError("此歸因缺少必要的區域或證據識別資訊。"); return; }
+    if (!jobId) {
+      api.savedAttributionAssessment(caseData.id, attributionId).then((assessment) => {
+        if (!active) return;
+        setImages(assessment.available_variants.map((sha) => ({ sha, name: sha })));
+        setRequiredCount(assessment.variant_sha256.length);
+        if (assessment.variant_sha256.some((sha) => !assessment.available_variants.includes(sha))) setError("部分修改圖無法取得，請恢復原始證據或重新分析。");
+      }).catch((failure: unknown) => { if (active) setError(failure instanceof Error ? failure.message : "無法讀取歸因證據。"); });
+      return () => { active = false; };
+    }
+    Promise.all([api.detectorAttributionJob(caseData.id, itemId, jobId), api.detectorAssessment(caseData.id, itemId, jobId)])
+      .then(([job, assessment]) => {
+        if (!active) return;
+        const result = job.result as { asset_names?: string[]; faithfulness?: { rows?: Array<{ modified_image?: string; modified_sha256?: string }> } } | null;
+        const allowed = new Set(result?.asset_names || []);
+        const unique = new Map<string, string>();
+        for (const row of result?.faithfulness?.rows || []) {
+          if (row.modified_image && row.modified_sha256 && allowed.has(row.modified_image)) unique.set(row.modified_sha256, row.modified_image);
+        }
+        setImages([...unique].map(([sha, name]) => ({ sha, name })));
+        setRequiredCount(assessment.variant_sha256.length);
+        if (assessment.variant_sha256.some((sha) => !unique.has(sha))) setError("部分修改圖無法取得，請恢復原始證據或重新分析。");
+      }).catch((failure: unknown) => { if (active) setError(failure instanceof Error ? failure.message : "無法讀取歸因證據。"); });
+    return () => { active = false; };
+  }, [caseData.id, itemId, jobId, attributionId]);
+
+  if (!itemId || !attributionId) return <p role="alert">{error || "此歸因缺少必要識別資訊。"}</p>;
+  return <div className="fp-card" data-testid="reply-attribution-review">
+    <h4>核對修改圖與調查題型</h4>
+    {error && <p role="alert">{error}</p>}
+    {images.map(({ sha, name }, index) => <figure key={sha}>
+      <img className="fp-ext-input-preview" src={jobId ? api.detectorAttributionArtifactUrl(caseData.id, itemId, jobId, name) : api.savedAttributionVariantUrl(caseData.id, attributionId, sha)} alt={`修改圖 ${index + 1}`}
+        onLoad={() => setLoaded((current) => current.includes(sha) ? current : [...current, sha])}
+        onError={() => setError("修改圖檔案無法讀取或內容已變更，請恢復證據或重新分析。")} />
+      <figcaption>修改圖 {index + 1} / {images.length} · {sha.slice(0, 12)}</figcaption>
+    </figure>)}
+    {!error && requiredCount > 0 && loaded.length < requiredCount && <p role="status">正在核對修改圖 {loaded.length} / {requiredCount}。</p>}
+    <DetectorAttributionAssessment caseId={caseData.id} regionId={itemId} jobId={jobId} caseRevision={caseData.revision}
+      attributionId={jobId ? undefined : attributionId} reviewEnabled={!error && requiredCount > 0 && loaded.length === requiredCount}
+      onRevision={() => { void api.falsePositiveCase(caseData.id).then(onCaseUpdated).catch(() => setError("已保存覆核，無法重新讀取案件。")); }} />
+  </div>;
 }
 
 export default function FalsePositiveReplyEditor({ caseData, onCaseUpdated }: Props) {
@@ -97,6 +153,10 @@ export default function FalsePositiveReplyEditor({ caseData, onCaseUpdated }: Pr
           </select>}</div>;
       })}
     </fieldset>
+    {evidence.map((id) => {
+      const attribution = caseData.attributions?.find((row) => row.evidence_id === id);
+      return attribution ? <ReplyAttributionReview key={id} caseData={caseData} attribution={attribution} onCaseUpdated={onCaseUpdated} /> : null;
+    })}
     <fieldset disabled={busy}><legend>附圖</legend>{caseData.sources.map((source) => <label key={source.id}>
       <input type="checkbox" checked={images.includes(source.id)} onChange={() => toggle(images, setImages, source.id)} />{source.name}
     </label>)}</fieldset>

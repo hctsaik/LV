@@ -36,8 +36,8 @@ def react_ui_locale(request, monkeypatch):
             result = method(self, *args, **kwargs)
             result.add_init_script("""(() => {
                 try {
-                    if (!localStorage.getItem('lv.interfaceLanguage')) {
-                        localStorage.setItem('lv.interfaceLanguage', 'en');
+                    if (!localStorage.getItem('lv.interfaceLanguage.v2')) {
+                        localStorage.setItem('lv.interfaceLanguage.v2', 'en');
                     }
                     if (!localStorage.getItem('lv.visualize.setup')) {
                         localStorage.setItem('lv.visualize.setup', '{"mode":"classifier","unit":"image"}');

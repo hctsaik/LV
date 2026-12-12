@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,6 +38,16 @@ def curation_item_id(item: dict) -> str:
         if not isinstance(obj_index, int) or obj_index < 0:
             raise ValueError("An object-level curation item must include its object index.")
         identity += f"\0object:{obj_index}"
+        # A later analysis may reuse the same path and object index for a
+        # different image, box, or crop. Preserve both frozen observations
+        # while still deduplicating the same observation across tools.
+        if item.get("crop_path"):
+            crop_digest = Path(item["crop_path"]).stem
+            if not re.fullmatch(r"[0-9a-f]{64}", crop_digest):
+                raise ValueError("An object snapshot must use a content-addressed crop.")
+            bbox = json.dumps(item.get("bbox"), separators=(",", ":"), allow_nan=False)
+            label = json.dumps(str(item.get("label", "")), ensure_ascii=False)
+            identity += f"\0source:{item.get('sha256') or ''}\0crop:{crop_digest}\0bbox:{bbox}\0label:{label}"
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
@@ -168,7 +179,10 @@ class CurationStore:
             restored = skipped = 0
             for source_item in snapshot:
                 item = dict(source_item)
-                item_id = curation_item_id(item)
+                # Existing event IDs may predate the current identity scheme.
+                # Keep them stable so other views' references remain valid.
+                previous_id = item.get("id")
+                item_id = previous_id if isinstance(previous_id, str) and re.fullmatch(r"[0-9a-f]{64}", previous_id) else curation_item_id(item)
                 if item_id in current:
                     skipped += 1
                     continue

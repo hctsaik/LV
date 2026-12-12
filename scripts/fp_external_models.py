@@ -180,11 +180,11 @@ class ExternalModelRegistry:
 
     def attachment_status(self, profile_id: str, revision: int) -> list[dict]:
         profile = self.get(profile_id, revision)
-        root = self.legacy_root if profile.get("legacy") else self.root
         items = []
         for role, asset in (("deployment", profile["asset"]), ("gradient", profile.get("gradient_asset"))):
             if not asset:
                 continue
+            root = self._profile_asset_root(profile, role)
             try:
                 self._asset_path(root, asset, verify=False)
                 available = True
@@ -198,7 +198,7 @@ class ExternalModelRegistry:
         asset = profile.get("gradient_asset") if role == "gradient" else profile["asset"]
         if not asset or asset["sha256"] != expected_sha:
             raise ValueError("模型權重與所選版本紀錄的 SHA-256 不符")
-        if profile.get("legacy"):
+        if self._profile_asset_root(profile, role) == self.legacy_root:
             with self._legacy_connect() as con:
                 row = con.execute("SELECT body FROM assets WHERE sha=?", (expected_sha,)).fetchone() if con else None
             if row is None:
@@ -241,6 +241,11 @@ class ExternalModelRegistry:
         if verify and _digest_file(path) != asset["sha256"]:
             raise ValueError("模型檔案完整性檢查失敗，請重新匯入原始模型")
         return path
+
+    def _profile_asset_root(self, profile: dict, role: str) -> Path:
+        key = "gradient_asset_storage" if role == "gradient" else "asset_storage"
+        origin = profile.get(key, "legacy" if profile.get("legacy") else "external")
+        return self.legacy_root if origin == "legacy" else self.root
 
     def record_inspection(self, sha: str, runtime_id: str, inspection: dict) -> dict:
         if self.asset(sha)["format"] != "pt":
@@ -300,13 +305,17 @@ class ExternalModelRegistry:
     def _field_metadata(metadata: dict | None) -> dict:
         if metadata is None:
             return {}
-        if not isinstance(metadata, dict) or set(metadata) - {"station_name", "machine_rules"}:
+        if not isinstance(metadata, dict) or set(metadata) - {"station_name", "machine_rules", "based_on_revision"}:
             raise ValueError("現場資訊格式無效")
         station = metadata.get("station_name", "")
         rules = metadata.get("machine_rules", "")
         if not isinstance(station, str) or not isinstance(rules, str) or len(station) > 240 or len(rules) > 4000:
             raise ValueError("現場站點或機台規則格式無效")
+        based_on = metadata.get("based_on_revision")
+        if based_on is not None and (type(based_on) is not int or based_on < 1):
+            raise ValueError("來源版本格式無效")
         return {"station_name": station.strip(), "machine_rules": rules.strip(),
+                **({"based_on_revision": based_on} if based_on is not None else {}),
                 "field_provenance": {"station_name": "user_reported" if station.strip() else "unknown",
                                      "machine_rules": "user_reported_unverified" if rules.strip() else "unknown"}}
 
@@ -467,32 +476,46 @@ class ExternalModelRegistry:
                 raise ValueError("請先恢復已封存的模型")
             if current["latest_revision"] != expected_revision:
                 raise ValueError("模型設定已在另一個視窗更新，請重新載入")
-            if asset_sha256 and asset_sha256 != current["asset"]["sha256"] or gradient_asset_sha256:
-                raise ValueError("舊模型可修改設定；如需更換權重，請以新模型匯入。")
+            base_revision = metadata.get("based_on_revision") if isinstance(metadata, dict) else None
+            base = self.get(profile_id, base_revision) if base_revision else current
             next_name = current["name"] if name is None else str(name).strip()[:240]
             if not next_name:
                 raise ValueError("請輸入模型設定名稱")
-            supplied = config if config is not None else current["config"]
+            supplied = config if config is not None else base["config"]
             if not isinstance(supplied, dict) or set(supplied) - (set(DEFAULT_CONFIG) | set(YOLO_CONFIG_FIELDS)) or "model_path" in supplied:
                 raise ValueError("模型設定不得指定本機路徑或包含未支援欄位")
+            replacing_asset = bool(asset_sha256 and asset_sha256 != base["asset"]["sha256"])
+            selected_asset = self.asset(asset_sha256) if replacing_asset else base["asset"]
+            if replacing_asset:
+                self.asset_path(asset_sha256)
             defaults = {}
-            if current["asset"]["format"] == "pt":
-                inspection = current.get("inspection")
+            if replacing_asset:
+                checked, inspection = self._profile_config(supplied, selected_asset)
+            elif base["asset"]["format"] == "pt":
+                inspection = base.get("inspection")
                 if not inspection:
                     raise ValueError("此 checkpoint 未完成受信任的檢查；請重新匯入並檢查")
-                defaults = _checked_inspection(current["asset"]["sha256"], inspection)["default_config"]
+                defaults = _checked_inspection(base["asset"]["sha256"], inspection)["default_config"]
                 for key in YOLO_CONFIG_FIELDS:
                     if key in supplied and supplied[key] != defaults.get(key):
                         raise ValueError("YOLO 設定與已檢查的 checkpoint 不符")
-            checked = config_checked({**{k: v for k, v in defaults.items() if k in DEFAULT_CONFIG},
+            if not replacing_asset:
+                checked = config_checked({**{k: v for k, v in defaults.items() if k in DEFAULT_CONFIG},
                                       **{k: v for k, v in supplied.items() if k in DEFAULT_CONFIG},
                                       "model_path": "internal-content-addressed"})
-            checked.pop("model_path", None)
+                checked.pop("model_path", None)
             if defaults:
                 if any(checked.get(key) != defaults.get(key) for key in ("output_format", "class_names")):
                     raise ValueError("YOLO 類別與輸出結構必須符合已檢查的 checkpoint")
                 checked.update({key: value for key, value in defaults.items() if key in YOLO_CONFIG_FIELDS})
-            body = {**current, "revision": expected_revision + 1, "name": next_name, "config": checked}
+            body = {**base, "revision": expected_revision + 1, "name": next_name, "config": checked}
+            if replacing_asset:
+                body.update(asset=_public_asset(selected_asset), asset_storage="external", inspection=inspection)
+            if gradient_asset_sha256 is not None or gradient_config is not None:
+                gradient_sha = gradient_asset_sha256 or (current.get("gradient_asset") or {}).get("sha256")
+                if gradient_sha:
+                    body.update(self._gradient(gradient_sha, gradient_config if gradient_config is not None else current.get("gradient_config")))
+                    body["gradient_asset_storage"] = "external"
             if metadata is not None:
                 body["metadata"] = self._field_metadata(metadata)
             body.pop("latest_revision", None)
@@ -512,15 +535,17 @@ class ExternalModelRegistry:
             raise ValueError("請先恢復已封存的模型")
         if current["revision"] != expected_revision:
             raise ValueError("模型設定已在另一個視窗更新，請重新載入")
+        base_revision = metadata.get("based_on_revision") if isinstance(metadata, dict) else None
+        base = self.get(profile_id, base_revision) if base_revision else current
         next_name = current["name"] if name is None else str(name).strip()[:240]
         if not next_name:
             raise ValueError("請輸入模型設定名稱")
-        sha = asset_sha256 or current["asset"]["sha256"]
+        sha = asset_sha256 or base["asset"]["sha256"]
         asset = self.asset(sha)
         self.asset_path(sha)
-        checked, inspection = self._profile_config(config if config is not None else current["config"], asset)
+        checked, inspection = self._profile_config(config if config is not None else base["config"], asset)
         body = {
-            **current,
+            **base,
             "revision": expected_revision + 1,
             "name": next_name,
             "asset": _public_asset(asset),
@@ -532,8 +557,8 @@ class ExternalModelRegistry:
         if inspection is not None:
             body["inspection"] = inspection
         if gradient_asset_sha256 is not None or gradient_config is not None:
-            gradient_sha = gradient_asset_sha256 or (current.get("gradient_asset") or {}).get("sha256")
-            body.update(self._gradient(gradient_sha, gradient_config if gradient_config is not None else current.get("gradient_config")))
+            gradient_sha = gradient_asset_sha256 or (base.get("gradient_asset") or {}).get("sha256")
+            body.update(self._gradient(gradient_sha, gradient_config if gradient_config is not None else base.get("gradient_config")))
         body.pop("latest_revision", None)
         body.pop("archived", None)
         with self._connect() as con:
@@ -556,7 +581,7 @@ class ExternalModelRegistry:
         config = profile["gradient_config" if separate else "config"]
         if gradient and asset["format"] != "pt":
             raise ValueError("此模型版本沒有已檢查的 Grad-CAM checkpoint")
-        root = self.legacy_root if profile.get("legacy") else self.root
+        root = self._profile_asset_root(profile, "gradient" if separate else "deployment")
         if asset["format"] == "pt":
             inspection = profile.get("gradient_inspection" if separate else "inspection")
             if not inspection:

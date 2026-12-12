@@ -18,6 +18,7 @@ from fp_external_runtime import canonical
 TASK = "react_detector_gradcam"
 ATTESTATION_ASSETS = {"source.png", "model_input.png", "overlay.png", "localization_mask.png",
                       "maps.npz", "tensors.npz", "attribution.json"}
+LEGACY_OPTIONAL_SETTINGS = ("seed", "layer_level", "protocol_version", "fill_methods", "max_overlap", "control_strategy")
 
 
 def bind_detection(store, case, run, output_index, class_name):
@@ -27,7 +28,7 @@ def bind_detection(store, case, run, output_index, class_name):
         raise ValueError("所選框不屬於這次模型推論的最終偵測結果。")
     source_id = run.get("source_id")
     source = next((row for row in case["sources"] if row["id"] == source_id), None)
-    if source is None or run.get("source_context_id") != source.get("sha256"):
+    if source is None or (run.get("source_context_id") or run.get("image_sha256")) != source.get("sha256"):
         raise ValueError("原始影像已變更，請重新執行推論再選框。")
     identity = {"run_id": run["id"], "output_index": output_index, "class": class_name}
     items = [item for item in case["items"] if not item.get("withdrawn")]
@@ -63,7 +64,7 @@ def resolve_target(case, item_id):
     run = next((row for row in case.get("external_runs", [])
                 if link and row["id"] == link.get("run_id")), None)
     detection = None
-    if run is not None and run.get("source_id") == source["id"] and run.get("source_context_id") == source["sha256"]:
+    if run is not None and run.get("source_id") == source["id"] and (run.get("source_context_id") or run.get("image_sha256")) == source["sha256"]:
         detection = next((row for row in run.get("prediction", {}).get("detections", [])
                           if row.get("output_index") == link["output_index"] and row.get("class") == link["class"]), None)
     return item, source, run, detection
@@ -114,6 +115,7 @@ def work(payload, context):
     mask = payload.get("mask")
     options = {
         **{key: settings[key] for key in ("method", "scalar", "fractions", "controls", "randomization")},
+        **{key: settings[key] for key in LEGACY_OPTIONAL_SETTINGS if key in settings},
         "output_index": mapped["output_index"], "class_index": config["class_names"].index(mapped["class"]),
         "profile_revision": str(profile["revision"]),
         "case_context": {"case_id": case["id"], "item_id": item["id"], "source_id": source["id"],
@@ -189,6 +191,7 @@ def job_settings(job):
     settings = {"method": payload.get("method", "positive"), "scalar": payload.get("scalar", "confidence"),
                 "fractions": payload.get("fractions", [0.1, 0.25, 0.5]), "controls": payload.get("controls", 3),
                 "randomization": payload.get("randomization", False)}
+    settings.update({key: payload[key] for key in LEGACY_OPTIONAL_SETTINGS if key in payload})
     if source := payload.get("mask_source"):
         settings["mask_sha256"] = source.get("sha256")
     return settings

@@ -196,6 +196,8 @@ def build_model(request: dict, *, progress=None, confirmed_objects=None) -> dict
     confirmed = result.get("confirmed", request.get("confirmed")) or {}
     fewshot = confirmed_to_fewshot(confirmed, result["records"]) if confirmed else None
 
+    from anomaly_tool import label_semantic_hint
+    semantic_hint = label_semantic_hint(result["records"])
     semantic = "object" if request["object_source"] == "whole_image" else request["label_semantic"]
     labels = [row.get("label", "") for row in result["records"]]
     unlock = head_unlock_state(label_semantic=semantic, labels=labels, n_min=int(request["n_min"]))
@@ -235,6 +237,7 @@ def build_model(request: dict, *, progress=None, confirmed_objects=None) -> dict
         "n_objects": len(result["records"]),
         "embedding_recipe": recipe,
         "label_semantic": semantic,
+        "semantic_hint": semantic_hint,
     }
     training = None
     if result.get("scores") is not None and result.get("ranking") is not None:

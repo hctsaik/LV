@@ -73,6 +73,7 @@ export type DetectorBatchCohortSummary = {
 };
 
 export type DetectorAttributionBatchRecord = {
+  mixed_settings?: boolean;
   id: string;
   state: DetectorAttributionJob["state"] | "partial";
   created_at?: string;

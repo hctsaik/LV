@@ -190,6 +190,7 @@ def _project_embeddings(
 
 def _detector_class_names(
     folders: Sequence[Path], manual: Sequence[str], *, coverage_discovery: bool = False,
+    class_sources: list[Path] | None = None,
 ) -> list[str]:
     """Resolve the shared detector taxonomy used to label every selected split.
 
@@ -201,22 +202,30 @@ def _detector_class_names(
     source_folders = folders if coverage_discovery else folders[:1]
     for folder in source_folders:
         names: list[str] | None = None
+        source: Path | None = None
         roots = (folder.parent, folder, folder.parent.parent)
         for root in roots:
             candidate = root / "classes.txt"
             if candidate.is_file():
                 names = [line.strip() for line in safe_read_text(candidate).splitlines() if line.strip()]
+                if names:
+                    source = candidate
             if not names and not coverage_discovery:
                 names = yaml_class_names(root / "data.yaml")
+                if names:
+                    source = root / "data.yaml"
             if names:
                 break
         if not names and coverage_discovery:
             for root in roots:
                 names = yaml_class_names(root / "data.yaml")
                 if names:
+                    source = root / "data.yaml"
                     break
         if names:
             detected.append(names)
+            if source is not None and class_sources is not None:
+                class_sources.append(source)
     if detected:
         first = detected[0]
         if any(names != first for names in detected[1:]):

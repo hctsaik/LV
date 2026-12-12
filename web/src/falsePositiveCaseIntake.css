@@ -23,3 +23,14 @@
 }
 .fp-local-image-input > :not(summary) { margin-top: 8px; }
 .fp-add-source-form .fp-local-image-input { grid-column: 1 / -1; }
+.fp-image-stage svg.fp-all-regions rect {
+  pointer-events: visiblePainted;
+  cursor: pointer;
+  fill: transparent;
+  stroke: #148366;
+}
+
+.fp-image-stage svg.fp-all-regions rect.fp-selectable-detection {
+  stroke: #2865bd;
+  stroke-dasharray: 0.025 0.015;
+}

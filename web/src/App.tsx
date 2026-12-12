@@ -16,6 +16,7 @@ import {
 import { createPortal } from "react-dom";
 import {
   api,
+  localApiUrl,
   type EmbeddingPoint,
   type KMeansBlocks,
   type ComparisonObjectPolicy,
@@ -2469,7 +2470,7 @@ export default function App() {
     || visualizeAsideTab === "health" || visualizeAsideTab === "bucket";
   const activeReviewTool: ReviewTool = reviewPanelActive ? visualizeAsideTab as ReviewTool : "sampling";
   const selectedImageUrl = selectedRecord && run && currentRunId
-    ? `/api/v1/runs/${encodeURIComponent(currentRunId)}/images/${selectedRecord.index}${showingObjectCrop ? "/crop" : canShowAnnotationBoxes && showAnnotationOverlay ? "/overlay" : ""}`
+    ? localApiUrl(`/api/v1/runs/${encodeURIComponent(currentRunId)}/images/${selectedRecord.index}${showingObjectCrop ? "/crop" : canShowAnnotationBoxes && showAnnotationOverlay ? "/overlay" : ""}`)
     : "";
   const imagePreviewFailed = failedPreviewUrl === selectedImageUrl;
   const filteredSelectionCount = useMemo(() => {
@@ -2546,6 +2547,20 @@ export default function App() {
             ? t(`Head not prepared: ${diagnosticHeadStatus.reason}`, "尚未準備符合此解析度的分類頭。")
             : t(`Head ${diagnosticHeadStatus.status}: ${diagnosticHeadStatus.reason}`, "來源或分析結果已改變，請以目前資料重新準備分類頭。")}
       </div>}
+      {diagnosticHeadStatus?.status === "ready" && <section className="diagnostic-head-evaluation" data-testid="diagnostic-head-evaluation" aria-label={t("Classifier head evaluation", "分類頭評估")}>
+        <h3>{t("Current classification", "目前分類結果")}</h3>
+        <p>{t("Actual", "標註類別")} {diagnosticHeadStatus.actual_class || "—"} · {t("Predicted", "預測類別")} {diagnosticHeadStatus.predicted_class || "—"} · {t("Confidence", "信心")} {typeof diagnosticHeadStatus.predicted_probability === "number" ? `${(diagnosticHeadStatus.predicted_probability * 100).toFixed(1)}%` : "—"} · {diagnosticHeadStatus.probability_calibrated ? t("calibrated", "已校準") : t("uncalibrated", "未校準")}</p>
+        <h3>{t("Cross-validation (OOF)", "交叉驗證（OOF）")}</h3>
+        {diagnosticHeadStatus.oof_available ? <>
+          <p>{diagnosticHeadStatus.oof_samples} {t("samples", "筆")} · {diagnosticHeadStatus.oof_folds} {t("folds", "折")} · {t("Balanced accuracy", "平衡準確率")} {typeof diagnosticHeadStatus.oof_balanced_accuracy === "number" ? `${(diagnosticHeadStatus.oof_balanced_accuracy * 100).toFixed(1)}%` : "—"} · macro-F1 {typeof diagnosticHeadStatus.oof_macro_f1 === "number" ? `${(diagnosticHeadStatus.oof_macro_f1 * 100).toFixed(1)}%` : "—"}</p>
+          {diagnosticHeadStatus.sample_oof && <p>{t("This image held out", "此影像留出時")} · {t("Actual", "標註")} {diagnosticHeadStatus.sample_oof.actual} · {t("Predicted", "預測")} {diagnosticHeadStatus.sample_oof.predicted} · {(diagnosticHeadStatus.sample_oof.confidence * 100).toFixed(1)}%</p>}
+          {diagnosticHeadStatus.actual_class && diagnosticHeadStatus.oof_per_class?.[diagnosticHeadStatus.actual_class] && (() => {
+            const metrics = diagnosticHeadStatus.oof_per_class[diagnosticHeadStatus.actual_class];
+            return <p>{diagnosticHeadStatus.actual_class} · precision {(metrics.precision * 100).toFixed(1)}% · recall {(metrics.recall * 100).toFixed(1)}% · F1 {(metrics.f1 * 100).toFixed(1)}% · {t("samples", "筆數")} {metrics.support}</p>;
+          })()}
+        </> : <p>{t("Cross-validation unavailable", "無法進行交叉驗證")} · {diagnosticHeadStatus.oof_reason || t("insufficient samples", "資料不足")}</p>}
+        {diagnosticHeadStatus.oof_limitations && <p className="field-note">{diagnosticHeadStatus.oof_limitations}</p>}
+      </section>}
       {diagnosticHeadError && <div className="alert alert-error" role="alert">{diagnosticHeadError}</div>}
       <button
         type="button"
@@ -2845,7 +2860,7 @@ export default function App() {
       {mountedWorkspaces.has("fewshot") && (
         <div hidden={activeTool !== "fewshot"}>
           <Suspense fallback={<WorkspaceLoading title={t("Search by example", "以樣搜樣")} />}>
-            <LazyFewshotSampleBankWorkspace models={models} connected={connected} />
+            <LazyFewshotSampleBankWorkspace models={models} connected={connected} active={activeTool === "fewshot"} />
           </Suspense>
         </div>
       )}
@@ -3543,6 +3558,8 @@ export default function App() {
                       onClick={() => setHiddenLegendSeries(new Set(legendSeries.map((series) => series.key)))}>{t("Hide all classes", "全不選")}</button>
                   </div>
                 </div>}
+                {currentRunId && <button type="button" className="workspace-secondary" data-testid="open-class-similarity"
+                  onClick={() => navigateTo("class_similarity")}>{t("Class similarity distribution", "類別相似度分布")}</button>}
                 {currentRunId && <details ref={labelQualityDisclosure} className="visualize-label-quality-disclosure" data-testid="visualize-label-quality"
                   onToggle={(event) => {
                     const open = event.currentTarget.open;

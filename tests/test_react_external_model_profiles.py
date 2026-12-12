@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -105,3 +106,27 @@ def test_legacy_model_registry_keeps_old_database_and_versions_while_allowing_up
     restored = registry.update_library("model_legacy", 3, name="已更名", archived=False)
     assert restored["name"] == "已更名" and not restored["archived"]
     assert path.read_bytes() == before
+
+
+def test_legacy_model_revises_new_weights_and_can_restore_old_revision_as_base(tmp_path):
+    registry = ExternalModelRegistry(tmp_path)
+    old = registry.ingest(b"original onnx", "old.onnx")
+    legacy = tmp_path / "models"
+    (legacy / "assets").mkdir(parents=True)
+    (legacy / old["relative_path"]).write_bytes(b"original onnx")
+    with sqlite3.connect(legacy / "registry.sqlite") as db:
+        db.execute("CREATE TABLE profiles (id TEXT, name TEXT, archived INTEGER, revision INTEGER, created_at TEXT)")
+        db.execute("CREATE TABLE revisions (id TEXT, revision INTEGER, body TEXT)")
+        db.execute("INSERT INTO profiles VALUES (?, ?, ?, ?, ?)", ("model_legacy", "Legacy", 0, 1, "2026-11-01"))
+        snapshot = {"id": "model_legacy", "revision": 1, "created_at": "2026-11-01",
+                    "deployment_asset": old, "gradient_asset": None, "runtime_config": {"class_names": ["defect"]}}
+        db.execute("INSERT INTO revisions VALUES (?, ?, ?)", ("model_legacy", 1, json.dumps(snapshot)))
+    new = registry.ingest(b"updated onnx", "new.onnx")
+    second = registry.revise("model_legacy", 1, asset_sha256=new["sha256"], config={"class_names": ["defect"]})
+    assert second["asset"]["sha256"] == new["sha256"]
+    assert Path(registry.runtime_config("model_legacy", 2)["model_path"]).read_bytes() == b"updated onnx"
+    third = registry.revise("model_legacy", 2, config={"class_names": ["defect"]},
+                            metadata={"station_name": "", "machine_rules": "", "based_on_revision": 1})
+    assert third["metadata"]["based_on_revision"] == 1
+    assert Path(registry.runtime_config("model_legacy", 3)["model_path"]).read_bytes() == b"original onnx"
+    assert Path(registry.runtime_config("model_legacy", 2)["model_path"]).read_bytes() == b"updated onnx"

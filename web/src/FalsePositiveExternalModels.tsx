@@ -241,6 +241,10 @@ export default function FalsePositiveExternalModels({ active = true, caseData, c
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [modelFile, setModelFile] = useState<File | null>(null);
+  const [modelFolder, setModelFolder] = useState("");
+  const [modelFilename, setModelFilename] = useState("");
+  const [importedAsset, setImportedAsset] = useState<FalsePositiveExternalAsset | null>(null);
+  const [onnxDetails, setOnnxDetails] = useState<Awaited<ReturnType<typeof api.inspectExternalOnnx>> | null>(null);
   const [gradientFile, setGradientFile] = useState<File | null>(null);
   const [runtimeId, setRuntimeId] = useState<ExternalYoloRuntimeId>("legacy-8.3.203");
   const [headPath, setHeadPath] = useState<ExternalYoloHead | "">("");
@@ -261,10 +265,10 @@ export default function FalsePositiveExternalModels({ active = true, caseData, c
   const runProfile = !selectedProfile || !runRevision || runRevision === selectedProfile.revision ? selectedProfile
     : historicalProfile?.id === selectedProfile.id && historicalProfile.revision === runRevision ? historicalProfile : null;
   const runCheckpointNeedsInspection = runProfile?.asset.format === "pt" && !runProfile.inspection;
-  const hasCheckpoint = Boolean(modelFile?.name.toLowerCase().endsWith(".pt"));
-  const deploymentIsCheckpoint = hasCheckpoint || (!modelFile && selectedProfile?.asset.format === "pt");
+  const hasCheckpoint = Boolean(modelFile?.name.toLowerCase().endsWith(".pt") || importedAsset?.format === "pt");
+  const deploymentIsCheckpoint = hasCheckpoint || (!modelFile && !importedAsset && runProfile?.asset.format === "pt");
   const checkpointRole = deploymentIsCheckpoint ? "deployment" : "gradient";
-  const storedCheckpoint = deploymentIsCheckpoint ? selectedProfile?.asset : selectedProfile?.gradient_asset;
+  const storedCheckpoint = deploymentIsCheckpoint ? runProfile?.asset : runProfile?.gradient_asset;
   const checkpointAvailable = Boolean(hasCheckpoint || gradientFile || storedCheckpoint?.format === "pt");
   const sources = caseData?.sources ?? noSources;
   const runs = caseData?.external_runs ?? noRuns;
@@ -338,6 +342,23 @@ export default function FalsePositiveExternalModels({ active = true, caseData, c
   }, [selectedProfileId, selectedProfile?.revision, runRevision]);
 
   useEffect(() => {
+    if (!runProfile) return;
+    const defaults = applyProfile(runProfile);
+    setProfileName(defaults.name);
+    setModelVersion(defaults.modelVersion);
+    setStationName(runProfile.metadata?.station_name ?? "");
+    setMachineRules(runProfile.metadata?.machine_rules ?? "");
+    setFormat(defaults.format);
+    setClassNames(defaults.classNames);
+    setNormalClasses(defaults.normalClasses);
+    setWidth(defaults.width);
+    setHeight(defaults.height);
+    setResize(defaults.resize);
+    setThreshold(defaults.threshold);
+    setAdvanced(defaults.advanced);
+  }, [runProfile?.id, runProfile?.revision]);
+
+  useEffect(() => {
     if (runs.length && !runs.some((run) => run.id === selectedRunId)) {
       setSelectedRunId(runs[runs.length - 1].id);
     }
@@ -348,6 +369,8 @@ export default function FalsePositiveExternalModels({ active = true, caseData, c
     if (modelFileRef.current) modelFileRef.current.value = "";
     if (gradientFileRef.current) gradientFileRef.current.value = "";
     setModelFile(null);
+    setImportedAsset(null);
+    setOnnxDetails(null);
     setGradientFile(null);
     setTrustedCheckpoint(false);
     setCheckpointDraft(null);
@@ -376,7 +399,7 @@ export default function FalsePositiveExternalModels({ active = true, caseData, c
     try {
       const checkWorkspace = guardInvestigationWorkspace();
       const file = deploymentIsCheckpoint ? modelFile : gradientFile;
-      const asset = file ? await api.uploadExternalModelAsset(file) : storedCheckpoint;
+      const asset = file ? await api.uploadExternalModelAsset(file) : importedAsset || storedCheckpoint;
       if (!asset || asset.format !== "pt") throw new Error("請先選擇要檢查的 .pt 檔案。");
       checkWorkspace();
       const { inspection } = await api.inspectExternalModelAsset(asset.sha256, {
@@ -398,6 +421,34 @@ export default function FalsePositiveExternalModels({ active = true, caseData, c
     }
   }
 
+  async function importFromFolder() {
+    if (!modelFolder || !modelFilename.trim()) return;
+    setBusy(true); setError("");
+    try {
+      const asset = await api.importExternalModelFromFolder(modelFolder, modelFilename.trim());
+      setImportedAsset(asset); setModelFile(null); setCheckpointDraft(null); setOnnxDetails(null);
+      if (modelFileRef.current) modelFileRef.current.value = "";
+      setNotice(`已匯入 ${asset.name}，請檢查模型後保存。`);
+    } catch (reason) { setError(errorMessage(reason)); }
+    finally { setBusy(false); }
+  }
+
+  async function inspectOnnx() {
+    setBusy(true); setError("");
+    try {
+      const asset = modelFile ? await api.uploadExternalModelAsset(modelFile) : importedAsset || runProfile?.asset;
+      if (!asset || asset.format !== "onnx") throw new Error("請先選擇 ONNX 模型。");
+      const isExistingProfile = !modelFile && !importedAsset && runProfile;
+      const details = await api.inspectExternalOnnx(asset.sha256, isExistingProfile ? { id: runProfile.id, revision: runProfile.revision } : undefined);
+      if (!isExistingProfile) setImportedAsset(asset);
+      setModelFile(null);
+      if (modelFileRef.current) modelFileRef.current.value = "";
+      setOnnxDetails(details);
+      setNotice("已檢查 ONNX 輸入及輸出。請核對類別和現場前後處理設定。");
+    } catch (reason) { setError(errorMessage(reason)); }
+    finally { setBusy(false); }
+  }
+
   async function saveProfile(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setBusy(true);
@@ -407,15 +458,15 @@ export default function FalsePositiveExternalModels({ active = true, caseData, c
       const checkWorkspace = guardInvestigationWorkspace();
       const baseConfig = modelConfig({ modelVersion, format, classNames, normalClasses, width, height, resize, threshold, advanced });
       const file = modelFile;
-      if (!selectedProfile && !file) throw new Error("請先選擇 ONNX 或 YOLO 模型檔案。");
+      if (!selectedProfile && !file && !importedAsset) throw new Error("請先選擇 ONNX 或 YOLO 模型檔案。");
       const deployment = checkpointDraft?.role === "deployment" ? checkpointDraft : null;
       const gradient = checkpointDraft?.role === "gradient" ? checkpointDraft : null;
-      const inspection = deployment?.inspection ?? selectedProfile?.inspection;
+      const inspection = deployment?.inspection ?? runProfile?.inspection;
       if ((hasCheckpoint && !deployment) || (gradientFile && !gradient) || (deploymentIsCheckpoint && !inspection)) {
         throw new Error("請先確認信任來源並檢查要保存的 YOLO checkpoint。");
       }
       const config = deploymentIsCheckpoint && inspection ? checkpointConfig(baseConfig, inspection) : baseConfig;
-      const asset = deployment?.asset ?? (file ? await api.uploadExternalModelAsset(file) : null);
+      const asset = deployment?.asset ?? (file ? await api.uploadExternalModelAsset(file) : importedAsset ?? (runProfile && selectedProfile && runProfile.asset.sha256 !== selectedProfile.asset.sha256 ? runProfile.asset : null));
       checkWorkspace();
       const pairing = gradient ? {
         gradient_asset_sha256: gradient.asset.sha256,
@@ -425,7 +476,7 @@ export default function FalsePositiveExternalModels({ active = true, caseData, c
         ? await api.reviseExternalModelProfile(selectedProfile.id, {
           expected_revision: selectedProfile.revision,
           name: profileName,
-          metadata: { station_name: stationName, machine_rules: machineRules },
+          metadata: { station_name: stationName, machine_rules: machineRules, based_on_revision: runProfile?.revision },
           asset_sha256: asset?.sha256,
           config,
           ...pairing,
@@ -442,6 +493,8 @@ export default function FalsePositiveExternalModels({ active = true, caseData, c
       if (modelFileRef.current) modelFileRef.current.value = "";
       if (gradientFileRef.current) gradientFileRef.current.value = "";
       setModelFile(null);
+      setImportedAsset(null);
+      setOnnxDetails(null);
       setGradientFile(null);
       setCheckpointDraft(null);
       setNotice(`模型設定 v${profile.revision} 已保存；儲存設定不會執行推論。`);
@@ -609,11 +662,30 @@ export default function FalsePositiveExternalModels({ active = true, caseData, c
           <input ref={modelFileRef} aria-label="ONNX 模型檔" type="file" accept=".onnx,.pt,application/onnx" disabled={busy}
             onChange={(event) => {
               setModelFile(event.currentTarget.files?.[0] || null);
+              setImportedAsset(null);
+              setOnnxDetails(null);
               setTrustedCheckpoint(false);
               setCheckpointDraft(null);
             }} />
           <small>選擇新檔會用內容 SHA-256 建立新模型身分；留空則只保存目前模型的新設定版本。</small>
         </label>
+        <details className="fp-ext-wide">
+          <summary>使用 LV 主機上的模型檔</summary>
+          <label>模型所在資料夾
+            <input aria-label="模型所在資料夾" value={api.folderTitle(modelFolder)} disabled={busy || modelFolder.startsWith("@nativeapp-folder:")} onChange={(event) => { setModelFolder(event.target.value); setImportedAsset(null); setOnnxDetails(null); }} />
+          </label>
+          {window.cimHost?.chooseFile && <button type="button" className="secondary-action" disabled={busy} onClick={() => void api.chooseNativeFolders().then((folders) => { if (folders.length) { setModelFolder(folders[0]); setImportedAsset(null); setOnnxDetails(null); } }).catch((reason) => setError(errorMessage(reason)))}>選擇資料夾</button>}
+          <label>模型檔名<input aria-label="模型檔名" value={modelFilename} disabled={busy} onChange={(event) => { setModelFilename(event.target.value); setImportedAsset(null); setOnnxDetails(null); }} /></label>
+          <button type="button" className="secondary-action" disabled={busy || !modelFolder || !modelFilename.trim()} onClick={() => void importFromFolder()}>匯入主機模型檔</button>
+          {importedAsset && <p>已匯入 {importedAsset.name} · {shortHash(importedAsset.sha256)}</p>}
+        </details>
+        {!deploymentIsCheckpoint && <div className="fp-ext-wide">
+          <button type="button" className="secondary-action" disabled={busy || !(modelFile || importedAsset || runProfile?.asset)} onClick={() => void inspectOnnx()}>檢查 ONNX 模型</button>
+          {onnxDetails && <div><p>ONNX Runtime {onnxDetails.runtime_version} · {shortHash(onnxDetails.sha256)}</p>
+            <p>輸入 {onnxDetails.inputs.map((port) => `${port.name} ${port.type} [${port.shape.join(", ")}]`).join("；")}</p>
+            <p>輸出 {onnxDetails.outputs.map((port) => `${port.name} ${port.type} [${port.shape.join(", ")}]`).join("；")}</p>
+          </div>}
+        </div>}
         {!deploymentIsCheckpoint && <label>Grad-CAM 模型檔（選填 .pt）
           <input ref={gradientFileRef} aria-label="Grad-CAM 模型檔" type="file" accept=".pt" disabled={busy}
             onChange={(event) => {
@@ -789,6 +861,11 @@ export default function FalsePositiveExternalModels({ active = true, caseData, c
             <div><dt>輸出 tensor</dt><dd>{activeRun.output_shape.join(" × ")} · {shortHash(activeRun.output_sha256)}</dd></div>
           </dl>
           {activeRun.parity.status !== "matched" && <p className="fp-ext-boundary">本機新推論不會自我認證為當時部署結果；只有原圖 hash、部署來源聲明、記錄時間、契約及完整輸出相符時才標示相符。</p>}
+          {(activeRun.reported_comparisons || []).map((comparison) => <div className="fp-ext-parity" key={comparison.evidence_id}>
+            <strong>{comparison.status === "partial_fields_match" ? "已提供的紀錄欄位相符" : comparison.status === "partial_fields_differ" ? "已提供的紀錄欄位有差異" : "紀錄尚不可比較"}</strong>
+            <span>{comparison.scope || comparison.reason}</span>
+            {comparison.reported_count !== undefined && <span>紀錄 {comparison.reported_count} 框 · 本次 {comparison.current_count} 框 · 匹配 {comparison.matched_count} 框</span>}
+          </div>)}
           <ExternalModelImagePreview sourceUrl={api.falsePositiveSourceImageUrl(caseData.id, activeRun.source_id)}
             inputUrl={api.externalModelInputPreviewUrl(caseData.id, activeRun.id)}
             size={activeRunSource?.size} detections={activeRun.prediction.detections} />

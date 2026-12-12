@@ -331,7 +331,7 @@ export default function CoverageWorkspace({
 
   useEffect(() => {
     if (!active || !run || run.unit !== "object" || confidenceMin > confidenceMax) return;
-    const key = JSON.stringify([run.run_id, minShortPx, confidenceMin, confidenceMax]);
+    const key = JSON.stringify([run.run_id, minShortPx, confidenceMin, confidenceMax, classFilter, blockK]);
     if (key === appliedObjectFilters.current) return;
     appliedObjectFilters.current = key;
     let completed = false;
@@ -358,7 +358,7 @@ export default function CoverageWorkspace({
         setCandidateViewBusy(false);
       }
     };
-  }, [active, run?.run_id, minShortPx, confidenceMin, confidenceMax]);
+  }, [active, run?.run_id, minShortPx, confidenceMin, confidenceMax, classFilter, blockK]);
 
   function addFolder(value = folderDraft) {
     const path = value.trim();
@@ -530,7 +530,7 @@ export default function CoverageWorkspace({
     setSelectedCandidateIndices([]);
     setSelectedIndices([]);
     appliedObjectFilters.current = coverageRun.unit === "object"
-      ? JSON.stringify([coverageRun.run_id, minShortPx, confidenceMin, confidenceMax]) : "";
+      ? JSON.stringify([coverageRun.run_id, minShortPx, confidenceMin, confidenceMax, initialClass, blockK]) : "";
     setRun(coverageRun);
     if (coverageRun.object_policy) {
       setObjectPolicy(coverageRun.object_policy);
@@ -1416,6 +1416,7 @@ export default function CoverageWorkspace({
         </div>}
         {run?.dataset_summary && <section className="coverage-dataset-summary" aria-label={t("Dataset overview", "資料集摘要")} data-testid="coverage-dataset-summary">
           <h3>{t("Dataset overview", "資料集摘要")}</h3>
+          {run.dataset_summary.class_source && <p>類別來源：{run.dataset_summary.class_source}</p>}
           <div className="coverage-dataset-metrics">
             <article><strong>{run.dataset_summary.image_count.toLocaleString()}</strong><span>{t("Images", "影像")}</span></article>
             {run.dataset_summary.kind === "detection"

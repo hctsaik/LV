@@ -7,7 +7,7 @@ import react_detector_attribution as detector
 from attribution_controls import PROTOCOL_VERSION, assess_faithfulness
 from explanation_summary import snapshot_cohort
 from explanation_validation import cohort_summary
-from fp_case_store import digest
+from fp_case_store import FalsePositiveCaseStore, digest
 from fp_external_runtime import canonical
 from investigation_jobs import JobCancelled, JobStore
 from yolo_attribution import summarize_faithfulness
@@ -57,10 +57,10 @@ def targets(case, registry):
     return rows
 
 
-def submit(manager, case, registry, item_ids, fractions):
+def submit(manager, case, registry, item_ids, fractions, *, legacy_items=None):
     if not 1 <= len(item_ids) <= 200 or len(set(item_ids)) != len(item_ids):
         raise ValueError("每批需有 1–200 個不同的已選模型框。")
-    if fractions not in _FRACTIONS:
+    if legacy_items is None and fractions not in _FRACTIONS:
         raise ValueError("批次請選擇標準或較小遮擋比例。")
     settings = {"method": "positive", "scalar": "confidence", "fractions": list(fractions),
                 "controls": 3, "randomization": False}
@@ -74,11 +74,29 @@ def submit(manager, case, registry, item_ids, fractions):
             sha, runtime = _checkpoint(registry, run, profiles, readiness)
         except KeyError as exc:
             raise ValueError("找不到此案件的有效模型框或模型設定。") from exc
-        items.append({"case_id": case["id"], "item_id": item_id, "source_id": source["id"],
+        item_settings = settings
+        mask = None
+        if legacy_items is not None:
+            previous = legacy_items[item_id]
+            item_settings = detector.job_settings({"task": "gradcam", "payload": previous})
+            if item_settings.get("protocol_version", 2) != 2 or item_settings.get("control_strategy", "translated_mask") != "translated_mask":
+                raise ValueError("舊工作的歸因驗證協定無法由目前執行器還原。")
+            if previous.get("mask_source"):
+                old_mask = previous["mask_source"]
+                FalsePositiveCaseStore(manager.store.workspace_root).image_path(old_mask)
+                mask = {key: old_mask[key] for key in ("asset", "sha256", "size")}
+                if mask["size"] != source["size"]:
+                    raise ValueError("舊 mask 尺寸與原圖不符，無法還原。")
+        entry = {"case_id": case["id"], "item_id": item_id, "source_id": source["id"],
                       "source_sha256": source["sha256"], "label": item["label"],
                       "target_identity": detector.target_identity(item, source), "checkpoint_sha256": sha,
-                      "runtime_id": runtime, "settings": settings, "cohort": snapshot_cohort(case, item)})
-    payload = {"case_id": case["id"], "settings": settings, "items": items}
+                      "runtime_id": runtime, "settings": item_settings, "cohort": snapshot_cohort(case, item)}
+        if mask:
+            entry["mask"] = mask
+        items.append(entry)
+    settings = items[0]["settings"]
+    mixed = any(item["settings"] != settings for item in items[1:])
+    payload = {"case_id": case["id"], "settings": settings, "mixed_settings": mixed, "items": items}
     return manager.submit(TASK, payload, digest(canonical(payload).encode()), context={"case_id": case["id"]})
 
 
@@ -117,13 +135,12 @@ def schedule(payload, context):
 
 def list_batches(store, case_id):
     return [job for job in store.list(case_id=case_id)
-            if job["task"] == TASK or (job["task"] == "batch_gradcam" and job["state"] == "succeeded")]
+            if job["task"] in {TASK, "batch_gradcam"}]
 
 
 def load_batch(store, case_id, batch_id):
     job = store.get(batch_id)
-    if (job["context"].get("case_id") != case_id or job["task"] not in {TASK, "batch_gradcam"}
-            or (job["task"] == "batch_gradcam" and job["state"] != "succeeded")):
+    if job["context"].get("case_id") != case_id or job["task"] not in {TASK, "batch_gradcam"}:
         raise ValueError("找不到此案件的批次歸因工作。")
     return job
 
@@ -142,7 +159,17 @@ def _latest_children(store, batch):
     for job in by_id.values():
         if old := job.get("retry_of"):
             retries.setdefault(old, job)
-    for job_id in store.result(batch["id"], verify_all=False).get("child_jobs", []):
+    if batch["state"] == "succeeded":
+        child_ids = store.result(batch["id"], verify_all=False).get("child_jobs", [])
+    else:
+        # Old schedulers did not record the parent ID on each child. Recover
+        # only exact immutable payload matches for the same case and target.
+        child_ids = []
+        for planned in batch["payload"].get("items", []):
+            child = next((job for job in by_id.values() if job.get("payload") == planned), None)
+            if child:
+                child_ids.append(child["id"])
+    for job_id in child_ids:
         if job_id not in by_id:
             continue
         child = by_id[job_id]
@@ -272,6 +299,7 @@ def view(store, batch, *, verify_all=False):
             "progress": sum(row["progress"] for row in items) / len(items),
             "error": str(batch["error"]).replace(str(store.workspace_root), "本機案件資料")[:500] if batch.get("error") else None,
             "settings": batch["payload"].get("settings") or detector.job_settings({"task": "gradcam", "payload": planned[0]}),
+            "mixed_settings": batch["payload"].get("mixed_settings", False),
             "support": len(items), "succeeded": sum(row["status"] == "succeeded" for row in items),
             "items": items, "summary": summary,
             "correspondence_support": {"requested_targets": len(items), "matched_targets": len(measured),
@@ -281,8 +309,6 @@ def view(store, batch, *, verify_all=False):
 
 
 def cancel(manager, batch):
-    if batch["task"] != TASK:
-        raise ValueError("這是已保存的舊版批次；只能查閱歷史結果。")
     if batch["state"] in _ACTIVE:
         manager.cancel(batch["id"])
     for child in _latest_children(manager.store, batch).values():
@@ -291,9 +317,26 @@ def cancel(manager, batch):
     return manager.store.get(batch["id"])
 
 
-def retry(manager, batch, case):
+def retry(manager, batch, case, registry=None):
     if batch["task"] != TASK:
-        raise ValueError("這是已保存的舊版批次；請依目前的模型框建立新的批次。")
+        if batch["state"] in _ACTIVE:
+            raise ValueError("批次正在安排，請等候後再重試。")
+        children = _latest_children(manager.store, batch)
+        failed = [payload for payload in batch["payload"].get("items", [])
+                  if payload["item_id"] not in children or children[payload["item_id"]]["state"] in _RETRYABLE]
+        if not failed:
+            raise ValueError("此批次沒有可重試的目標。")
+        # Old workers are unavailable in the React runtime. Reconstruct a new
+        # batch for only the failed targets from their current verified context.
+        fractions = list(failed[0].get("fractions", [0.1, 0.25, 0.5]))
+        for payload in failed:
+            item, source, _, detection = detector.resolve_target(case, payload["item_id"])
+            if detection is None or detector.target_identity(item, source) != payload.get("target_identity"):
+                raise ValueError("舊批次的區域已變更，請重新核對模型框。")
+            if payload.get("cohort") and snapshot_cohort(case, item) != payload["cohort"]:
+                raise ValueError("舊批次的人工群組核對資料已改變，請重新核對。")
+        return submit(manager, case, registry, [payload["item_id"] for payload in failed], fractions,
+                      legacy_items={payload["item_id"]: payload for payload in failed})
     if batch["state"] in _ACTIVE:
         raise ValueError("正在安排批次，請等候後再重試。")
     candidates = [child for child in _latest_children(manager.store, batch).values() if child["state"] in _RETRYABLE]

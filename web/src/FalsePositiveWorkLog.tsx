@@ -99,7 +99,19 @@ export default function FalsePositiveWorkLog({ active, cases, onOpenCase, onCase
     try {
       const { case_id: id, id: jobId, item_id: item, profile_id: profile } = job;
       let result: { id?: string; case?: FalsePositiveCase } | undefined;
-      if (job.task === "trial" && profile && action !== "publish-children") {
+      if (job.legacy && ["comparison", "evaluation", "experiment", "attribution"].includes(job.task) && action !== "publish-children" && !(job.task === "attribution" && action === "publish")) {
+        const folders: Record<string, string | null> = {};
+        if (job.task === "comparison" && action === "retry" && window.cimHost?.chooseFile) {
+          for (const kind of job.required_folder_kinds ?? []) {
+            setNotice(`請重新選擇${kind === "normal" ? "正常" : "瑕疵"}對照資料夾。`);
+            const selectedFolders = await api.chooseNativeFolders();
+            if (selectedFolders.length !== 1) throw new Error("請選擇一個對照資料夾後再重試。");
+            folders[`${kind}_folder`] = selectedFolders[0];
+            folders[`${kind}_folder_grant_id`] = api.folderGrantIds(selectedFolders)[0] ?? null;
+          }
+        }
+        result = await api.legacyWorkAction(jobId, action, folders);
+      } else if (job.task === "trial" && profile && action !== "publish-children") {
         result = action === "publish"
           ? await api.publishExternalModelTrial(profile, jobId) : await api.updateExternalModelTrial(profile, jobId, action);
       } else if (id && action === "publish-children" && batch) {
@@ -155,7 +167,10 @@ export default function FalsePositiveWorkLog({ active, cases, onOpenCase, onCase
       setItems(response.items);
       if (result?.id) setSelectedId(result.id);
       setRefreshDetail((value) => value + 1);
-      if (action !== "publish-children") setNotice(action === "publish" ? "已保存案件證據。" : "已更新工作紀錄。");
+      if (action !== "publish-children") setNotice(action === "publish" ? "已保存案件證據。"
+        : job.legacy && action === "retry" && result?.id && result.id !== jobId
+          ? `已建立新工作 ${result.id}，並切換至新工作；舊結果仍保留。`
+          : "已更新工作紀錄。");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "無法完成工作操作。");
     } finally {
@@ -168,7 +183,7 @@ export default function FalsePositiveWorkLog({ active, cases, onOpenCase, onCase
   const batchRunning = batch?.items.some(({ status }) => isRunning(status));
   const batchStopped = batch?.items.some(({ status }) => isStopped(status));
   const batchSavable = batch?.items.some(({ status, job_id, published_evidence_id }) => status === "succeeded" && job_id && !published_evidence_id);
-  const managedComparison = selected?.requires_folders && Boolean(window.cimHost?.chooseFile);
+  const managedComparison = !selected?.legacy && selected?.requires_folders && Boolean(window.cimHost?.chooseFile);
   const targetStep = selected?.task === "comparison" ? "comparison" : selected?.task === "evaluation" ? "evaluation" : "models";
   const run = currentResult?.result.run as { id?: string; source_id?: string } | undefined;
   const comparison = (currentResult?.result.comparison ?? currentResult?.result) as { id?: string } | undefined;
@@ -218,6 +233,7 @@ export default function FalsePositiveWorkLog({ active, cases, onOpenCase, onCase
             onClick={() => void act(selected, "publish-children")}>將完成的目標逐筆加入案件</button>}
         </div>
         {stopped && managedComparison && <p>重試前，請開啟所屬案件並重新選取原對照資料夾。</p>}
+        {selected.legacy && stopped && selected.task === "evaluation" && <p>舊工作未保存模型與資料的完整指紋；重試會核對目前設定及檔案，建立新的評估紀錄。</p>}
         {selected.legacy && !selected.can_change && <p>已保存的舊版工作可在此查看。重新執行可從所屬案件開始。</p>}
         {selected.state === "succeeded" && resultError && <p className="alert alert-error" role="alert">{resultError}</p>}
         {selected.state === "succeeded" && !currentResult && !resultError && <p role="status">載入工作結果…</p>}

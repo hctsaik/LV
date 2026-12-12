@@ -146,6 +146,38 @@ def iou(a, b):
     return inter/union if union > 0 else 0.0
 
 
+def compare_imported_records(case, source, run):
+    """Compare only the prediction fields actually supplied with this source."""
+    results = []
+    detections = run.get("prediction", {}).get("detections", [])
+    for evidence in case.get("evidence", []):
+        details = evidence.get("details") or evidence
+        annotation = details.get("annotation") or {}
+        if details.get("source_id") != source["id"] or annotation.get("role") != "prediction":
+            continue
+        if annotation.get("status") not in {"provided", "empty"}:
+            results.append({"evidence_id": evidence["id"], "status": "unavailable", "reason": "現場預測未提供或格式有誤"})
+            continue
+        rows = annotation.get("boxes", [])
+        used = set()
+        unmatched = []
+        for row in rows:
+            matches = [i for i, detection in enumerate(detections)
+                       if i not in used and detection["class"] == row["class"]
+                       and iou(detection["box"], row["box"]) >= 0.9
+                       and (row.get("score") is None or abs(detection["score"] - row["score"]) <= 0.01)]
+            if len(matches) == 1:
+                used.add(matches[0])
+            else:
+                unmatched.append(row)
+        results.append({"evidence_id": evidence["id"],
+                        "status": "partial_fields_match" if not unmatched and len(used) == len(detections) else "partial_fields_differ",
+                        "reported_count": len(rows), "current_count": len(detections), "matched_count": len(used),
+                        "unmatched": unmatched,
+                        "scope": "僅核對紀錄內的類別、位置及已提供分數；不能證明歷史部署或機台判定重現"})
+    return results
+
+
 def _activation(values, mode):
     if mode == "softmax":
         exp = np.exp(values - np.max(values, axis=-1, keepdims=True))

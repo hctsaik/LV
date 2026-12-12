@@ -119,6 +119,8 @@
 .similarity-candidate-swatch { background: #d35400; }
 .similarity-operating-swatch { margin-right: 0.45rem; background: #c0392b; }
 .class-similarity-scatter { scroll-margin-top: 7rem; }
+.class-similarity-image-pair { display: flex; flex-wrap: wrap; gap: 0.75rem; }
+.class-similarity-image-pair > div { flex: 1 1 140px; min-width: 0; }
 .class-similarity-scatter .class-similarity-scatter-axis { font-size: 13px; fill: #445670; }
 .class-similarity-scatter .class-similarity-scatter-point { fill: #2980b9; }
 .class-similarity-scatter .class-similarity-scatter-point.candidate { fill: #d35400; }

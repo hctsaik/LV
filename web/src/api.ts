@@ -156,6 +156,7 @@ export type AnomalyModel = {
     obj_dim: number | null;
     n_objects: number;
     label_semantic: "object" | "defect";
+    semantic_hint?: { suggested: "object" | "defect" | "unknown"; hint: string };
     embedding_recipe: Record<string, unknown>;
   };
   summary: {
@@ -575,6 +576,17 @@ export type DiagnosticHeadStatus = {
   embedding_dim?: number;
   oof_available?: boolean;
   oof_balanced_accuracy?: number | null;
+  oof_macro_f1?: number | null;
+  oof_samples?: number;
+  oof_folds?: number;
+  oof_reason?: string;
+  oof_limitations?: string;
+  oof_per_class?: Record<string, { precision: number; recall: number; f1: number; support: number }>;
+  sample_oof?: { actual: string; predicted: string; confidence: number; correct: boolean } | null;
+  predicted_class?: string;
+  predicted_probability?: number;
+  actual_class?: string;
+  probability_calibrated?: boolean;
   reused?: boolean;
 };
 
@@ -839,6 +851,7 @@ export type CoverageRun = {
 
 export type CoverageDatasetSummary = {
   kind: "classification" | "detection";
+  class_source?: string;
   image_count: number;
   object_count: number | null;
   class_count: number;
@@ -1609,6 +1622,7 @@ export type FalsePositiveExternalProfile = {
 };
 
 export type FalsePositiveExternalRun = {
+  reported_comparisons?: Array<{ evidence_id: string; status: string; reason?: string; scope?: string; reported_count?: number; current_count?: number; matched_count?: number }>;
   id: string;
   at: string;
   case_id: string;
@@ -1725,8 +1739,8 @@ export type FalsePositiveEvaluation = {
   at: string;
   dataset_fingerprint: string;
   manifest: Record<string, unknown>;
-  baseline_profile: { id: string; revision: number; name: string; asset_sha256: string };
-  candidate_profile: { id: string; revision: number; name: string; asset_sha256: string };
+  baseline_profile?: { id: string; revision: number; name: string; asset_sha256: string };
+  candidate_profile?: { id: string; revision: number; name: string; asset_sha256: string };
   baseline_identity: Record<string, unknown>;
   candidate_identity: Record<string, unknown>;
   baseline: {
@@ -1805,6 +1819,9 @@ export type FalsePositiveCase = {
   reply_status: "draft" | "replied";
   cause_status: "unknown" | "hypothesis";
   improvement_status: string;
+  model_profile?: { id: string; revision: number } | null;
+  runtime_profiles?: { baseline?: { class_names?: string[]; normal_classes?: string[] }; candidate?: { class_names?: string[]; normal_classes?: string[] } };
+  evaluation_profile_defaults?: { baseline: { id: string; revision: number }; candidate: { id: string; revision: number } };
   effort_minutes: number;
   reply_revisions?: Array<{ text: string; evidence_ids: string[]; image_ids: string[]; relations: Record<string, "support" | "opposition" | "pending">; reply_status?: "draft" | "replied"; created_at: string; reply_snapshot?: { sha256: string } }>;
   effort_log?: Array<{ at: string; minutes: number; mode: "add" | "set"; note: string }>;
@@ -1816,6 +1833,7 @@ export type FalsePositiveCase = {
     replay_status: "not_replayed";
   };
   evidence: Array<Record<string, unknown>>;
+  attributions?: Array<Record<string, unknown>>;
 };
 
 export type FalsePositiveCasesResponse = { items: FalsePositiveCase[]; total: number };
@@ -1860,7 +1878,7 @@ function detectorAttributionPath(caseId: string, itemId: string, jobId?: string)
 const investigationApi = /^\/api\/v1\/(?:fp-cases|fp-case-work-log|fp-reference-datasets|external-model-assets|external-model-profiles|external-model-runtimes|investigation)(?:\/|[?]|$)/;
 export type FalsePositiveWorkLogItem = {
   id: string; case_id: string | null; item_id: string | null; created_at: string; progress: number;
-  source_id: string | null; profile_id: string | null; legacy: boolean; can_change: boolean; requires_folders: boolean; error: string | null;
+  source_id: string | null; profile_id: string | null; legacy: boolean; can_change: boolean; requires_folders: boolean; required_folder_kinds?: Array<"normal" | "defect">; error: string | null;
   task: "inference" | "trial" | "inspection" | "comparison" | "evaluation" | "experiment" | "batch" | "attribution";
   state: "queued" | "running" | "succeeded" | "failed" | "cancelled" | "interrupted";
   publication: "not_published" | "published" | "conflict";
@@ -1898,9 +1916,9 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 async function requestLabelingHandoff<T extends { handoff_id: string }>(path: string, input: object): Promise<T> {
   const result = await request<T>(path, { method: "POST", body: JSON.stringify(input) });
+  window.dispatchEvent(new CustomEvent("lv-labeling-sent", { detail: result.handoff_id }));
   // The portal handles this existing command when LV is hosted inside it.
   if (window.top && window.top !== window) {
-    window.dispatchEvent(new CustomEvent("lv-labeling-sent", { detail: result.handoff_id }));
     window.top.postMessage({ source: "cim-platform", type: "OPEN_TOOL",
       payload: { toolId: "sheet-annotation", handoffId: result.handoff_id }, timestamp: new Date().toISOString() }, "*");
   }
@@ -2313,6 +2331,11 @@ export const api = {
       { prediction_folder: folder, prediction_folder_grant_id: nativeFolderGrants.get(folder)?.grantId }),
   visualizeViewsHtml: (runId: string) =>
     requestGetBlob("/api/v1/runs/" + encodeURIComponent(runId) + "/views.html"),
+  visualizeReviewHandoffPreview: (runId: string, indices: number[], includeHandled: boolean) => request<{
+    selected: number; unique: number; new: number; handled: number; sendable: number;
+  }>("/api/v1/runs/" + encodeURIComponent(runId) + "/review-handoff/preview", {
+    method: "POST", body: JSON.stringify({ indices, include_handled: includeHandled }),
+  }),
   visualizeReviewHandoff: (runId: string, input: ({
     kind: "sampling"; indices: number[]; sampling_strategy: VisualizeSamplingInput["strategy"];
     uncertainty: VisualizeSamplingInput["uncertainty"]; oversample: number; count: number;
@@ -2906,6 +2929,10 @@ export const api = {
   }> }>("/api/v1/external-model-runtimes"),
   uploadExternalModelAsset: (file: File) => uploadFile<FalsePositiveExternalAsset & { created_at: string }>(
     "/api/v1/external-model-assets?filename=" + encodeURIComponent(file.name), file),
+  importExternalModelFromFolder: (folder: string, filename: string) => request<FalsePositiveExternalAsset & { created_at: string }>(
+    "/api/v1/external-model-assets/from-folder", { method: "POST", body: JSON.stringify({ folder, filename, folder_grant_id: nativeFolderGrants.get(folder)?.grantId || null }) }),
+  inspectExternalOnnx: (sha256: string, profile?: { id: string; revision: number }) => request<{ sha256: string; runtime_version: string; inputs: Array<{ name: string; shape: Array<string | number | null>; type: string }>; outputs: Array<{ name: string; shape: Array<string | number | null>; type: string }> }>(
+    "/api/v1/external-model-assets/" + encodeURIComponent(sha256) + "/inspect-onnx" + (profile ? "?" + new URLSearchParams({ profile_id: profile.id, revision: String(profile.revision) }) : ""), { method: "POST" }),
   externalModelWeightStatus: (profileId: string, revision: number, signal?: AbortSignal) =>
     request<{ items: ExternalModelWeightAttachment[] }>("/api/v1/external-model-assets/reattach?" + new URLSearchParams({
       profile_id: profileId, revision: String(revision),
@@ -2924,7 +2951,7 @@ export const api = {
   ),
   createExternalModelProfile: (input: {
     name: string; asset_sha256: string; config: Record<string, unknown>;
-    metadata?: { station_name: string; machine_rules: string };
+    metadata?: { station_name: string; machine_rules: string; based_on_revision?: number };
     gradient_asset_sha256?: string; gradient_config?: Record<string, unknown>;
   }) => request<FalsePositiveExternalProfile>("/api/v1/external-model-profiles", {
     method: "POST",
@@ -2932,7 +2959,7 @@ export const api = {
   }),
   reviseExternalModelProfile: (profileId: string, input: {
     expected_revision: number; name?: string; asset_sha256?: string; config?: Record<string, unknown>;
-    metadata?: { station_name: string; machine_rules: string };
+    metadata?: { station_name: string; machine_rules: string; based_on_revision?: number };
     gradient_asset_sha256?: string; gradient_config?: Record<string, unknown>;
   }) => request<FalsePositiveExternalProfile>(
     "/api/v1/external-model-profiles/" + encodeURIComponent(profileId), {
@@ -2992,6 +3019,14 @@ export const api = {
       + "/artifacts/" + encodeURIComponent(fileName) + (opacity === undefined ? "" : `?opacity=${opacity}`)),
   detectorAttributionEvidenceZipUrl: (caseId: string, itemId: string, jobId: string) =>
     localApiUrl(detectorAttributionPath(caseId, itemId, jobId) + "/evidence.zip"),
+  savedAttributionAssessment: (caseId: string, attributionId: string) =>
+    request<DetectorAssessment & { available_variants: string[] }>(`/api/v1/fp-cases/${encodeURIComponent(caseId)}/attributions/${encodeURIComponent(attributionId)}/assessment`),
+  savedAttributionVariantUrl: (caseId: string, attributionId: string, sha: string) =>
+    localApiUrl(`/api/v1/fp-cases/${encodeURIComponent(caseId)}/attributions/${encodeURIComponent(attributionId)}/variants/${encodeURIComponent(sha)}`),
+  setSavedAttributionQuestion: (caseId: string, attributionId: string, input: { expected_revision: number; question: DetectorQuestion }) =>
+    request<DetectorAssessment>(`/api/v1/fp-cases/${encodeURIComponent(caseId)}/attributions/${encodeURIComponent(attributionId)}/assessment/question`, { method: "PATCH", body: JSON.stringify(input) }),
+  reviewSavedAttribution: (caseId: string, attributionId: string, input: { expected_revision: number; verdict: DetectorPreservationVerdict; reviewer: string; reason: string; checked: boolean }) =>
+    request<DetectorAssessment>(`/api/v1/fp-cases/${encodeURIComponent(caseId)}/attributions/${encodeURIComponent(attributionId)}/assessment/preservation`, { method: "POST", body: JSON.stringify(input) }),
   detectorAssessment: (caseId: string, itemId: string, jobId: string) =>
     request<DetectorAssessment>(detectorAttributionPath(caseId, itemId, jobId) + "/assessment"),
   setDetectorQuestion: (caseId: string, itemId: string, jobId: string, input: {
@@ -3022,8 +3057,20 @@ export const api = {
     "/api/v1/fp-cases/" + encodeURIComponent(caseId) + "/external-runs/"
       + encodeURIComponent(runId) + "/evidence.zip",
   ),
+  saveFalsePositiveEvaluationDefaults: (caseId: string, input: {
+    expected_revision: number; baseline_profile_id: string; baseline_profile_revision: number;
+    candidate_profile_id: string; candidate_profile_revision: number;
+  }) => request<FalsePositiveCase>("/api/v1/fp-cases/" + encodeURIComponent(caseId) + "/evaluation-defaults", {
+    method: "PUT", body: JSON.stringify(input),
+  }),
+  saveFalsePositiveCaseModel: (caseId: string, input: {
+    expected_revision: number; role: "baseline" | "candidate"; folder: string; filename: string; config: Record<string, unknown>;
+  }) => request<FalsePositiveCase>("/api/v1/fp-cases/" + encodeURIComponent(caseId) + "/evaluation-case-model", {
+    method: "PUT", body: JSON.stringify({ ...input, folder_grant_id: nativeFolderGrants.get(input.folder)?.grantId || null }),
+  }),
   startFalsePositiveEvaluation: (caseId: string, input: {
     expected_revision: number;
+    model_source?: "library" | "case";
     baseline_profile_id: string;
     baseline_profile_revision: number;
     candidate_profile_id: string;
@@ -3080,10 +3127,12 @@ export const api = {
   ),
   falsePositiveCase: (caseId: string) =>
     request<FalsePositiveCase>("/api/v1/fp-cases/" + encodeURIComponent(caseId)),
-  createFalsePositiveCase: (input: {
-    source_name: string;
-    source_kind: "original" | "screenshot";
-    source_base64: string;
+  legacyWorkAction: (jobId: string, action: "cancel" | "retry" | "publish", folders?: Record<string, string | null>) =>
+    request<{ id: string; case?: FalsePositiveCase }>(`/api/v1/fp-case-work-log/${encodeURIComponent(jobId)}/legacy-${action}`, { method: "POST", body: JSON.stringify(folders ?? {}) }),
+  falsePositiveSourceMatches: (input: FalsePositiveSourceInput) => request<{ items: Array<{ id: string; title: string }> }>(
+    "/api/v1/fp-cases/source-matches", { method: "POST", body: JSON.stringify(input) },
+  ),
+  createFalsePositiveCase: (input: FalsePositiveSourceInput & {
     title: string;
     description: string;
     external_model_id: string;
@@ -3093,11 +3142,7 @@ export const api = {
     method: "POST",
     body: JSON.stringify(input),
   }),
-  addFalsePositiveSource: (caseId: string, expectedRevision: number, input: {
-    source_name: string;
-    source_kind: "original" | "screenshot";
-    source_base64: string;
-  }) => request<FalsePositiveCase>("/api/v1/fp-cases/" + encodeURIComponent(caseId) + "/sources", {
+  addFalsePositiveSource: (caseId: string, expectedRevision: number, input: FalsePositiveSourceInput) => request<FalsePositiveCase>("/api/v1/fp-cases/" + encodeURIComponent(caseId) + "/sources", {
     method: "POST",
     body: JSON.stringify({ expected_revision: expectedRevision, ...input }),
   }),
@@ -3117,6 +3162,7 @@ export const api = {
     roi: number[];
     label: string;
     score: number | null;
+    prediction_id?: string;
   }) => request<{ case: FalsePositiveCase; item_id: string }>(
     "/api/v1/fp-cases/" + encodeURIComponent(caseId) + "/regions", {
       method: "POST",

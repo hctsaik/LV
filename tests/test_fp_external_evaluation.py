@@ -150,6 +150,56 @@ def test_react_paired_evaluation_is_saved_and_uses_same_holdout_for_both_models(
         assert stale.status_code == 409
 
 
+def test_case_onnx_defaults_allow_evaluation_without_registered_models(monkeypatch, tmp_path):
+    pytest.importorskip("onnx")
+    baseline = make_demo_model(tmp_path / "legacy-baseline.onnx", bias=0.3)
+    candidate = make_demo_model(tmp_path / "legacy-candidate.onnx")
+    with client_for(monkeypatch, tmp_path) as client:
+        public = create_case(client, image_bytes(220))
+        config = {"output_format": "classification", "class_names": ["good", "crack"],
+                  "normal_classes": ["good"], "input_size": [32, 32], "resize": "stretch", "threshold": 0.5}
+        saved = public
+        for role, model in (("baseline", baseline), ("candidate", candidate)):
+            result = client.put(f"/api/v1/fp-cases/{public['id']}/evaluation-case-model", json={
+                "expected_revision": saved["revision"], "role": role, "folder": str(tmp_path),
+                "filename": model.name, "config": config,
+            })
+            assert result.status_code == 200, result.text
+            assert str(tmp_path) not in result.text
+            saved = result.json()
+        response = client.post(f"/api/v1/fp-cases/{public['id']}/evaluations", json={
+            "expected_revision": saved["revision"], "model_source": "case", "manifest": manifest_for(tmp_path),
+            "min_support": 1, "min_fp_reduction": 0.5,
+        })
+        assert response.status_code == 201, response.text
+        assert response.json()["evaluation"]["gate"]["status"] == "passed"
+        assert str(tmp_path) not in response.text
+
+
+def test_paired_evaluation_rejects_mismatched_executed_model_identity(monkeypatch, tmp_path):
+    pytest.importorskip("onnx")
+    import react_case_evaluation
+
+    baseline = make_demo_model(tmp_path / "before.onnx", bias=0.3)
+    candidate = make_demo_model(tmp_path / "after.onnx")
+    paired = react_case_evaluation.paired_evaluation
+    def change_identity(*args, **kwargs):
+        result = paired(*args, **kwargs)
+        result["baseline_identity"]["contract"]["model_sha256"] = "0" * 64
+        return result
+    monkeypatch.setattr(react_case_evaluation, "paired_evaluation", change_identity)
+    with client_for(monkeypatch, tmp_path) as client:
+        case = create_case(client, image_bytes(220))
+        before = model_profile(client, baseline, "before")
+        after = model_profile(client, candidate, "after")
+        response = client.post(f"/api/v1/fp-cases/{case['id']}/evaluations", json={
+            "expected_revision": case["revision"], "baseline_profile_id": before["id"],
+            "candidate_profile_id": after["id"], "manifest": manifest_for(tmp_path), "min_support": 1,
+        })
+        assert response.status_code == 422, response.text
+        assert client.app.state.fp_case_store.load(case["id"])["evaluations"] == []
+
+
 def test_react_paired_evaluation_endpoint_with_local_runtime_adapter(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):

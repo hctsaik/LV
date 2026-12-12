@@ -21,6 +21,18 @@ def _image(folder: Path, name: str, color: tuple[int, int, int]) -> Path:
     return path
 
 
+def test_compare_rejects_conflicting_taxonomies_within_group(tmp_path: Path):
+    from react_compare import ComparisonInputError, _group_class_names
+
+    images = []
+    for split, label in (("train", "scratch"), ("val", "stain")):
+        folder = tmp_path / split
+        images.append(_image(folder / "images", "item.png", (60, 100, 180)))
+        (folder / "classes.txt").write_text(f"{label}\n", encoding="utf-8")
+    with pytest.raises(ComparisonInputError, match="incompatible class lists"):
+        _group_class_names(images, [tmp_path], "A")
+
+
 def _whole_embedder(path: Path) -> np.ndarray:
     pixels = np.asarray(Image.open(path).convert("RGB"), dtype=np.float32)
     result = np.zeros(384, dtype=np.float32)
@@ -58,6 +70,59 @@ def _completed_run(client: TestClient, payload: dict) -> tuple[dict, dict]:
     result = client.get(f"/api/v1/comparisons/{job['run_id']}")
     assert result.status_code == 200, result.text
     return job, result.json()
+
+
+def test_automatic_tuning_reuses_matching_sources_and_invalidates_changes(tmp_path, monkeypatch):
+    import react_compare
+
+    roots = [tmp_path / "a", tmp_path / "b"]
+    for root in roots:
+        (root / "labels").mkdir(parents=True)
+        (root / "classes.txt").write_text("widget\n", encoding="utf-8")
+        _image(root / "images", "one.png", (80, 100, 150))
+        (root / "labels" / "one.txt").write_text("0 0.5 0.5 0.6 0.6\n", encoding="utf-8")
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    weight = model_dir / "fixture-model.pth"
+    weight.write_bytes(b"first model")
+    monkeypatch.setattr(react_compare, "_DEFAULT_MODELS_DIR", model_dir)
+    monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cache"))
+    calls = []
+
+    def fake_tune(*args, **kwargs):
+        calls.append(1)
+        rows = [{"policy": dict(policy), "macro_purity": 0.5, "buckets": {}}
+                for policy in react_compare.DEFAULT_CANDIDATES]
+        return rows, dict(react_compare.DEFAULT_POLICY), {}
+
+    monkeypatch.setattr(react_compare, "run_autotune", fake_tune)
+    client = TestClient(create_app(model_catalog=lambda: ["fixture-model"],
+        object_model_loader=lambda *_args, **_kwargs: _object_embedder))
+    payload = {"folders_a": [str(roots[0])], "folders_b": [str(roots[1])],
+               "model_id": "fixture-model", "unit": "object"}
+    tuning = _completed_job(client, {**payload, "tune_only": True})["tuning_result"]
+    _, result = _completed_run(client, payload)
+    assert len(calls) == 1
+    assert result["policy"] == tuning["policy"] and result["policy_source"] == "automatic"
+    assert len(result["autotune_rows"]) == len(tuning["autotune_rows"]) == 6
+    _completed_run(client, payload)
+    assert len(calls) == 1
+    _image(roots[0] / "images", "one.png", (81, 100, 150))
+    _completed_run(client, payload)
+    assert len(calls) == 2
+    (roots[0] / "labels" / "one.txt").write_text("0 0.5 0.5 0.5 0.6\n", encoding="utf-8")
+    _completed_run(client, payload)
+    assert len(calls) == 3
+    for root in roots:
+        (root / "classes.txt").write_text("defect\n", encoding="utf-8")
+    _completed_run(client, payload)
+    assert len(calls) == 4
+    weight.write_bytes(b"different model")
+    _completed_run(client, payload)
+    assert len(calls) == 5
+    _completed_job(client, {**payload, "tune_only": True})
+    _completed_run(client, payload)
+    assert len(calls) == 6
 
 
 @pytest.mark.parametrize("dimension", [2, 3])
@@ -231,7 +296,7 @@ def test_case_lv_web_02_obj_01_compares_shared_classes_and_keeps_boxes_private(
     assert result["rows"][0]["a_count"] == result["rows"][0]["b_count"] == 1
     assert result["policy"] == {"pad": 0.2, "target_res": 280, "head": "meanpool"}
     assert result["policy_source"] == "manual"
-    assert len(result["autotune_rows"]) == 6
+    assert result["autotune_rows"] == []
     assert result["records_a"][0]["bbox"] == [0.5, 0.5, 0.7, 0.6]
     assert "path" not in result["records_a"][0]
     from interaction import crop_bbox, discover_yolo_objects
@@ -459,14 +524,16 @@ def test_case_lv_web_02_img_01_managed_comparison_requires_and_binds_both_folder
     ]
 
 
-def test_case_lv_web_02_obj_01_no_shared_classes_is_explicit_and_path_safe(tmp_path, monkeypatch):
+@pytest.mark.parametrize("split", ["", "train"])
+def test_case_lv_web_02_obj_01_no_shared_classes_is_explicit_and_path_safe(tmp_path, monkeypatch, split):
     roots = [tmp_path / "det-a", tmp_path / "det-b"]
     for root, label in zip(roots, ("alpha", "beta")):
-        (root / "images").mkdir(parents=True)
-        (root / "labels").mkdir()
-        (root / "classes.txt").write_text(f"{label}\n", encoding="utf-8")
-        _image(root / "images", "item.png", (60, 100, 180))
-        (root / "labels" / "item.txt").write_text("0 0.5 0.5 0.7 0.6\n", encoding="utf-8")
+        dataset = root / split
+        (dataset / "images").mkdir(parents=True)
+        (dataset / "labels").mkdir()
+        (dataset / "classes.txt").write_text(f"{label}\n", encoding="utf-8")
+        _image(dataset / "images", "item.png", (60, 100, 180))
+        (dataset / "labels" / "item.txt").write_text("0 0.5 0.5 0.7 0.6\n", encoding="utf-8")
     monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "app-cache"))
     client = TestClient(create_app(
         model_catalog=lambda: ["fixture-model"],

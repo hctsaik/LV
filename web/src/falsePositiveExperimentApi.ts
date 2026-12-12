@@ -34,6 +34,7 @@ export type ExperimentVariant = {
   image_artifact?: string;
   model_input_artifact?: string;
   overlay_artifact?: string;
+  run?: { id: string };
 };
 
 export type ExperimentResult = {
@@ -85,4 +86,6 @@ export const falsePositiveExperimentApi = {
     request<PublishedExperiment>(`${jobPath(caseId, jobId)}/publish`, { method: "POST" }),
   artifact: (caseId: string, id: string, filename: string, published: boolean) =>
     localApiUrl(`${published ? experimentPath(caseId, id) : jobPath(caseId, id)}/artifacts/${encodeURIComponent(filename)}`),
+  legacyVariant: (caseId: string, experimentId: string, index: number, view: "model-input" | "overlay") =>
+    localApiUrl(`${experimentPath(caseId, experimentId)}/legacy-variants/${index}/${view}.png`),
 };

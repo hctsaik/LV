@@ -114,8 +114,12 @@ function ResultView({ result, caseId, jobId }: { result: ExperimentResult; caseI
           label={t("Exact model input after preprocessing", "修改後真正送入模型的圖片")} />}
         {variant.overlay_artifact && <EvidenceImage key={variant.overlay_artifact} url={assetUrl(variant.overlay_artifact)}
           label={t("Final detections in source coordinates", "原始幾何上的最終輸出框")} />}
+        {!jobId && variant.run && !variant.model_input_artifact && <EvidenceImage url={falsePositiveExperimentApi.legacyVariant(caseId, result.id, index, "model-input")}
+          label={t("Exact model input after preprocessing", "修改後真正送入模型的圖片")} />}
+        {!jobId && variant.run && !variant.overlay_artifact && <EvidenceImage url={falsePositiveExperimentApi.legacyVariant(caseId, result.id, index, "overlay")}
+          label={t("Final detections in source coordinates", "原始幾何上的最終輸出框")} />}
       </div>
-      {!variant.image_artifact && !variant.model_input_artifact && <p className="fp-boundary-note">
+      {!variant.run && !variant.image_artifact && !variant.model_input_artifact && <p className="fp-boundary-note">
         {t("This historical experiment has no available image preview.", "此歷史實驗沒有可用的影像預覽。")}
       </p>}
       <Measurement variant={variant} />

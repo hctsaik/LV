@@ -27,6 +27,7 @@ import { comparisonRunning, useFalsePositiveComparisonJob } from "./useFalsePosi
 import ReferenceDatasetLibrary from "./ReferenceDatasetLibrary";
 import { ReferenceDatasetIntake } from "./ReferenceDatasetIntake";
 import { referenceDatasetApi, type ReferenceDatasetSummary } from "./referenceDatasetApi";
+import { CaseImageFields, caseImageInput, emptyImagePath } from "./CaseImageFields";
 import type { DetectorCaseSection } from "./DetectorDiagnosticsWorkspace";
 
 const verdicts: Array<{ value: FalsePositiveRegion["review"]["verdict"]; label: string }> = [
@@ -48,11 +49,12 @@ type ReviewDraft = {
 type RegionDraft = {
   label: string;
   score: string;
+  predictionId: string;
   coordinates: [string, string, string, string];
   drawn: [number, number, number, number] | null;
 };
 
-const emptyRegionDraft: RegionDraft = { label: "", score: "", coordinates: ["0", "0", "1", "1"], drawn: null };
+const emptyRegionDraft: RegionDraft = { label: "", score: "", predictionId: "", coordinates: ["0", "0", "1", "1"], drawn: null };
 
 type RoiDrag = {
   draftKey: string;
@@ -156,6 +158,10 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
   const [notice, setNotice] = useState("");
   const [createSourceKind, setCreateSourceKind] = useState<"original" | "screenshot">("screenshot");
   const [newSourceKind, setNewSourceKind] = useState<"original" | "screenshot">("original");
+  const [createLocal, setCreateLocal] = useState(emptyImagePath);
+  const [addLocal, setAddLocal] = useState(emptyImagePath);
+  const [visibleRunId, setVisibleRunId] = useState("");
+  const [draftConflictIds, setDraftConflictIds] = useState<string[]>([]);
   const [newTitle, setNewTitle] = useState("");
   const [newDescription, setNewDescription] = useState("");
   const [newModel, setNewModel] = useState("");
@@ -226,6 +232,8 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
   const previewRegion = selectedRegion && selectedSource?.id === selectedRegion.source_id
     ? selectedRegion
     : null;
+  const sourceRuns = (selectedCase?.external_runs ?? []).filter((run) => run.source_id === selectedSource?.id);
+  const visibleRun = sourceRuns.find((run) => run.id === visibleRunId) ?? sourceRuns.at(-1);
   const selectedReviewDraft = selectedRegion
     ? updateReviewDraft(reviewDrafts, selectedRegion)
     : null;
@@ -332,6 +340,7 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
     setActiveSearchId(opened.searches[opened.searches.length - 1]?.id || "");
     setSearchSettingsOpen(!opened.searches.length || link?.caseSection === "comparison" || linkedRegion?.origin === "cam_region");
     setReviewDrafts(Object.fromEntries(opened.items.map((item) => [item.id, updateReviewDraft({}, item)])));
+    setDraftConflictIds([]);
     setNotice(`已讀回案件版本 ${opened.revision}。`);
   }, []);
 
@@ -437,18 +446,12 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
   async function createCase(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const file = createFileRef.current?.files?.[0];
-    if (!file) {
-      setError("請先選擇報案圖片或截圖。");
-      return;
-    }
     setBusy(true);
     setError("");
     setNotice("");
     try {
       const created = await api.createFalsePositiveCase({
-        source_name: file.name,
-        source_kind: createSourceKind,
-        source_base64: await fileToBase64(file),
+        ...await caseImageInput(file, createLocal, createSourceKind),
         title: newTitle,
         description: newDescription,
         external_model_id: newModel,
@@ -467,8 +470,23 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
       setNewThreshold("");
       setNewRawOutput("");
       if (createFileRef.current) createFileRef.current.value = "";
+      setCreateLocal(emptyImagePath);
       await refreshCases();
-      setNotice("案件已保存；外部模型尚未重播。");
+      const duplicates = cases.filter((item) => item.sources.some((source) => source.sha256 === created.sources[0]?.sha256));
+      setNotice("案件已保存；外部模型尚未重播。" + (duplicates.length ? ` 相同圖片已有案件：${duplicates.map((item) => `${item.title}（${item.id}）`).join("、")}` : ""));
+    } catch (reason) {
+      setError(errorMessage(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function checkSourceMatches(file: File | undefined, local: typeof emptyImagePath, kind: "original" | "screenshot") {
+    setBusy(true);
+    setError("");
+    try {
+      const { items } = await api.falsePositiveSourceMatches(await caseImageInput(file, local, kind));
+      setNotice(items.length ? `相同圖片已有案件：${items.map((item) => `${item.title}（${item.id}）`).join("、")}` : "沒有找到相同圖片的案件。");
     } catch (reason) {
       setError(errorMessage(reason));
     } finally {
@@ -497,19 +515,19 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
       const latest = await api.falsePositiveCase(selectedCase.id);
       setSelectedCase(latest);
       setActiveSearchId(latest.searches[latest.searches.length - 1]?.id || "");
-      setReviewDrafts((current) => {
-        const next = { ...current };
-        for (const item of latest.items) {
-          next[item.id] = {
-            verdict: item.review.verdict,
-            reviewer: item.review.reviewer,
-            reason: item.review.reason,
-          };
-        }
-        return next;
-      });
+      const nextDrafts = { ...reviewDrafts };
+      const conflicts: string[] = [];
+      for (const item of latest.items) {
+        const old = selectedCase.items.find((row) => row.id === item.id);
+        const draft = reviewDrafts[item.id];
+        const changed = old && draft && (draft.verdict !== old.review.verdict || draft.reviewer !== old.review.reviewer || draft.reason !== old.review.reason);
+        if (changed) conflicts.push(item.id);
+        else nextDrafts[item.id] = updateReviewDraft({}, item);
+      }
+      setReviewDrafts(nextDrafts);
+      setDraftConflictIds(conflicts);
       await refreshCases();
-      setNotice(`已重新載入案件版本 ${latest.revision}。`);
+      setNotice(`已重新載入案件版本 ${latest.revision}，未保存的區域覆核草稿已保留。`);
     } catch (reason) {
       setError(errorMessage(reason));
     } finally {
@@ -521,26 +539,22 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
     event.preventDefault();
     if (!selectedCase) return;
     const file = addSourceFileRef.current?.files?.[0];
-    if (!file) {
-      setError("請選擇要補入的原圖或截圖。");
-      return;
-    }
     setBusy(true);
     setError("");
     setNotice("");
     try {
       const updated = await api.addFalsePositiveSource(selectedCase.id, selectedCase.revision, {
-        source_name: file.name,
-        source_kind: newSourceKind,
-        source_base64: await fileToBase64(file),
+        ...await caseImageInput(file, addLocal, newSourceKind),
       });
       setSelectedCase(updated);
       const added = updated.sources[updated.sources.length - 1];
       setSelectedSourceId(added?.id || "");
       setRoiDrag(null);
       if (addSourceFileRef.current) addSourceFileRef.current.value = "";
+      setAddLocal(emptyImagePath);
       await refreshCases();
-      setNotice(`${sourceKindLabel(newSourceKind)}已加入案件；原來源仍保留。`);
+      const duplicates = cases.filter((item) => item.id !== selectedCase.id && item.sources.some((source) => source.sha256 === added?.sha256));
+      setNotice(`${sourceKindLabel(newSourceKind)}已加入案件；原來源仍保留。` + (duplicates.length ? ` 相同圖片已有案件：${duplicates.map((item) => `${item.title}（${item.id}）`).join("、")}` : ""));
     } catch (reason) {
       setError(errorMessage(reason));
     } finally {
@@ -566,6 +580,7 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
         roi,
         label: regionDraft.label,
         score,
+        prediction_id: regionDraft.predictionId,
       });
       setSelectedCase(response.case);
       setSelectedRegionId(response.item_id);
@@ -576,6 +591,28 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
       });
       await refreshCases();
       setNotice("爭議區域已加入，狀態為待覆核。");
+    } catch (reason) {
+      setError(errorMessage(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function selectDetection(index: number) {
+    if (!selectedCase || !visibleRun) return;
+    const detection = visibleRun.prediction.detections[index];
+    if (!detection) return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await api.bindExternalDetectorTarget(selectedCase.id, visibleRun.id, {
+        expected_revision: selectedCase.revision,
+        output_index: detection.output_index ?? index,
+        class_name: detection.class,
+      });
+      setSelectedCase(result.case);
+      setSelectedRegionId(result.item_id);
+      setNotice("已選取此模型預測框，可直接覆核。");
     } catch (reason) {
       setError(errorMessage(reason));
     } finally {
@@ -629,6 +666,7 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
         ...current,
         [selectedRegion.id]: { ...selectedReviewDraft },
       }));
+      setDraftConflictIds((current) => current.filter((id) => id !== selectedRegion.id));
       await refreshCases();
       setNotice("此區域覆核已保存；其他區域與整圖標籤不會隨之改變。");
     } catch (reason) {
@@ -840,9 +878,8 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
                   <option value="original">原圖</option>
                 </select>
               </label>
-              <label>報案圖片或截圖
-                <input ref={createFileRef} aria-label="建立案件圖片" type="file" accept="image/png,image/jpeg,image/bmp,image/tiff,image/webp" />
-              </label>
+              <CaseImageFields fileLabel="報案圖片或截圖" inputLabel="建立案件圖片" fileRef={createFileRef} local={createLocal} setLocal={setCreateLocal} disabled={busy} onError={setError} />
+              <button type="button" className="fp-secondary-button" disabled={busy} onClick={() => void checkSourceMatches(createFileRef.current?.files?.[0], createLocal, createSourceKind)}>檢查相同圖片案件</button>
               <label className="fp-form-wide">使用者描述／報案理由
                 <textarea aria-label="使用者描述／報案理由" value={newDescription} onChange={(event) => setNewDescription(event.target.value)} rows={3} maxLength={10000} />
               </label>
@@ -918,6 +955,11 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
                     onClick={() => retrySourceImage(selectedSource.id)}>重新讀取案件圖片</button>
                 </form>}
                 {selectedSource && !sourceUnavailable && <>
+                  {sourceRuns.length > 0 && <label>顯示的推論紀錄
+                    <select aria-label="顯示的推論紀錄" value={visibleRun?.id ?? ""} onChange={(event) => setVisibleRunId(event.target.value)}>
+                      {sourceRuns.map((run) => <option key={run.id} value={run.id}>{run.at.slice(0, 19)} · {run.profile_name || "模型"} · v{run.profile_revision || "?"}</option>)}
+                    </select>
+                  </label>}
                   <button
                     type="button"
                     className="fp-secondary-button fp-roi-draw-toggle"
@@ -953,6 +995,14 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
                           height={previewRegion.roi[3] - previewRegion.roi[1]}
                         />
                       </svg>}
+                      {!roiDrawing && <svg className="fp-all-regions" aria-label="案件與預測框" viewBox="0 0 1 1" preserveAspectRatio="none">
+                        {searchRegions.filter((item) => item.source_id === selectedSource.id).map((item) => <rect key={item.id}
+                          className="fp-selectable-region" x={item.roi[0]} y={item.roi[1]} width={item.roi[2] - item.roi[0]} height={item.roi[3] - item.roi[1]}
+                          onClick={() => selectRegion(item)}><title>{item.label || "爭議區域"}</title></rect>)}
+                        {visibleRun?.prediction.detections?.map((detection, index) => <rect key={`${visibleRun.id}-${index}`} className="fp-selectable-detection"
+                          x={detection.box[0]} y={detection.box[1]} width={detection.box[2] - detection.box[0]} height={detection.box[3] - detection.box[1]}
+                          onClick={() => void selectDetection(index)}><title>{detection.class} · {detection.score.toFixed(3)}</title></rect>)}
+                      </svg>}
                       {drawnRoi && <svg
                         data-testid="fp-drawn-region-roi"
                         aria-label="正在框選的 ROI"
@@ -963,6 +1013,12 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
                       </svg>}
                     </div>
                   </figure>
+                  {Boolean(visibleRun?.prediction.detections?.length) && <div aria-label="模型預測框清單">
+                    {visibleRun?.prediction.detections.map((detection, index) => <button type="button" className="fp-secondary-button" disabled={busy}
+                      key={`${visibleRun.id}-${index}`} onClick={() => void selectDetection(index)}>
+                      預測框 {index + 1} · {detection.class} · {detection.score.toFixed(3)}
+                    </button>)}
+                  </div>}
                   <dl className="fp-source-metadata">
                     <div><dt>來源類型</dt><dd>{sourceKindLabel(selectedSource.kind)}</dd></div>
                     <div><dt>影像尺寸</dt><dd>{selectedSource.size[0]} × {selectedSource.size[1]}</dd></div>
@@ -976,9 +1032,8 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
                       <option value="screenshot">截圖</option>
                     </select>
                   </label>
-                  <label>補入原圖或截圖
-                    <input ref={addSourceFileRef} aria-label="補入原圖或截圖" type="file" accept="image/png,image/jpeg,image/bmp,image/tiff,image/webp" />
-                  </label>
+                  <CaseImageFields fileLabel="補入原圖或截圖" inputLabel="補入原圖或截圖" fileRef={addSourceFileRef} local={addLocal} setLocal={setAddLocal} disabled={busy} onError={setError} />
+                  <button type="button" className="fp-secondary-button" disabled={busy} onClick={() => void checkSourceMatches(addSourceFileRef.current?.files?.[0], addLocal, newSourceKind)}>檢查相同圖片案件</button>
                   <button type="submit" className="fp-secondary-button" disabled={busy}>加入此案件</button>
                 </form>
               </section>
@@ -1003,6 +1058,9 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
                   </label>
                   <label>預測分數（未知可留空）
                     <input aria-label="預測分數（未知可留空）" inputMode="decimal" value={regionDraft.score} onChange={(event) => updateRegionDraft({ score: event.target.value })} disabled={busy} />
+                  </label>
+                  <label>預測框 ID（可留空）
+                    <input aria-label="預測框 ID" value={regionDraft.predictionId} onChange={(event) => updateRegionDraft({ predictionId: event.target.value })} maxLength={256} disabled={busy} />
                   </label>
                   <div className="fp-roi-grid" aria-label="Normalized ROI">
                     {regionDraft.coordinates.map((value, index) => (
@@ -1039,6 +1097,15 @@ export default function FalsePositiveCaseWorkspace({ initialLink, onSelectionCha
                     ))}
                   </div>
                   {selectedRegion && selectedReviewDraft && <section className="fp-review-detail" data-testid={`fp-region-review-${selectedRegionIndex}`}>
+                    {draftConflictIds.includes(selectedRegion.id) && <div className="alert alert-info" role="status">
+                      <strong>已保留這個區域的未保存草稿。</strong>
+                      <p>最新保存結果：{verdictLabels.get(selectedRegion.review.verdict)} · {selectedRegion.review.reviewer || "無覆核者"} · {selectedRegion.review.reason || "無判斷依據"}</p>
+                      <p>下方欄位是你的草稿，確認後可儲存。</p>
+                      <button type="button" className="fp-secondary-button" onClick={() => {
+                        setReviewDrafts((current) => ({ ...current, [selectedRegion.id]: updateReviewDraft({}, selectedRegion) }));
+                        setDraftConflictIds((current) => current.filter((id) => id !== selectedRegion.id));
+                      }}>使用最新保存結果</button>
+                    </div>}
                     <div className="fp-review-heading">
                       <div><strong>區域 {selectedRegionIndex + 1} · {selectedRegion.label || "未命名"}</strong><small>{selectedRegion.origin === "cam_region" ? "熱圖圈選" : selectedRegion.origin === "yolo_prediction_file" ? "外部 YOLO 預測" : "手動建立"}</small></div>
                       <span>{selectedRegion.score === null ? "分數未知" : `分數 ${selectedRegion.score}`}</span>

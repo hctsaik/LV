@@ -21,6 +21,53 @@ def _wait_batch(client, path, condition):
     pytest.fail(f"Batch never reached requested state: {batch}")
 
 
+def test_failed_legacy_batch_retries_only_failed_and_unscheduled(tmp_path, monkeypatch):
+    from investigation_jobs import JobStore
+    import react_detector_batch as batch
+
+    store = JobStore(tmp_path)
+    planned = [{"case_id": "case", "item_id": key, "target_identity": "same"}
+               for key in ("success", "failure", "unscheduled")]
+    good = store.submit("gradcam", planned[0], "good", context={"case_id": "case"})
+    bad = store.submit("gradcam", planned[1], "bad", context={"case_id": "case"})
+    store._update(good["id"], {"state": "succeeded"}, expected_states={"queued"})
+    store._update(bad["id"], {"state": "failed"}, expected_states={"queued"})
+    parent = store.submit("batch_gradcam", {"items": planned}, "parent", context={"case_id": "case"})
+    parent = store._update(parent["id"], {"state": "failed"}, expected_states={"queued"})
+    manager = type("Manager", (), {"store": store})()
+    monkeypatch.setattr(batch.detector, "resolve_target", lambda case, item_id: ({"id": item_id}, {}, None, {}))
+    monkeypatch.setattr(batch.detector, "target_identity", lambda item, source: "same")
+    monkeypatch.setattr(batch, "submit", lambda manager, case, registry, items, fractions, **kwargs: {"items": items, **kwargs})
+    result = batch.retry(manager, parent, {}, None)
+    assert result["items"] == ["failure", "unscheduled"]
+    assert store.get(good["id"])["state"] == "succeeded"
+
+
+def test_legacy_batch_preserves_each_targets_settings_and_mask(tmp_path, monkeypatch):
+    from investigation_jobs import JobStore
+    from fp_case_store import FalsePositiveCaseStore
+    import react_detector_batch as batch
+    from test_react_detector_attribution import png_bytes
+
+    store = JobStore(tmp_path)
+    mask = FalsePositiveCaseStore(tmp_path).ingest(png_bytes(mask=True), "mask.png", "reference")
+    manager = type("Manager", (), {"store": store, "submit": lambda self, task, payload, key, context: payload})()
+    case = {"id": "case"}
+    monkeypatch.setattr(batch.detector, "resolve_target", lambda case, item_id: (
+        {"id": item_id, "label": "scratch"}, {"id": "source", "sha256": "sha", "size": [96, 48]}, {}, {}))
+    monkeypatch.setattr(batch.detector, "target_identity", lambda item, source: "same")
+    monkeypatch.setattr(batch, "_checkpoint", lambda *args: ("model-sha", "legacy-8.3.203"))
+    monkeypatch.setattr(batch, "snapshot_cohort", lambda *args: {})
+    old = {"a": {"seed": 17, "method": "signed", "fractions": [.05], "mask_source": mask},
+           "b": {"seed": 19, "fractions": [.1, .25, .5], "randomization": True}}
+    result = batch.submit(manager, case, None, ["a", "b"], [.05], legacy_items=old)
+    assert result["mixed_settings"]
+    first, second = result["items"]
+    assert first["settings"]["seed"] == 17 and first["settings"]["method"] == "signed"
+    assert first["settings"]["fractions"] == [.05] and first["mask"]["sha256"] == mask["sha256"]
+    assert second["settings"]["seed"] == 19 and second["settings"]["randomization"] is True
+
+
 def test_pinned_batch_cancels_and_retries_only_missing_targets(tmp_path, monkeypatch):
     monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cache"))
     model = make_yolov8_checkpoint(tmp_path / "fixture")

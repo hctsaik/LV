@@ -8,9 +8,11 @@ type Props = {
   jobId: string;
   caseRevision: number;
   onRevision: (revision: number) => void;
+  reviewEnabled?: boolean;
+  attributionId?: string;
 };
 
-export default function DetectorAttributionAssessment({ caseId, regionId, jobId, caseRevision, onRevision }: Props) {
+export default function DetectorAttributionAssessment({ caseId, regionId, jobId, caseRevision, onRevision, reviewEnabled = true, attributionId }: Props) {
   const { t } = useUiLanguage();
   const [assessment, setAssessment] = useState<DetectorAssessment>();
   const [question, setQuestion] = useState<DetectorQuestion>("class_score");
@@ -25,7 +27,8 @@ export default function DetectorAttributionAssessment({ caseId, regionId, jobId,
   useEffect(() => {
     let current = true;
     setError("");
-    api.detectorAssessment(caseId, regionId, jobId).then((result) => {
+    const load = attributionId ? api.savedAttributionAssessment(caseId, attributionId) : api.detectorAssessment(caseId, regionId, jobId);
+    load.then((result) => {
       if (!current) return;
       setAssessment(result);
       setQuestion(result.question);
@@ -33,7 +36,7 @@ export default function DetectorAttributionAssessment({ caseId, regionId, jobId,
       if (current) setError(failure instanceof Error ? failure.message : "無法讀取歸因摘要。");
     });
     return () => { current = false; };
-  }, [caseId, regionId, jobId, caseRevision, retry]);
+  }, [caseId, regionId, jobId, caseRevision, retry, attributionId]);
 
   async function save(event: FormEvent<HTMLFormElement>, mode: "question" | "review") {
     event.preventDefault();
@@ -41,11 +44,14 @@ export default function DetectorAttributionAssessment({ caseId, regionId, jobId,
     setSaving(true);
     setError("");
     try {
+      const review = { expected_revision: assessment.case_revision, verdict, reviewer: reviewer.trim(), reason: reason.trim(), checked };
       const result = mode === "question"
-        ? await api.setDetectorQuestion(caseId, regionId, jobId, { expected_revision: assessment.case_revision, question })
-        : await api.reviewDetectorPerturbations(caseId, regionId, jobId, {
-          expected_revision: assessment.case_revision, verdict, reviewer: reviewer.trim(), reason: reason.trim(), checked,
-        });
+        ? attributionId
+          ? await api.setSavedAttributionQuestion(caseId, attributionId, { expected_revision: assessment.case_revision, question })
+          : await api.setDetectorQuestion(caseId, regionId, jobId, { expected_revision: assessment.case_revision, question })
+        : attributionId
+          ? await api.reviewSavedAttribution(caseId, attributionId, review)
+          : await api.reviewDetectorPerturbations(caseId, regionId, jobId, review);
       setAssessment(result);
       if (mode === "review") setChecked(false);
       onRevision(result.case_revision);
@@ -112,7 +118,7 @@ export default function DetectorAttributionAssessment({ caseId, regionId, jobId,
               </div>
               <label><input type="checkbox" checked={checked} onChange={(event) => setChecked(event.target.checked)} />
                 {t(`I checked all ${count} distinct modified images`, `我已核對本次全部 ${count} 張不同修改圖`)}</label>
-              <button type="submit" className="secondary-action" disabled={saving || !checked || !reviewer.trim() || !reason.trim()}>
+              <button type="submit" className="secondary-action" disabled={saving || !reviewEnabled || !checked || !reviewer.trim() || !reason.trim()}>
                 {t("Save human verification", "保存修改圖人工確認")}
               </button>
               {assessment.review?.evidence_id && <p role="status" data-testid="detector-preservation-saved">

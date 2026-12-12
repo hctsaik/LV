@@ -47,6 +47,7 @@ def handoff_media(run: dict, indices: Iterable[int], *, use_crops: bool
                   ) -> Iterator[tuple[int, dict, str, bytes | None]]:
     """Read the original once per adjacent group and bind exported crops to the run's source SHA."""
     hashes = run.get("_source_sha256") or []
+    crop_paths = run.get("_object_crop_paths") or []
     pad = float((run.get("object_policy") or {}).get("pad", 0.12))
     current_key = None
     image = None
@@ -56,6 +57,21 @@ def handoff_media(run: dict, indices: Iterable[int], *, use_crops: bool
             row = run["records"][index]
             source = Path(run["image_paths"][index])
             expected = hashes[index] if index < len(hashes) else None
+            if use_crops and crop_paths:
+                try:
+                    path = Path(crop_paths[index])
+                    jpeg = path.read_bytes()
+                    digest = hashlib.sha256(jpeg).hexdigest()
+                    if path.stem != digest:
+                        raise HandoffSourceError(changed=True)
+                except (IndexError, OSError, TypeError) as exc:
+                    raise HandoffSourceError() from exc
+                object_index = row.get("obj_index")
+                if object_index is None:
+                    raise HandoffSourceError()
+                name = legacy_object_crop_name(source, object_index)
+                yield index, {**row, "image_path": source, "filename": name}, digest, jpeg
+                continue
             key = (source, expected)
             if current_key != key:
                 if image is not None:
