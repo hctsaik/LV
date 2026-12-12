@@ -105,6 +105,7 @@ export default function AnomalySelectionWorkspace({ model, targets, run, disable
   const [scoreRange, setScoreRange] = useState<[number, number] | null>(null);
 
   const sources = {
+    model_id: model?.model_id ?? "",
     target_folders: targets,
     folder_grant_ids: api.folderGrantIds(targets),
   };

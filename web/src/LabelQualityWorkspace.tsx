@@ -1,5 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import createPlotlyComponent from "react-plotly.js/factory";
+import Plotly from "plotly.js-dist-min";
+import type { Data, Layout } from "plotly.js";
 import { useUiLanguage } from "./UiLanguage";
+import { plotlyToolbar } from "./plotlyToolbar";
+
+const Plot = createPlotlyComponent(Plotly);
 import {
   api,
   type LabelQualityResult,
@@ -49,7 +55,7 @@ export default function LabelQualityWorkspace({
   onOpenRecord,
   onReplaceSelection,
 }: Props) {
-  const { t } = useUiLanguage();
+  const { t, language } = useUiLanguage();
   const [activeView, setActiveView] = useState<"confusion" | "suspected">("confusion");
   const [result, setResult] = useState<LabelQualityResult | null>(null);
   const [loading, setLoading] = useState(false);
@@ -162,6 +168,20 @@ export default function LabelQualityWorkspace({
               <div><div className="eyebrow">{t("FULL-D NEIGHBOR DISTRIBUTION", "原始特徵的近鄰分布")}</div><h2 id="label-quality-matrix-title">類別混淆／分離度</h2></div>
             </div>
             <p className="label-quality-matrix-guide" id="label-quality-matrix-guide">每列是目前標籤的 k 近鄰類別分布。對角線是分離度，其他格是混淆比例。</p>
+            <div className="label-quality-interactive-chart" aria-label={t("Interactive class confusion heatmap", "可互動類別混淆熱力圖")}>
+              <Plot
+                data={[{
+                  type: "heatmap", z: result.confusion.map((row) => row.map((value) => value * 100)),
+                  x: result.classes, y: result.classes, colorscale: "Blues", zmin: 0, zmax: 100,
+                  colorbar: { title: { text: "鄰居%" } },
+                  hovertemplate: "標為 %{y}・鄰居是 %{x}:%{z:.1f}%<extra></extra>",
+                } as Data]}
+                layout={{ autosize: true, height: 380, margin: { l: 10, r: 20, t: 12, b: 50 },
+                  yaxis: { autorange: "reversed", automargin: true }, xaxis: { automargin: true },
+                  paper_bgcolor: "#fff", plot_bgcolor: "#fff" } as Partial<Layout>}
+                config={{ ...plotlyToolbar[language], displayModeBar: true }} useResizeHandler style={{ width: "100%", height: 380 }}
+              />
+            </div>
             <div className="label-quality-scale" data-testid="label-quality-scale">
               <strong>鄰居 %</strong>
               <div className="label-quality-scale-key" role="img" aria-label="鄰居比例色階，淺藍 0% 到深藍 100%">
@@ -169,6 +189,7 @@ export default function LabelQualityWorkspace({
                 <div className="label-quality-scale-ticks" aria-hidden="true"><span>0%</span><span>25%</span><span>50%</span><span>75%</span><span>100%</span></div>
               </div>
             </div>
+            <details className="label-quality-table-details"><summary>查看精確數值表</summary>
             <div className="label-quality-table-scroll" tabIndex={0} role="region" aria-label="類別混淆矩陣">
               <table data-testid="label-quality-confusion-matrix" aria-describedby="label-quality-matrix-guide" style={{ minWidth: `${9 + result.classes.length * 4.5}rem` }}>
                 <caption className="chart-sr-only">列為目前標籤，欄為近鄰標籤。數值為近鄰百分比。</caption>
@@ -186,6 +207,7 @@ export default function LabelQualityWorkspace({
                 </tr>)}</tbody>
               </table>
             </div>
+            </details>
           </section>
 
           <section className="label-quality-confusion-panel" aria-label={t("Most confused classes", "最難分離的類別")}>

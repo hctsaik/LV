@@ -46,9 +46,12 @@ from _utils import (
     yaml_class_names,
 )
 from interaction import (
+    build_nn_index,
     crop_bbox,
     draw_yolo_boxes,
     discover_yolo_objects,
+    find_similar_indices,
+    find_similar_to_vector,
     find_duplicate_pairs_embedding,
     find_duplicate_pairs_phash,
     nearest_labels,
@@ -819,6 +822,7 @@ class LabelFewshotMonitorItemRequest(BaseModel):
 
 
 class CreateAnomalyScoreJobRequest(BaseModel):
+    model_id: str = Field(min_length=1, max_length=128)
     target_folders: list[str] = Field(min_length=1)
     folder_grant_ids: list[str | None] = Field(default_factory=list)
     contamination: float = Field(default=0.05, ge=0.0, le=1.0, allow_inf_nan=False)
@@ -895,6 +899,7 @@ class AnomalySelectionSources(BaseModel):
 
 
 class AnomalySelectionRequest(AnomalyReferenceRequest, AnomalySelectionSources):
+    model_id: str = Field(min_length=1, max_length=128)
     objective: Literal["novelty", "uncertain", "confusion", "similar"] = "novelty"
     k: int = Field(default=100, ge=10, le=500, multiple_of=10)
 
@@ -904,6 +909,7 @@ class AnomalyBatchRequest(AnomalySelectionRequest):
 
 
 class AnomalyMonitorLocation(AnomalySelectionSources):
+    model_id: str = Field(min_length=1, max_length=128)
     workspace_dir: str = Field(default="", max_length=4096)
     workspace_grant_id: str | None = Field(default=None, max_length=256)
 
@@ -1098,6 +1104,7 @@ class CoverageCompletenessRequest(BaseModel):
 
 
 class CoverageCompletenessCandidateRequest(BaseModel):
+    query_id: str = Field(min_length=36, max_length=36)
     folders: list[str] = Field(min_length=1)
     folder_grant_ids: list[str | None] = Field(default_factory=list)
     axis_x: Literal["label", "split", "brightness", "contrast", "sharpness", "aspect"] = "label"
@@ -1604,6 +1611,8 @@ def create_app(
     app.state.diagnostic_references = {}
     app.state.diagnostic_heads = {}
     app.state.raw_embeddings = {}
+    app.state.similar_indexes = {}
+    app.state.similar_index_lock = threading.RLock()
     app.state.ranking_scores = {}
     app.state.label_quality_results = {}
     app.state.visualize_calibration_lock = threading.Lock()
@@ -1677,6 +1686,18 @@ def create_app(
     app.include_router(case_region_revision_router(app.state.fp_case_store, app.state.fp_case_lock))
     app.state.lock = threading.RLock()
     app.state.evaluation_runs = {}
+
+    def remember_anomaly_model(model_id: str, bundle: dict) -> None:
+        """Keep a small, explicit model cache so another browser tab cannot
+        silently redirect a scoring request to whichever model was loaded last."""
+        app.state.anomaly_models.pop(model_id, None)
+        app.state.anomaly_models[model_id] = bundle
+        while len(app.state.anomaly_models) > 3:
+            evicted_id = next(iter(app.state.anomaly_models))
+            app.state.anomaly_models.pop(evicted_id, None)
+            for run_id, run in list(app.state.anomaly_runs.items()):
+                if run.get("model_bundle_id") == evicted_id:
+                    app.state.anomaly_runs.pop(run_id, None)
 
     def has_active_job() -> bool:
         jobs = (
@@ -4871,6 +4892,8 @@ def create_app(
                 app.state.visualize_health_radii.clear()
                 app.state.block_cache.clear()
                 app.state.diagnostic_heads.clear()
+                with app.state.similar_index_lock:
+                    app.state.similar_indexes.clear()
                 app.state.runs[run_id] = run
                 app.state.current_run_id = run_id
                 app.state.raw_embeddings[run_id] = raw_embeddings
@@ -5330,13 +5353,8 @@ def create_app(
             from react_anomaly import _view
             result = _view(model_id, bundle, source="built")
             with app.state.lock:
-                # Streamlit owns one active anomaly model slot. Drop prior
-                # in-memory banks instead of pinning potentially large arrays.
-                app.state.anomaly_models.clear()
-                app.state.anomaly_models[model_id] = bundle
+                remember_anomaly_model(model_id, bundle)
                 app.state.current_anomaly_model_id = model_id
-                app.state.anomaly_runs.clear()
-                app.state.current_anomaly_run_id = None
                 job.model_id = model_id
                 job.result = result
                 job.done = job.total = 100
@@ -5472,11 +5490,11 @@ def create_app(
             run["score_projection"] = anomaly_score_projection(run.get("obj_emb"), bundle.get("projection"))
             view = anomaly_run_view(run)
             with app.state.lock:
-                if app.state.current_anomaly_model_id != job.model_id:
-                    raise ValueError("目前載入模型已變更，請重新套用偵測")
-                app.state.anomaly_runs.clear()
                 app.state.anomaly_runs[run_id] = run
                 app.state.current_anomaly_run_id = run_id
+                while len(app.state.anomaly_runs) > 8:
+                    oldest_id = next(iter(app.state.anomaly_runs))
+                    app.state.anomaly_runs.pop(oldest_id, None)
                 job.run_id = run_id
                 job.result = view
                 job.done = job.total = 100
@@ -5513,10 +5531,14 @@ def create_app(
         request = request.model_copy(update={"target_folders": resolved_folders})
         job_id = uuid.uuid4().hex
         with app.state.lock:
-            model_id = app.state.current_anomaly_model_id
-            bundle = app.state.anomaly_models.get(model_id) if model_id else None
+            model_id = request.model_id
+            bundle = app.state.anomaly_models.get(model_id)
             if bundle is None:
-                raise HTTPException(status_code=409, detail="請先建立或載入瑕疵偵測模型")
+                raise HTTPException(status_code=409, detail={
+                    "code": "ANOMALY_MODEL_NOT_LOADED",
+                    "message": "這個模型已從 worker 記憶體卸載（可能由另一個分頁切換模型）。請重新載入此模型後再套用。",
+                    "request_id": job_id,
+                })
             if has_active_job():
                 raise HTTPException(status_code=409, detail={
                     "code": "JOB_ALREADY_RUNNING",
@@ -5587,7 +5609,7 @@ def create_app(
         return run
 
     def anomaly_training_run(model_id: str) -> dict:
-        bundle = app.state.anomaly_models.get(model_id) if model_id == app.state.current_anomaly_model_id else None
+        bundle = app.state.anomaly_models.get(model_id)
         training = (bundle or {}).get("_training")
         if not training:
             raise HTTPException(status_code=404, detail="找不到目前模型的訓練資料")
@@ -5911,7 +5933,7 @@ def create_app(
     def anomaly_selection_setup(request: AnomalySelectionRequest, targets: list[Path]) -> tuple[Path, np.ndarray | None]:
         from react_anomaly import save_bundle, saved_anomaly_model_dir
 
-        model_id = app.state.current_anomaly_model_id
+        model_id = request.model_id
         bundle = app.state.anomaly_models.get(model_id)
         if bundle is None:
             raise HTTPException(status_code=409, detail="請先建立或載入瑕疵偵測模型。")
@@ -6173,10 +6195,10 @@ def create_app(
         targets = anomaly_selection_targets(request)
         path = anomaly_monitor_path(request, targets)
         with app.state.lock:
-            model_id = app.state.current_anomaly_model_id
-            if not model_id:
-                raise HTTPException(status_code=409, detail="請先建立或載入瑕疵偵測模型。")
-            bundle = app.state.anomaly_models[model_id]
+            model_id = request.model_id
+            bundle = app.state.anomaly_models.get(model_id)
+            if not bundle:
+                raise HTTPException(status_code=409, detail="這個瑕疵偵測模型已卸載，請重新載入後再開啟監看。")
             workspace = {
                 "path": path, "targets": targets, "model_dir": saved_anomaly_model_dir(model_id),
                 "legacy_model_path_sha256": bundle.get("_legacy_model_path_sha256"),
@@ -6262,7 +6284,7 @@ def create_app(
     def anomaly_prelabel_state(run_id: str, expected_revision: int) -> dict:
         with app.state.lock:
             run = app.state.anomaly_runs.get(run_id)
-            if run is None or app.state.current_anomaly_run_id != run_id:
+            if run is None:
                 raise HTTPException(status_code=404, detail={
                     "code": "ANOMALY_RUN_NOT_FOUND",
                     "message": "找不到目前 worker 的瑕疵偵測結果，請重新套用模型。",
@@ -6274,7 +6296,7 @@ def create_app(
                     "message": "偵測結果已更新，請重新預覽預標。",
                     "request_id": uuid.uuid4().hex,
                 })
-            bundle_id = app.state.current_anomaly_model_id
+            bundle_id = str(run.get("model_bundle_id") or "")
             bundle = app.state.anomaly_models.get(bundle_id) if bundle_id else None
             if not bundle or run.get("model_bundle_id") != bundle_id:
                 raise HTTPException(status_code=409, detail={
@@ -6400,9 +6422,9 @@ def create_app(
         with app.state.lock:
             current = app.state.anomaly_runs.get(run_id)
             if (
-                current is None or app.state.current_anomaly_run_id != run_id
+                current is None
                 or int(current["revision"]) != state["revision"]
-                or app.state.current_anomaly_model_id != state["model_bundle_id"]
+                or state["model_bundle_id"] not in app.state.anomaly_models
             ):
                 raise HTTPException(status_code=409, detail={
                     "code": "ANOMALY_RUN_REVISION_CONFLICT",
@@ -6704,7 +6726,8 @@ def create_app(
             bundle = app.state.anomaly_models.get(model_id)
             if bundle is None:
                 raise HTTPException(status_code=404, detail="找不到目前模型，請先建立或載入。")
-            run = app.state.anomaly_runs.get(app.state.current_anomaly_run_id) or {}
+            run = next((item for item in reversed(list(app.state.anomaly_runs.values()))
+                        if item.get("model_bundle_id") == model_id), {})
             sources = [*bundle.get("_selected_folders", []), *run.get("target_folders", [])]
             destination = parent / saved_anomaly_model_dir(model_id).name
             if destination.exists() or destination.is_symlink():
@@ -6738,11 +6761,8 @@ def create_app(
         with app.state.lock:
             if has_active_job():
                 raise HTTPException(status_code=409, detail="請等目前工作完成後再切換模型")
-            app.state.anomaly_models.clear()
-            app.state.anomaly_models[view["model_id"]] = bundle
+            remember_anomaly_model(view["model_id"], bundle)
             app.state.current_anomaly_model_id = view["model_id"]
-            app.state.anomaly_runs.clear()
-            app.state.current_anomaly_run_id = None
         return {"model": view}
 
     @app.post("/api/v1/anomaly/models/import", status_code=201)
@@ -6760,11 +6780,8 @@ def create_app(
                 if has_active_job():
                     raise HTTPException(status_code=409, detail="請等目前工作完成後再切換模型")
                 saved = save_bundle(model_id, bundle, [folder])
-                app.state.anomaly_models.clear()
-                app.state.anomaly_models[model_id] = bundle
+                remember_anomaly_model(model_id, bundle)
                 app.state.current_anomaly_model_id = model_id
-                app.state.anomaly_runs.clear()
-                app.state.current_anomaly_run_id = None
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise HTTPException(status_code=422, detail="舊版模型檔不完整、損毀或不相容") from exc
         return {"model": _view(model_id, bundle, source="loaded", saved_at=saved["saved_at"])}
@@ -7014,7 +7031,10 @@ def create_app(
                     run_id = run["run_id"]
                     app.state.coverage_runs[run_id] = run
                     app.state.coverage_embeddings[run_id] = vectors
-                    app.state.coverage_sparsity[run_id] = {run["k"]: run["sparsity"]}
+                    if run["sparsity"] and len(run["sparsity"]) == len(run.get("records", [])):
+                        app.state.coverage_sparsity[run_id] = {run["k"]: run["sparsity"]}
+                    else:
+                        app.state.coverage_sparsity[run_id] = {}
                 job.run_id = run_ids[unit]
                 job.state, job.phase = "completed", "completed"
                 job.done = job.total = len(runs[unit][0]["records"])
@@ -7348,6 +7368,8 @@ def create_app(
             cache = app.state.coverage_sparsity.setdefault(run_id, {})
             k = min(request.k, max(1, len(vectors) - 1))
             scores = cache.get(k)
+            if scores is not None and len(scores) != len(vectors):
+                scores = None
         if scores is None:
             try:
                 scores = coverage_sparsity(vectors, k)
@@ -7512,23 +7534,27 @@ def create_app(
         with app.state.lock:
             if app.state.coverage_runs.get(run_id) is not run:
                 raise HTTPException(status_code=404, detail="Coverage run expired")
-            app.state.coverage_completeness_candidates[run_id] = {
+            candidates_by_query = app.state.coverage_completeness_candidates.setdefault(run_id, {})
+            candidates_by_query[request.query_id] = {
                 "cell": (request.x, request.y),
                 "items": items,
                 "records": candidate_run["records"],
                 "image_paths": candidate_run["image_paths"],
             }
+            while len(candidates_by_query) > 16:
+                candidates_by_query.pop(next(iter(candidates_by_query)))
         return {
             "run_id": run_id,
+            "query_id": request.query_id,
             "cell": {"x": request.x, "y": request.y},
             "items": items,
             "total": len(items),
         }
 
-    @app.get("/api/v1/coverage/runs/{run_id}/completeness/candidates/{index}/thumbnail")
-    def get_coverage_completeness_candidate_thumbnail(run_id: str, index: int) -> Response:
+    @app.get("/api/v1/coverage/runs/{run_id}/completeness/candidates/{query_id}/{index}/thumbnail")
+    def get_coverage_completeness_candidate_thumbnail(run_id: str, query_id: str, index: int) -> Response:
         with app.state.lock:
-            candidate_set = app.state.coverage_completeness_candidates.get(run_id)
+            candidate_set = app.state.coverage_completeness_candidates.get(run_id, {}).get(query_id)
             if candidate_set is None:
                 raise HTTPException(status_code=404, detail="Cell candidates not found")
             items = candidate_set["items"]
@@ -7547,10 +7573,10 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
-    @app.get("/api/v1/coverage/runs/{run_id}/completeness/candidates.csv")
-    def export_coverage_completeness_candidates(run_id: str) -> Response:
+    @app.get("/api/v1/coverage/runs/{run_id}/completeness/candidates/{query_id}.csv")
+    def export_coverage_completeness_candidates(run_id: str, query_id: str) -> Response:
         with app.state.lock:
-            candidate_set = app.state.coverage_completeness_candidates.get(run_id)
+            candidate_set = app.state.coverage_completeness_candidates.get(run_id, {}).get(query_id)
             if candidate_set is None:
                 raise HTTPException(status_code=404, detail="Cell candidates not found")
             paths: list[Path] = candidate_set["image_paths"]
@@ -11908,6 +11934,9 @@ def create_app(
             task, source = labeling_handoff.TASK_FRESH, "diversity"
             strategy = f"hybrid:{request.uncertainty}" if request.sampling_strategy == "hybrid" else "fps"
             parameters = {"unc_source": request.uncertainty, "oversample": request.oversample, "k": request.count}
+            if request.seed_source == "pred":
+                seed_source = "pred"
+                pred_root = visualize_prediction_root(run, request)
         else:
             task, source = request.selection_task, request.selection_source
             strategy, parameters = source, {"task": task}
@@ -12099,17 +12128,31 @@ def create_app(
         if request.query_index >= len(vectors):
             raise HTTPException(status_code=422, detail="The query image is outside this run")
 
-        query = vectors[request.query_index]
-        norms = np.linalg.norm(vectors, axis=1)
-        query_norm = norms[request.query_index]
-        denominators = norms * query_norm
-        similarities = np.zeros(len(vectors), dtype=np.float32)
-        np.divide(vectors @ query, denominators, out=similarities, where=denominators > 0)
-        distances = np.maximum(0.0, 1.0 - np.clip(similarities, -1.0, 1.0))
-        indices = np.asarray([index for index in range(len(vectors)) if index != request.query_index])
-        order = np.lexsort((indices, distances[indices]))[:request.k]
-        ranked_indices = indices[order].astype(int).tolist()
-        ranked_distances = distances[ranked_indices].astype(float).tolist()
+        with app.state.similar_index_lock:
+            try:
+                key = (run_id, request.model_id)
+                index = app.state.similar_indexes.get(key)
+                if index is None:
+                    index = build_nn_index(vectors)
+                    app.state.similar_indexes[key] = index
+                    while len(app.state.similar_indexes) > 3:
+                        app.state.similar_indexes.pop(next(iter(app.state.similar_indexes)))
+                ranked_indices, ranked_distances = find_similar_indices(
+                    vectors, request.query_index, request.k, nn_index=index,
+                )
+            except RuntimeError:
+                # Preserve the working search path if an optional HNSW runtime
+                # is unavailable in a packaged environment.
+                query = vectors[request.query_index]
+                norms = np.linalg.norm(vectors, axis=1)
+                denominators = norms * norms[request.query_index]
+                similarities = np.zeros(len(vectors), dtype=np.float32)
+                np.divide(vectors @ query, denominators, out=similarities, where=denominators > 0)
+                distances = np.maximum(0.0, 1.0 - np.clip(similarities, -1.0, 1.0))
+                indices = np.asarray([index for index in range(len(vectors)) if index != request.query_index])
+                order = np.lexsort((indices, distances[indices]))[:request.k]
+                ranked_indices = indices[order].astype(int).tolist()
+                ranked_distances = distances[ranked_indices].astype(float).tolist()
         return run, ranked_indices, ranked_distances
 
     @app.post("/api/v1/runs/{run_id}/similar")
@@ -12186,16 +12229,28 @@ def create_app(
             or not np.linalg.norm(query)
         ):
             raise HTTPException(status_code=422, detail="The text encoder returned an invalid embedding")
-        norms = np.linalg.norm(vectors, axis=1)
-        query_norm = np.linalg.norm(query)
-        denominators = norms * query_norm
-        similarities = np.zeros(len(vectors), dtype=np.float32)
-        np.divide(vectors @ query, denominators, out=similarities, where=denominators > 0)
-        distances = np.maximum(0.0, 1.0 - np.clip(similarities, -1.0, 1.0))
-        indices = np.arange(len(vectors), dtype=np.int64)
-        order = np.lexsort((indices, distances))[:request.k]
-        ranked_indices = indices[order].astype(int).tolist()
-        ranked_distances = distances[ranked_indices].astype(float).tolist()
+        with app.state.similar_index_lock:
+            try:
+                key = (run_id, request.model_id)
+                index = app.state.similar_indexes.get(key)
+                if index is None:
+                    index = build_nn_index(vectors)
+                    app.state.similar_indexes[key] = index
+                    while len(app.state.similar_indexes) > 3:
+                        app.state.similar_indexes.pop(next(iter(app.state.similar_indexes)))
+                ranked_indices, ranked_distances = find_similar_to_vector(
+                    vectors, query, request.k, nn_index=index,
+                )
+            except RuntimeError:
+                norms = np.linalg.norm(vectors, axis=1)
+                denominators = norms * np.linalg.norm(query)
+                similarities = np.zeros(len(vectors), dtype=np.float32)
+                np.divide(vectors @ query, denominators, out=similarities, where=denominators > 0)
+                distances = np.maximum(0.0, 1.0 - np.clip(similarities, -1.0, 1.0))
+                indices = np.arange(len(vectors), dtype=np.int64)
+                order = np.lexsort((indices, distances))[:request.k]
+                ranked_indices = indices[order].astype(int).tolist()
+                ranked_distances = distances[ranked_indices].astype(float).tolist()
         return run, ranked_indices, ranked_distances
 
     @app.post("/api/v1/runs/{run_id}/text-search")

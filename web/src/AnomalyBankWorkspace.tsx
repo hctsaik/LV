@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { api, type AnomalyModel, type AnomalyObject, type AnomalyObjectFilters, type AnomalyPrelabelPreview, type AnomalyRun, type ModelOption } from "./api";
 import AnomalySelectionWorkspace from "./AnomalySelectionWorkspace";
 import AnomalyInteractiveSampling from "./AnomalyInteractiveSampling";
@@ -68,6 +68,7 @@ export default function AnomalyBankWorkspace({ active, models, connected, curati
   const [filterClasses, setFilterClasses] = useState<string[]>([]);
   const [filterMin, setFilterMin] = useState("");
   const [filterMax, setFilterMax] = useState("");
+  const [rankJump, setRankJump] = useState("");
   const [appliedFilters, setAppliedFilters] = useState<AnomalyObjectFilters>({});
   const objectRequest = useRef(0);
   const objectFilterTimer = useRef<number | null>(null);
@@ -169,7 +170,9 @@ export default function AnomalyBankWorkspace({ active, models, connected, curati
     setSavedModels(response.items);
     setSelectedSavedId((current) => current || response.items[0]?.model_id || "");
     const current = response.items.find((item) => item.active);
-    if (current) setActiveModel((previous) => previous?.model_id === current.model_id ? previous : current);
+    if (current) setActiveModel((previous) => previous
+      ? response.items.find((item) => item.model_id === previous.model_id) ?? previous
+      : current);
   }
 
   useEffect(() => {
@@ -330,6 +333,7 @@ export default function AnomalyBankWorkspace({ active, models, connected, curati
     if (!run) return;
     objectRequest.current += 1;
     setObjectOffset(0);
+    setRankJump("");
     if (objectFilterTimer.current !== null) window.clearTimeout(objectFilterTimer.current);
     const runId = run.run_id;
     objectFilterTimer.current = window.setTimeout(() => {
@@ -365,6 +369,7 @@ export default function AnomalyBankWorkspace({ active, models, connected, curati
     let receivedResult = false;
     try {
       const created = await api.createAnomalyScoreJob({
+        model_id: activeModel.model_id,
         target_folders: folders,
         folder_grant_ids: api.folderGrantIds(folders),
         contamination,
@@ -922,20 +927,28 @@ export default function AnomalyBankWorkspace({ active, models, connected, curati
               }}>清除類別</button>}
             </div>
           </details>
-          <label>分數至少
-            <input aria-label="瑕疵最低分數" type="number" step="any" value={filterMin} onChange={(event) => {
-              const value = event.target.value;
-              setFilterMin(value);
-              scheduleObjectFilters(draftObjectFilters({ score_min: value === "" ? undefined : Number(value) }));
-            }} />
-          </label>
-          <label>分數至多
-            <input aria-label="瑕疵最高分數" type="number" step="any" value={filterMax} onChange={(event) => {
-              const value = event.target.value;
-              setFilterMax(value);
-              scheduleObjectFilters(draftObjectFilters({ score_max: value === "" ? undefined : Number(value) }));
-            }} />
-          </label>
+          {run.score_min !== null && run.score_max !== null && run.score_max > run.score_min && <fieldset className="anomaly-score-range" data-testid="anomaly-run-score-range">
+            <legend>篩選：異常分數範圍［低–高］</legend>
+            <output>{(filterMin === "" ? run.score_min : Number(filterMin)).toFixed(3)}–{(filterMax === "" ? run.score_max : Number(filterMax)).toFixed(3)}</output>
+            <div className="anomaly-dual-range" role="group" aria-label="異常分數範圍"
+              style={{ "--range-start": `${((filterMin === "" ? run.score_min : Number(filterMin)) - run.score_min) / (run.score_max - run.score_min) * 100}%`,
+                "--range-end": `${((filterMax === "" ? run.score_max : Number(filterMax)) - run.score_min) / (run.score_max - run.score_min) * 100}%` } as CSSProperties}>
+              <div className="anomaly-dual-range-track" aria-hidden="true" />
+              <input className="anomaly-dual-range-low" type="range" min={run.score_min} max={filterMax === "" ? run.score_max : Number(filterMax)} step="any"
+                value={filterMin === "" ? run.score_min : Number(filterMin)} aria-label="瑕疵分數下限" onChange={(event) => {
+                  const value = event.currentTarget.value;
+                  setFilterMin(value);
+                  scheduleObjectFilters(draftObjectFilters({ score_min: Number(value) }));
+                }} />
+              <input className="anomaly-dual-range-high" type="range" min={filterMin === "" ? run.score_min : Number(filterMin)} max={run.score_max} step="any"
+                value={filterMax === "" ? run.score_max : Number(filterMax)} aria-label="瑕疵分數上限" onChange={(event) => {
+                  const value = event.currentTarget.value;
+                  setFilterMax(value);
+                  scheduleObjectFilters(draftObjectFilters({ score_max: Number(value) }));
+                }} />
+            </div>
+            <div className="anomaly-dual-range-labels"><span>{run.score_min.toFixed(3)}</span><span>{run.score_max.toFixed(3)}</span></div>
+          </fieldset>}
         </div>
         <Suspense fallback={<p role="status">正在載入分數圖表…</p>}>
           <AnomalyScoreCharts key={run.run_id} run={run} filters={appliedFilters} disabled={working || scoreWorking}
@@ -967,6 +980,16 @@ export default function AnomalyBankWorkspace({ active, models, connected, curati
             </button>
           </div>
         </div>
+        <form className="anomaly-rank-jump" onSubmit={(event) => {
+          event.preventDefault();
+          const rank = Number(rankJump);
+          if (!Number.isInteger(rank) || rank < 1 || rank > objectTotal) return;
+          void loadObjects(rank - 1).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : "讀取評分清單失敗。"));
+        }}>
+          <label>前往目前篩選結果的排名<input aria-label="前往異常分數排名" type="number" min={1} max={objectTotal} step={1}
+            value={rankJump} placeholder={`1–${objectTotal}`} onChange={(event) => setRankJump(event.target.value)} /></label>
+          <button type="submit" className="secondary-action" disabled={!rankJump || Number(rankJump) < 1 || Number(rankJump) > objectTotal}>前往該筆</button>
+        </form>
         <div className="anomaly-object-list">
           {objects.map((item) => {
             const confirmation = draftConfirmed[String(item.index)] ?? item.confirmed;

@@ -85,12 +85,14 @@ export function VisualizeViewsHtmlExport({ runId }: { runId: string }) {
   </div>;
 }
 
-function ReviewHandoff({ send, useCrops = false }: {
-  send: (includeHandled: boolean, newRound: boolean) => ReturnType<typeof api.visualizeReviewHandoff>;
+function ReviewHandoff({ send, useCrops = false, predictionFolder }: {
+  send: (includeHandled: boolean, newRound: boolean, seedSource: "gt" | "pred") => ReturnType<typeof api.visualizeReviewHandoff>;
   useCrops?: boolean;
+  predictionFolder?: string;
 }) {
   const [includeHandled, setIncludeHandled] = useState(false);
   const [newRound, setNewRound] = useState(true);
+  const [seedSource, setSeedSource] = useState<"gt" | "pred">("gt");
   const request = useReviewRequest<Awaited<ReturnType<typeof api.visualizeReviewHandoff>>>();
   return <>
     <div className="visualize-review-fields">
@@ -98,8 +100,12 @@ function ReviewHandoff({ send, useCrops = false }: {
         onChange={(event) => { setIncludeHandled(event.target.checked); request.reset(); }} />包含已處理樣本</label>
       <label className="visualize-review-checkbox"><input type="checkbox" checked={newRound}
         onChange={(event) => { setNewRound(event.target.checked); request.reset(); }} />記為新回合</label>
+      {predictionFolder && <label>預標來源<select aria-label="預標來源" value={seedSource}
+        onChange={(event) => { setSeedSource(event.target.value === "pred" ? "pred" : "gt"); request.reset(); }}>
+        <option value="gt">現有標註（GT）</option><option value="pred">模型預測框</option>
+      </select></label>}
       <button type="button" className="workspace-secondary" disabled={request.busy}
-        onClick={() => void request.perform(() => send(includeHandled, newRound))}>送至本機 Labeling</button>
+        onClick={() => void request.perform(() => send(includeHandled, newRound, seedSource))}>送至本機 Labeling</button>
     </div>
     <ReviewStatus {...request} />
     {request.result && <p role="status">已送出 {request.result.sent} {useCrops ? "個物件裁切" : "張原圖"} · 回合 {request.result.round_id}
@@ -178,9 +184,11 @@ function SampleReview(props: ReviewProps) {
           <button type="button" disabled={addingToCuration} onClick={() => onCurate(items, "sampling")}>全部加入匯出清單</button>
           <button type="button" disabled={csv.busy} onClick={() => void csv.perform(async () => download(await api.visualizeSampleCsv(runId, items), "active_learning_picks.csv"))}>下載選樣 CSV</button>
         </div>
-        <ReviewHandoff useCrops={run.unit === "object"} send={(includeHandled, newRound) => api.visualizeReviewHandoff(runId, {
+        <ReviewHandoff useCrops={run.unit === "object"} predictionFolder={predictionFolder} send={(includeHandled, newRound, seedSource) => api.visualizeReviewHandoff(runId, {
           kind: "sampling", indices: items, sampling_strategy: strategy, uncertainty: effectiveUncertainty,
           oversample, count, include_handled: includeHandled, new_round: newRound,
+          seed_source: seedSource, prediction_folder: seedSource === "pred" ? predictionFolder : undefined,
+          prediction_folder_grant_id: seedSource === "pred" && predictionFolder ? api.folderGrantIds([predictionFolder])[0] : undefined,
         })} />
         <ThumbnailList {...props} items={items.map((index, position) => ({ index, note: "#" + (position + 1) }))} />
       </>}
@@ -343,6 +351,19 @@ function PredictionReview(props: ReviewProps) {
   const [galleryHeight, setGalleryHeight] = useState(520);
   const request = useReviewRequest<VisualizePredictionMining>();
   const overlay = useReviewRequest<Blob>();
+  const thresholdTimer = useRef<number | undefined>(undefined);
+  const refreshPredictionQueue = useCallback(() => {
+    if (!predictionFolder) return;
+    overlay.reset();
+    setPreview(undefined);
+    void request.perform(() => api.visualizePredictionMining(runId, predictionFolder, iou, lowConf));
+  }, [iou, lowConf, overlay.reset, predictionFolder, request.perform, runId]);
+  useEffect(() => {
+    if (!predictionFolder) return;
+    window.clearTimeout(thresholdTimer.current);
+    thresholdTimer.current = window.setTimeout(refreshPredictionQueue, 250);
+    return () => window.clearTimeout(thresholdTimer.current);
+  }, [refreshPredictionQueue, predictionFolder]);
   useEffect(() => {
     if (!overlay.result) { setImageUrl(""); return; }
     const url = URL.createObjectURL(overlay.result);
@@ -353,18 +374,13 @@ function PredictionReview(props: ReviewProps) {
   if (!predictionFolder) return <p>請在分析設定先選擇模型的 YOLO 預測資料夾。</p>;
   return <>
     <p>以原圖為單位比對標註與預測。檢視時，紅框為標註，藍框為模型預測。</p>
-    <form className="visualize-review-fields" onSubmit={(event) => {
-      event.preventDefault();
-      overlay.reset();
-      setPreview(undefined);
-      void request.perform(() => api.visualizePredictionMining(runId, predictionFolder, iou, lowConf));
-    }}>
-      <label>IoU 門檻<input type="number" min={0.1} max={0.9} step={0.05} required value={iou}
+    <div className="visualize-review-fields">
+      <label>IoU 門檻 <output>{iou.toFixed(2)}</output><input type="range" min={0.1} max={0.9} step={0.05} value={iou}
         onChange={(event) => { setIou(Number(event.target.value)); request.reset(); }} /></label>
-      <label>低信心門檻<input type="number" min={0.05} max={0.95} step={0.05} required value={lowConf}
+      <label>低信心門檻 <output>{lowConf.toFixed(2)}</output><input type="range" min={0.05} max={0.95} step={0.05} value={lowConf}
         onChange={(event) => { setLowConf(Number(event.target.value)); request.reset(); }} /></label>
-      <button type="submit" className="workspace-primary" disabled={request.busy}>比對標註與預測</button>
-    </form>
+      <span role="status">{request.busy ? "正在比對標註與預測…" : request.result ? "設定已套用" : "調整門檻後自動比對"}</span>
+    </div>
     <ReviewStatus {...request} />
     {request.result && <>
       <p>可比對 {request.result.compared} / {request.result.scanned} 張原圖。</p>

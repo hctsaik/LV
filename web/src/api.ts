@@ -436,6 +436,7 @@ export type AnomalyReferenceInput = { reference_run_id?: string; reference_model
 export type AnomalyReferenceObject = { index: number; filename: string; label: string; obj_index: number };
 export type AnomalySamplingItem = AnomalyReferenceObject & { score: number; priority: number; verdict: string };
 export type AnomalySelectionOptions = AnomalyReferenceInput & {
+  model_id: string;
   target_folders: string[];
   folder_grant_ids?: Array<string | null>;
   objective: AnomalySelectionObjective;
@@ -489,7 +490,7 @@ export type AnomalyMonitor = {
   items: Array<AnomalySelectionCandidate & { human_decision: AnomalyMonitorDecision | null }>;
 };
 
-export type AnomalyMonitorLocation = Pick<AnomalySelectionOptions, "target_folders" | "folder_grant_ids"> & {
+export type AnomalyMonitorLocation = Pick<AnomalySelectionOptions, "model_id" | "target_folders" | "folder_grant_ids"> & {
   workspace_dir: string;
   workspace_grant_id?: string | null;
 };
@@ -1103,6 +1104,7 @@ export type CoverageCompletenessCandidate = {
 
 export type CoverageCompletenessCandidateResult = {
   run_id: string;
+  query_id: string;
   cell: { x: number; y: number };
   items: CoverageCompletenessCandidate[];
   total: number;
@@ -2129,6 +2131,7 @@ export const api = {
     { method: "POST", body: JSON.stringify({ folder, folder_grant_id: folderGrantId }) },
   ),
   createAnomalyScoreJob: (input: {
+    model_id: string;
     target_folders: string[];
     folder_grant_ids?: Array<string | null>;
     contamination: number;
@@ -2339,6 +2342,7 @@ export const api = {
   visualizeReviewHandoff: (runId: string, input: ({
     kind: "sampling"; indices: number[]; sampling_strategy: VisualizeSamplingInput["strategy"];
     uncertainty: VisualizeSamplingInput["uncertainty"]; oversample: number; count: number;
+    seed_source?: "gt" | "pred"; prediction_folder?: string; prediction_folder_grant_id?: string | null;
   } | {
     kind: "prediction"; indices: number[]; queue: VisualizePredictionQueue; prediction_folder: string;
     prediction_folder_grant_id?: string | null; iou: number; low_conf: number;
@@ -2650,6 +2654,7 @@ export const api = {
   mineCoverageCompletenessCandidates: (
     runId: string,
     input: {
+      queryId: string;
       folders: string[];
       folderGrantIds: Array<string | null>;
       axis_x: CompletenessAxis;
@@ -2663,6 +2668,7 @@ export const api = {
     {
       method: "POST",
       body: JSON.stringify({
+        query_id: input.queryId,
         folders: input.folders,
         folder_grant_ids: input.folderGrantIds,
         axis_x: input.axis_x,
@@ -2673,11 +2679,11 @@ export const api = {
       }),
     },
   ),
-  coverageCompletenessCandidateThumbnailUrl: (runId: string, index: number) =>
+  coverageCompletenessCandidateThumbnailUrl: (runId: string, queryId: string, index: number) =>
     (window.NATIVEAPP_LOCAL_API || "") + "/api/v1/coverage/runs/"
-      + encodeURIComponent(runId) + "/completeness/candidates/" + index + "/thumbnail",
-  coverageCompletenessCandidatesCsv: (runId: string) => requestGetBlob(
-    "/api/v1/coverage/runs/" + encodeURIComponent(runId) + "/completeness/candidates.csv",
+      + encodeURIComponent(runId) + "/completeness/candidates/" + encodeURIComponent(queryId) + "/" + index + "/thumbnail",
+  coverageCompletenessCandidatesCsv: (runId: string, queryId: string) => requestGetBlob(
+    "/api/v1/coverage/runs/" + encodeURIComponent(runId) + "/completeness/candidates/" + encodeURIComponent(queryId) + ".csv",
   ),
   coverageObjectView: (runId: string, input: CoverageObjectViewInput) =>
     request<CoverageObjectView>(

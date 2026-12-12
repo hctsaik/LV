@@ -281,8 +281,9 @@ export default function FewshotSampleBankWorkspace({ models, connected, active }
         throw new Error(job.error?.message || job.message || "海掃失敗。");
       }
       setScan(job.result);
-      setAccepted({});
-      setClassOverrides({});
+      const candidateIds = new Set(job.result.candidates.map((candidate) => candidate.item_id));
+      setAccepted((current) => Object.fromEntries(Object.entries(current).filter(([itemId]) => candidateIds.has(itemId))));
+      setClassOverrides((current) => Object.fromEntries(Object.entries(current).filter(([itemId]) => candidateIds.has(itemId))));
       setCandidateLimit(40);
       setScanNotice(`已評分 ${job.result.objects_scored} 個候選；請逐項確認建議類別與框後再採納。`);
     } catch (reason) {

@@ -1,8 +1,12 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import createPlotlyComponent from "react-plotly.js/factory";
+import Plotly from "plotly.js-dist-min";
+import type { Data, Layout } from "plotly.js";
 import { api, ActiveLearningRound, CurationItem, CurationSubsetExport, CurationSubsetOptions, CurationSubsetPreview, LabelingHandoff, LearningCurveAdvice, ReadbackAuditResponse, VisualizationRun } from "./api";
-import { useChartWidth } from "./useChartWidth";
-import { projectionAxis } from "./visualizeChartPresentation";
+import { plotlyToolbar } from "./plotlyToolbar";
 import { useUiLanguage } from "./UiLanguage";
+
+const Plot = createPlotlyComponent(Plotly);
 
 type Props = {
   view?: "curation" | "feedback";
@@ -89,39 +93,22 @@ function ReadbackChangesTable({ events }: { events: ReadbackAuditResponse["event
 }
 
 function LearningCurve({ metric, points }: { metric: string; points: { x: number; y: number; roundId: string }[] }) {
-  const { t } = useUiLanguage();
-  const { ref, width } = useChartWidth(720);
-  const height = 255;
-  const plotWidth = Math.max(250, width);
-  const left = 56;
-  const right = plotWidth - 14;
-  const top = 14;
-  const bottom = 211;
-  const xAxis = projectionAxis(points.map(({ x }) => x), width < 440 ? 4 : 7);
-  const yAxis = projectionAxis(points.map(({ y }) => y));
-  const xTicks = xAxis.ticks.filter((tick) => tick >= 0 && Number.isInteger(tick));
-  const xAt = (x: number) => left + (x - xAxis.min) / (xAxis.max - xAxis.min) * (right - left);
-  const yAt = (y: number) => bottom - (y - yAxis.min) / (yAxis.max - yAxis.min) * (bottom - top);
+  const { t, language } = useUiLanguage();
+  const data: Data[] = [{
+    type: "scatter", mode: "lines+markers", x: points.map(({ x }) => x), y: points.map(({ y }) => y),
+    text: points.map(({ roundId }) => roundId),
+    hovertemplate: "%{text}<br>累計標註影像 %{x}<br>" + metric + " %{y}<extra></extra>",
+  }];
+  const layout: Partial<Layout> = {
+    autosize: true, height: 280, margin: { l: 60, r: 16, t: 12, b: 55 },
+    xaxis: { title: { text: t("Cumulative labeled images", "累計標註影像數") }, rangemode: "tozero" },
+    yaxis: { title: { text: metric }, automargin: true }, paper_bgcolor: "#fff", plot_bgcolor: "#fff",
+  };
 
   return <>
-    <svg ref={ref} className="active-learning-curve-chart" data-testid="active-learning-curve-chart"
-      viewBox={`0 0 ${plotWidth} ${height}`} role="img" aria-label={t(`${metric} by cumulative labeled images`, `依累計標註影像數顯示 ${metric}`)}>
-      <rect className="learning-curve-grid-background" x={left} y={top} width={right - left} height={bottom - top} />
-      {xTicks.map((tick) => <g key={tick} aria-hidden="true">
-        <line x1={xAt(tick)} x2={xAt(tick)} y1={top} y2={bottom} />
-        <text x={xAt(tick)} y={bottom + 16} data-axis-tick="x">{xAxis.format(tick)}</text>
-      </g>)}
-      {yAxis.ticks.map((tick) => <g key={tick} aria-hidden="true">
-        <line x1={left} x2={right} y1={yAt(tick)} y2={yAt(tick)} />
-        <text x={left - 6} y={yAt(tick) + 4} className="learning-chart-y-tick" data-axis-tick="y">{yAxis.format(tick)}</text>
-      </g>)}
-      <polyline points={points.map(({ x, y }) => `${xAt(x)},${yAt(y)}`).join(" ")} />
-      {points.map(({ x, y, roundId }) => <circle key={roundId} cx={xAt(x)} cy={yAt(y)} r={5}>
-        <title>{t(`${roundId} · ${x} labeled · ${metric}=${y}`, `${roundId}・已標註 ${x} 張・${metric}=${y}`)}</title>
-      </circle>)}
-      <text className="learning-curve-axis-title" x={(left + right) / 2} y={height - 5}>{t("Cumulative labeled images", "累計標註影像數")}</text>
-      <text className="learning-curve-axis-title" x={13} y={(top + bottom) / 2} transform={`rotate(-90 13 ${(top + bottom) / 2})`}>{metric}</text>
-    </svg>
+    <div className="active-learning-curve-chart" data-testid="active-learning-curve-chart" role="img" aria-label={t(`${metric} by cumulative labeled images`, `依累計標註影像數顯示 ${metric}`)}>
+      <Plot data={data} layout={layout} config={{ ...plotlyToolbar[language], displayModeBar: true }} useResizeHandler style={{ width: "100%", height: 280 }} />
+    </div>
     <details className="learning-curve-values">
       <summary>{t("View chart values", "查看數值表")}</summary>
       <table><thead><tr><th scope="col">{t("Round", "回合")}</th><th scope="col">{t("Cumulative labeled images", "累計標註影像數")}</th><th scope="col">{metric}</th></tr></thead>

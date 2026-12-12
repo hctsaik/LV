@@ -1,4 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import createPlotlyComponent from "react-plotly.js/factory";
+import Plotly from "plotly.js-dist-min";
+import type { Data, Layout, PlotMouseEvent } from "plotly.js";
 import {
   api,
   type CompletenessAxis,
@@ -10,6 +13,9 @@ import {
   type CoverageRun,
 } from "./api";
 import { useUiLanguage } from "./UiLanguage";
+import { plotlyToolbar } from "./plotlyToolbar";
+
+const Plot = createPlotlyComponent(Plotly);
 
 const axisOptions: Array<{ value: CompletenessAxis; label: string }> = [
   { value: "label", label: "類別" },
@@ -57,7 +63,7 @@ function makeInput(
 }
 
 export default function AttributeCompleteness({ run }: { run: CoverageRun }) {
-  const { t } = useUiLanguage();
+  const { t, language } = useUiLanguage();
   const [axisX, setAxisX] = useState<CompletenessAxis>("label");
   const [axisY, setAxisY] = useState<CompletenessAxis>("brightness");
   const [bins, setBins] = useState(3);
@@ -151,6 +157,37 @@ export default function AttributeCompleteness({ run }: { run: CoverageRun }) {
     : 0;
   const gapCells = grid?.health.top_gaps.filter((cell) => ["空", "缺", "偏缺"].includes(cell.state)).slice(0, 30) || [];
   const axisLabel = (axis: CompletenessAxis) => axisOptions.find((option) => option.value === axis)?.label || axis;
+  const attributeHeatmap = useMemo(() => {
+    if (!grid) return null;
+    const states = Object.keys(stateColors) as Array<keyof typeof stateColors>;
+    const valueForState = new Map(states.map((state, index) => [state, index]));
+    const byKey = new Map(grid.cells.map((cell) => [`${cell.x}:${cell.y}`, cell]));
+    const z = grid.labels_y.map((_, y) => grid.labels_x.map((__, x) => {
+      const cell = byKey.get(`${x}:${y}`);
+      return cell ? valueForState.get(cell.state) ?? null : null;
+    }));
+    const text = grid.labels_y.map((_, y) => grid.labels_x.map((__, x) => {
+      const cell = byKey.get(`${x}:${y}`);
+      return cell ? `${cell.state}<br>n=${cell.n} / t=${cell.t.toFixed(1)}<br>多樣性 d=${cell.d.toFixed(2)}` : "";
+    }));
+    const colorscale = states.flatMap((state, index) => {
+      const low = index / states.length;
+      const high = (index + 1) / states.length;
+      return [[low, stateColors[state]], [high - 0.0001, stateColors[state]]];
+    });
+    const data: Data[] = [{
+      type: "heatmap", x: grid.labels_x, y: grid.labels_y, z, text,
+      hovertemplate: "%{text}<extra></extra>", colorscale, zmin: 0, zmax: states.length,
+      showscale: false, xgap: 3, ygap: 3,
+    } as Data];
+    const layout: Partial<Layout> = {
+      autosize: true, height: 490, margin: { l: 10, r: 10, t: 14, b: 55 },
+      xaxis: { title: { text: axisLabel(axisX) }, automargin: true },
+      yaxis: { title: { text: axisLabel(axisY) }, autorange: "reversed", automargin: true },
+      paper_bgcolor: "#fff", plot_bgcolor: "#fff",
+    };
+    return { data, layout };
+  }, [axisX, axisY, grid]);
 
   function resetGrid(next: Partial<{ axisX: CompletenessAxis; axisY: CompletenessAxis; bins: number }>) {
     ++requestSequence.current;
@@ -191,9 +228,9 @@ export default function AttributeCompleteness({ run }: { run: CoverageRun }) {
   }
 
   function addCandidateFolder(value = candidateFolderDraft) {
-    const path = value.trim();
-    if (!path) return;
-    setCandidateFolders((current) => current.includes(path) ? current : [...current, path]);
+    const paths = value.split(/[\r\n]+/).map((path) => path.trim()).filter(Boolean);
+    if (!paths.length) return;
+    setCandidateFolders((current) => [...new Set([...current, ...paths])]);
     setCandidateFolderDraft("");
     ++candidateSequence.current;
     setCandidateResult(null);
@@ -208,6 +245,7 @@ export default function AttributeCompleteness({ run }: { run: CoverageRun }) {
     setCandidateResult(null);
     try {
       const result = await api.mineCoverageCompletenessCandidates(run.run_id, {
+        queryId: crypto.randomUUID(),
         folders: candidateFolders,
         folderGrantIds: api.folderGrantIds(candidateFolders),
         axis_x: axisX,
@@ -232,7 +270,7 @@ export default function AttributeCompleteness({ run }: { run: CoverageRun }) {
     if (!candidateResult?.total) return;
     setExportBusy(true);
     try {
-      const blob = await api.coverageCompletenessCandidatesCsv(run.run_id);
+      const blob = await api.coverageCompletenessCandidatesCsv(run.run_id, candidateResult.query_id);
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
@@ -305,7 +343,19 @@ export default function AttributeCompleteness({ run }: { run: CoverageRun }) {
                 {Object.entries(stateColors).map(([state, color]) => <span key={state}><i aria-hidden="true" style={{ backgroundColor: color }} />{state}</span>)}
               </div>
             </figcaption>
-            <div className="attribute-heatmap-body">
+            {attributeHeatmap && <div className="attribute-interactive-plot" aria-label={t("Interactive completeness heatmap", "可互動完整度熱力圖")}>
+              <Plot data={attributeHeatmap.data} layout={attributeHeatmap.layout} config={{ ...plotlyToolbar[language], displayModeBar: true }} useResizeHandler
+                style={{ width: "100%", height: 490 }} onClick={(event: Readonly<PlotMouseEvent>) => {
+                  const point = event.points[0] as unknown as { pointNumber?: number | number[] };
+                  const coordinates = point.pointNumber;
+                  if (!Array.isArray(coordinates)) return;
+                  const cell = grid.cells.find((item) => item.y === Number(coordinates[0]) && item.x === Number(coordinates[1]));
+                  if (cell) { setActiveKey(cellKey(cell.x, cell.y)); ++candidateSequence.current; setCandidateBusy(false); setCandidateResult(null); }
+                }} />
+            </div>}
+            <details className="attribute-grid-fallback">
+              <summary>{t("View the selectable cell table", "以表格瀏覽並選取格子")}</summary>
+              <div className="attribute-heatmap-body">
               <div className="attribute-heatmap-y-axis" lang="zh-Hant">{axisLabel(axisY)}</div>
               <div className="attribute-grid-scroll" role="group" tabIndex={0} aria-labelledby="attribute-heatmap-title">
                 <div className="attribute-grid" style={{ gridTemplateColumns: `minmax(66px, 110px) repeat(${grid.labels_x.length}, minmax(100px, 1fr))` }}>
@@ -344,6 +394,7 @@ export default function AttributeCompleteness({ run }: { run: CoverageRun }) {
                 </div>
               </div>
             </div>
+            </details>
           </figure>
 
           <details className="coverage-details attribute-calibration" aria-label={t("Frequency prior calibration", "頻率先驗校正")}>
@@ -451,12 +502,11 @@ export default function AttributeCompleteness({ run }: { run: CoverageRun }) {
                 <button type="button" className="host-picker" onClick={() => void chooseCandidateFolder()}>
                   <span className="folder-icon" aria-hidden="true">▱</span>{t("Choose candidate folder", "選擇候選池資料夾")}<span className="picker-hint">{t("Native", "本機")}</span>
                 </button>
-                <label className="field-label" htmlFor="completeness-candidate-folder-path">{t("Candidate pool folder", "候選池資料夾")}</label>
+                <label className="field-label" htmlFor="completeness-candidate-folder-path">{t("Candidate pool folders", "候選池資料夾（每行一個）")}</label>
                 <div className="folder-input-row">
-                  <input id="completeness-candidate-folder-path" data-testid="completeness-candidate-folder-path"
+                  <textarea id="completeness-candidate-folder-path" data-testid="completeness-candidate-folder-path" rows={3}
                     value={candidateFolderDraft} onChange={(event) => setCandidateFolderDraft(event.target.value)}
-                    onKeyDown={(event) => event.key === "Enter" && (event.preventDefault(), addCandidateFolder())}
-                    placeholder={t("Paste a local folder path", "貼上本機資料夾路徑")} autoComplete="off" />
+                    placeholder={t("Paste one folder path per line", "每行貼上一個本機資料夾路徑")} autoComplete="off" />
                   <button type="button" className="add-folder" data-testid="completeness-add-candidate-folder" onClick={() => addCandidateFolder()} aria-label={t("Add candidate pool folder", "加入候選池資料夾")}>+</button>
                 </div>
                 {candidateFolders.length > 0 && <ul className="folder-list" aria-label={t("Completeness candidate folders", "候選池資料夾")}>
@@ -484,7 +534,7 @@ export default function AttributeCompleteness({ run }: { run: CoverageRun }) {
               </div>
               {candidateResult.items.length ? <div className="coverage-gallery attribute-sample-gallery">
                 {candidateResult.items.map((item) => <article className="coverage-image-card" key={item.index} data-testid="completeness-candidate" data-index={item.index}>
-                  <img src={api.coverageCompletenessCandidateThumbnailUrl(run.run_id, item.index)} alt={item.filename} loading="lazy" />
+                  <img src={api.coverageCompletenessCandidateThumbnailUrl(run.run_id, candidateResult.query_id, item.index)} alt={item.filename} loading="lazy" />
                   <strong>{item.filename}</strong>
                   <span className="coverage-image-label">{item.label || t("(unlabeled)", "（未標註）")}</span>
                   <small>{item.split} · {t("cosine distance", "餘弦距離")} {item.distance.toFixed(3)}</small>
