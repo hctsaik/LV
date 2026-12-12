@@ -59,6 +59,7 @@ def find_yolo_label(image: Path, root: Path | None = None) -> Path | None:
     if has_image_tree:
         candidates = [(mirrored, layout_root), *adjacent]
     else:
+        # Flat review packages keep images at the root and boxes under labels/.
         package_label = image.parent / "labels" / sidecar.name
         candidates = [*adjacent, (package_label, image.parent), (mirrored, layout_root)]
     for path, candidate_root in candidates:

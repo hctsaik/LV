@@ -25,10 +25,11 @@ const statusText: Record<WorkerStatus, [string, string]> = {
   incompatible: ["Worker version mismatch", "服務版本不符"],
 };
 
-export default function WorkspaceNavigation({ active, curationCount, workerStatus, onNavigate, onRetry, onOpenFeedback }: {
+export default function WorkspaceNavigation({ active, curationCount, workerStatus, releaseCommit, onNavigate, onRetry, onOpenFeedback }: {
   active: Workspace;
   curationCount: number | null;
   workerStatus: WorkerStatus;
+  releaseCommit?: string;
   onNavigate: (tool: Workspace) => void;
   onRetry: () => void;
   onOpenFeedback: () => void;
@@ -94,7 +95,14 @@ export default function WorkspaceNavigation({ active, curationCount, workerStatu
           {t(`Build ${lvBuildId}`, `版本 ${lvBuildId}`)} · {lvBuildRevision}
         </span>
         <span className="workspace-worker-dot" aria-hidden="true" />
-        <span aria-live="polite">{t(...statusText[workerStatus])}</span>
+        <span className="workspace-worker-identity">
+          <span aria-live="polite">{t(...statusText[workerStatus])}</span>
+          {releaseCommit && (
+            <code data-testid="lv-release-commit" title={t(`LV release commit ${releaseCommit}`, `LV 發布版本 ${releaseCommit}`)}>
+              {releaseCommit.slice(0, 7)}
+            </code>
+          )}
+        </span>
         {(workerStatus === "offline" || workerStatus === "incompatible") && (
           <button type="button" onClick={onRetry}>{t("Retry", "重試")}</button>
         )}

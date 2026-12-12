@@ -126,6 +126,8 @@
 .workspace-tool-group button span { color: var(--lv-muted); font-size: 12px; line-height: 1.35; }
 .workspace-worker { display: flex; align-items: center; gap: 7px; margin-left: auto; color: var(--lv-muted); font-size: 12px; font-weight: 650; }
 .workspace-build { padding: 3px 7px; border: 1px solid var(--lv-border); border-radius: 999px; color: var(--lv-muted); font-size: 10px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.workspace-worker-identity { display: grid; gap: 2px; }
+.workspace-worker-identity code { font-size: 11px; }
 .workspace-worker-dot { flex: 0 0 8px; height: 8px; border-radius: 50%; background: #797f8a; }
 .workspace-worker-connected .workspace-worker-dot { background: #207552; box-shadow: 0 0 0 3px #deefe6; }
 .workspace-worker-offline .workspace-worker-dot, .workspace-worker-incompatible .workspace-worker-dot { background: #9c5223; box-shadow: 0 0 0 3px #f7e7db; }

@@ -767,6 +767,7 @@ export default function App() {
   const setupWrite = useRef<Promise<unknown>>(Promise.resolve());
   const setupRead = useRef(false);
   const [workerStatus, setWorkerStatus] = useState<WorkerStatus>("connecting");
+  const [releaseCommit, setReleaseCommit] = useState<string>();
   const [workerAttempt, setWorkerAttempt] = useState(0);
   const [workerInstanceId, setWorkerInstanceId] = useState<string | null>(null);
   const connected = workerStatus === "connected";
@@ -929,6 +930,7 @@ export default function App() {
     const timeout = window.setTimeout(() => controller.abort(), 6500);
     async function connect() {
       const revision = setupRevision.current;
+      setReleaseCommit(undefined);
       try {
         const health = await api.health(controller.signal);
         if (!active) return;
@@ -941,6 +943,7 @@ export default function App() {
           return;
         }
         setWorkerInstanceId(health.worker_instance_id);
+        setReleaseCommit(health.release_commit);
         const [response, settings] = await Promise.all([
           api.models(controller.signal),
           setupRead.current ? null : api.visualizeSetup(controller.signal).catch(() => null),
@@ -2763,7 +2766,7 @@ export default function App() {
   return (
     <div className="app-shell">
       <a className="workspace-skip" href="#lv-workspace-content">{t("Skip to workspace", "跳到工作區")}</a>
-      <WorkspaceNavigation active={activeTool} curationCount={curationCount} workerStatus={workerStatus}
+      <WorkspaceNavigation active={activeTool} curationCount={curationCount} workerStatus={workerStatus} releaseCommit={releaseCommit}
         onNavigate={navigateTo} onRetry={retryWorker} onOpenFeedback={() => navigateTo("feedback")} />
       <div id="lv-workspace-content" className="workspace-content" tabIndex={-1}>
 
