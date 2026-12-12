@@ -1,8 +1,9 @@
-import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import "./comparisonCharts.css";
 import { boxProjectionViewport, isUsableProjectionViewport, panProjectionViewport, zoomProjectionViewport, type ProjectionViewport } from "./projectionViewport";
 import { useChartWidth } from "./useChartWidth";
 import { useUiLanguage } from "./UiLanguage";
+import { objectConfidenceLabel, stepObjectConfidence } from "./objectFilters";
 import {
   api,
   type ComparisonBlocks,
@@ -600,6 +601,7 @@ function ImageCard({
 }
 
 export default function CompareDistributions({
+  objectFilters,
   models,
   loadingModels,
   connected,
@@ -608,6 +610,7 @@ export default function CompareDistributions({
   onOpenCuration,
   onOpenGroupDiff,
 }: {
+  objectFilters: import("./objectFilters").ObjectFilters;
   models: ModelOption[];
   loadingModels: boolean;
   connected: boolean;
@@ -635,6 +638,7 @@ export default function CompareDistributions({
   const [tuningOnly, setTuningOnly] = useState(false);
   const [runId, setRunId] = useState("");
   const [run, setRun] = useState<ComparisonRun | null>(null);
+  const [driftSort, setDriftSort] = useState<{ column: keyof DriftRow; direction: "ascending" | "descending" }>({ column: "drift", direction: "descending" });
   const [projectionResult, setProjectionResult] = useState<ProjectionResult | null>(null);
   const [selectedLabel, setSelectedLabel] = useState("");
   const [method, setMethod] = useState<ProjectionMethod>("sumap");
@@ -645,15 +649,24 @@ export default function CompareDistributions({
   const [blockCount, setBlockCount] = useState(12);
   const [selectedBlock, setSelectedBlock] = useState<{ key: string; id: number } | null>(null);
   const [blockResult, setBlockResult] = useState<BlockResult | null>(null);
-  const [minConfidence, setMinConfidence] = useState(0);
-  const [maxConfidence, setMaxConfidence] = useState(1);
-  const [minShortPx, setMinShortPx] = useState(0);
+  const { minShortPx, confidenceMin: minConfidence, confidenceMax: maxConfidence,
+    setMinShortPx, setConfidenceMin: setMinConfidence, setConfidenceMax: setMaxConfidence } = objectFilters;
   const [selectedPoints, setSelectedPoints] = useState<PointRef[]>([]);
   const [focus, setFocus] = useState<PointRef | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [curationFeedback, setCurationFeedback] = useState<{ message: string; complete: boolean } | null>(null);
   const resultHeading = useRef<HTMLHeadingElement>(null);
+  const selectionFilterKey = JSON.stringify([minShortPx, minConfidence, maxConfidence]);
+  const previousSelectionFilterKey = useRef(selectionFilterKey);
+  useLayoutEffect(() => {
+    if (previousSelectionFilterKey.current === selectionFilterKey) return;
+    previousSelectionFilterKey.current = selectionFilterKey;
+    setSelectedPoints([]);
+    setFocus(null);
+    setSelectedBlock(null);
+    setCurationFeedback(null);
+  }, [selectionFilterKey]);
   const effectiveA = foldersWithDraft(foldersA, draftA);
   const effectiveB = foldersWithDraft(foldersB, draftB);
   const policyKey = JSON.stringify([effectiveA, effectiveB, modelId]);
@@ -716,6 +729,11 @@ export default function CompareDistributions({
   }, [run]);
 
   const rows = run?.rows ?? [];
+  const sortedRows = useMemo(() => [...rows].sort((left, right) => {
+    const key = driftSort.column;
+    const order = key === "label" ? left.label.localeCompare(right.label) : left[key] - right[key];
+    return driftSort.direction === "ascending" ? order : -order;
+  }), [rows, driftSort]);
   const availableConfidence = Boolean(run?.unit === "object" && [...(run.records_a ?? []), ...(run.records_b ?? [])].some((record) => record.score !== null));
   const projectionKey = run && runId && selectedLabel
     ? JSON.stringify([runId, selectedLabel, method, dimension, minConfidence, maxConfidence, minShortPx]) : "";
@@ -1091,9 +1109,17 @@ export default function CompareDistributions({
             <section className="drift-card comparison-evidence" aria-labelledby="compare-drift-title">
               <h2 id="compare-drift-title">{run.unit === "whole" ? t("Overall image drift", "整體影像漂移") : t("Drift by shared class", "共有類別的分布漂移")}</h2>
               <p className="comparison-chart-caption">{t("A higher cosine distance between the groups’ centers means more drift.", "兩組中心的餘弦距離越大，代表分布漂移越大。")} {run.unit === "object" && t("Choose a class to inspect it below.", "點選類別即可在下方查看。")}</p>
-              <button type="button" className="secondary-action" onClick={() => downloadComparisonCsv(rows, run.name_a, run.name_b)}>{t("Download drift CSV", "下載漂移表 CSV")}</button>
-              <div className="drift-table-wrap"><table className="drift-table"><thead><tr><th scope="col">{run.unit === "whole" ? t("Comparison", "比較項目") : t("Class", "類別")}</th><th scope="col">{run.name_a}</th><th scope="col">{run.name_b}</th><th scope="col">{t("Drift score", "漂移分數")}</th></tr></thead><tbody>
-                {rows.map((row: DriftRow) => <tr key={row.label} className={selectedLabel === row.label ? "selected-row" : ""}>
+              <button type="button" className="secondary-action" onClick={() => downloadComparisonCsv(sortedRows, run.name_a, run.name_b)}>{t("Download drift CSV", "下載漂移表 CSV")}</button>
+              <div className="drift-table-wrap"><table className="drift-table"><thead><tr>{([
+                { key: "label", label: run.unit === "whole" ? t("Comparison", "比較項目") : t("Class", "類別") },
+                { key: "a_count", label: run.name_a }, { key: "b_count", label: run.name_b },
+                { key: "drift", label: t("Drift score", "漂移分數") },
+              ] as { key: keyof DriftRow; label: string }[]).map(({ key, label }) => <th scope="col" key={key} aria-sort={driftSort.column === key ? driftSort.direction : undefined}>
+                <button type="button" className="class-select" aria-label={t(`Sort by ${label}`, `依${label}排序`)} onClick={() => setDriftSort((current) => ({
+                  column: key, direction: current.column === key && current.direction === "ascending" ? "descending" : "ascending",
+                }))}>{label} <span aria-hidden="true">{driftSort.column !== key ? "↕" : driftSort.direction === "ascending" ? "↑" : "↓"}</span></button>
+              </th>)}</tr></thead><tbody>
+                {sortedRows.map((row: DriftRow) => <tr key={row.label} className={selectedLabel === row.label ? "selected-row" : ""}>
                   <th scope="row"><button type="button" className="class-select" aria-pressed={selectedLabel === row.label} onClick={() => { setSelectedLabel(row.label); setSelectedPoints([]); setFocus(null); }}>{run.unit === "whole" ? t(row.label, "整體影像") : row.label}</button></th>
                   <td>{row.a_count.toLocaleString()}</td><td>{row.b_count.toLocaleString()}</td><td><strong className="comparison-drift-value">{row.drift.toFixed(4)}</strong><span className="drift-track" aria-hidden="true"><i style={{ width: `${Math.min(100, (row.drift / largestDrift) * 100)}%` }} /></span></td>
                 </tr>)}
@@ -1117,12 +1143,12 @@ export default function CompareDistributions({
                   <button type="button" aria-pressed={selectionMode === "lasso"} onClick={() => setSelectionMode("lasso")}>{t("Lasso", "套索")}</button>
                 </div>}
                 {run.unit === "object" && <div className="object-filters">
-                  {availableConfidence && <label>{t("Confidence", "信心區間")} {minConfidence.toFixed(2)}–{maxConfidence.toFixed(2)}<div>
-                    <input aria-label={t("Minimum confidence", "最低信心")} type="range" min="0" max="0.95" step="0.05" value={minConfidence} onChange={(event) => { setMinConfidence(Math.min(Number(event.target.value), maxConfidence)); setSelectedPoints([]); setFocus(null); }} />
-                    <input aria-label={t("Maximum confidence", "最高信心")} type="range" min="0.05" max="1" step="0.05" value={maxConfidence} onChange={(event) => { setMaxConfidence(Math.max(Number(event.target.value), minConfidence)); setSelectedPoints([]); setFocus(null); }} />
+                  {availableConfidence && <label>{t("Confidence", "信心區間")} {objectConfidenceLabel(minConfidence)}–{objectConfidenceLabel(maxConfidence)}<div>
+                    <input aria-label={t("Minimum confidence", "最低信心")} type="range" min="0" max={maxConfidence} step="any" value={minConfidence} onKeyDown={(event) => stepObjectConfidence(event, setMinConfidence)} onChange={(event) => { setMinConfidence(Math.min(Number(event.target.value), maxConfidence)); setSelectedPoints([]); setFocus(null); }} />
+                    <input aria-label={t("Maximum confidence", "最高信心")} type="range" min={minConfidence} max="1" step="any" value={maxConfidence} onKeyDown={(event) => stepObjectConfidence(event, setMaxConfidence)} onChange={(event) => { setMaxConfidence(Math.max(Number(event.target.value), minConfidence)); setSelectedPoints([]); setFocus(null); }} />
                   </div></label>}
                   <label>{t("Hide objects with source short edge below", "隱藏原圖短邊低於")} {minShortPx}px
-                    <input aria-label={t("Minimum object short edge", "物件最小短邊")} type="range" min="0" max="64" step="4" value={minShortPx} onChange={(event) => { setMinShortPx(Number(event.target.value)); setSelectedPoints([]); setFocus(null); }} />
+                    <input aria-label={t("Minimum object short edge", "物件最小短邊")} type="range" min="0" max="4096" step="1" value={minShortPx} onChange={(event) => { setMinShortPx(Number(event.target.value)); setSelectedPoints([]); setFocus(null); }} />
                   </label>
                 </div>}
                 {selectedPoints.length > 0 && <button type="button" className="clear-selection" onClick={() => { setSelectedPoints([]); setFocus(null); }}>{t(`Clear selection (${selectedPoints.length})`, `清除選取（${selectedPoints.length}）`)}</button>}

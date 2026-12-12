@@ -57,12 +57,14 @@ function CoverageClassBadge({ label, colors }: { label: string; colors: Readonly
 }
 
 export default function CoverageWorkspace({
+  objectFilters,
   active,
   models,
   connected,
   loadingModels,
   onCurationCountChange,
 }: {
+  objectFilters: import("./objectFilters").ObjectFilters;
   active: boolean;
   models: ModelOption[];
   connected: boolean;
@@ -103,11 +105,11 @@ export default function CoverageWorkspace({
   const [rootCauseBusy, setRootCauseBusy] = useState(false);
   const [rootCauseError, setRootCauseError] = useState("");
   const [classFilter, setClassFilter] = useState("");
-  const [minShortPx, setMinShortPx] = useState(0);
-  const [confidenceMin, setConfidenceMin] = useState(0);
-  const [confidenceMax, setConfidenceMax] = useState(1);
+  const { minShortPx, confidenceMin, confidenceMax, setMinShortPx, setConfidenceMin, setConfidenceMax } = objectFilters;
   const [colorMode, setColorMode] = useState<"class" | "sparsity">("class");
   const [run, setRun] = useState<CoverageRun | null>(null);
+  const [attributeRun, setAttributeRun] = useState<CoverageRun | null>(null);
+  const objectRunId = useRef<string | null>(null);
   const [viewMode, setViewMode] = useState<"embedding" | "attribute">("embedding");
   const [objectView, setObjectView] = useState<CoverageObjectView | null>(null);
   const [job, setJob] = useState<JobStatus | null>(null);
@@ -133,6 +135,7 @@ export default function CoverageWorkspace({
   const sparsityRequest = useRef(0);
   const objectViewRequest = useRef(0);
   const candidateViewRequest = useRef(0);
+  const appliedObjectFilters = useRef("");
   const rootCauseRequest = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -318,6 +321,37 @@ export default function CoverageWorkspace({
     }
   }
 
+  useEffect(() => {
+    if (!active || !run || run.unit !== "object" || confidenceMin > confidenceMax) return;
+    const key = JSON.stringify([run.run_id, minShortPx, confidenceMin, confidenceMax]);
+    if (key === appliedObjectFilters.current) return;
+    appliedObjectFilters.current = key;
+    let completed = false;
+    const timer = window.setTimeout(() => {
+      setActiveBlockId(null);
+      setSelectedCandidateIndices([]);
+      void (async () => {
+        const updated = await refreshObjectView();
+        if (appliedObjectFilters.current !== key || !updated) return;
+        const block = coverageObjectMode === "blocks" ? sparsestBlock(updated) : null;
+        setActiveBlockId(block);
+        if (block !== null) setSelectedIndices(updated.points.filter((point) => point.block_id === block).map((point) => point.index));
+        await refreshCandidateView({ block_id: block });
+        completed = true;
+      })();
+    }, 200);
+    return () => {
+      window.clearTimeout(timer);
+      if (!completed) {
+        if (appliedObjectFilters.current === key) appliedObjectFilters.current = "";
+        objectViewRequest.current += 1;
+        candidateViewRequest.current += 1;
+        setProjectionBusy(false);
+        setCandidateViewBusy(false);
+      }
+    };
+  }, [active, run?.run_id, minShortPx, confidenceMin, confidenceMax]);
+
   function addFolder(value = folderDraft) {
     const path = value.trim();
     if (!path) return;
@@ -455,9 +489,9 @@ export default function CoverageWorkspace({
     if (coverageRun.unit === "object") {
       initialObjectView = await api.coverageObjectView(coverageRun.run_id, {
         class_label: null,
-        min_short_px: 0,
-        confidence_min: 0,
-        confidence_max: 1,
+        min_short_px: minShortPx,
+        confidence_min: confidenceMin,
+        confidence_max: confidenceMax,
         method: requestedMethod,
         dimension: coverageRun.dimension,
         k: requestedK,
@@ -469,9 +503,9 @@ export default function CoverageWorkspace({
           initialClass = preferred.label;
           initialObjectView = await api.coverageObjectView(coverageRun.run_id, {
             class_label: initialClass,
-            min_short_px: 0,
-            confidence_min: 0,
-            confidence_max: 1,
+            min_short_px: minShortPx,
+            confidence_min: confidenceMin,
+            confidence_max: confidenceMax,
             method: requestedMethod,
             dimension: coverageRun.dimension,
             k: requestedK,
@@ -487,6 +521,8 @@ export default function CoverageWorkspace({
     setCandidateJob(null);
     setSelectedCandidateIndices([]);
     setSelectedIndices([]);
+    appliedObjectFilters.current = coverageRun.unit === "object"
+      ? JSON.stringify([coverageRun.run_id, minShortPx, confidenceMin, confidenceMax]) : "";
     setRun(coverageRun);
     if (coverageRun.object_policy) {
       setObjectPolicy(coverageRun.object_policy);
@@ -510,9 +546,6 @@ export default function CoverageWorkspace({
       setActiveBlockId(firstBlock);
       if (firstBlock !== null) setSelectedIndices(initialObjectView?.points.filter((point) => point.block_id === firstBlock).map((point) => point.index) ?? []);
     }
-    setMinShortPx(0);
-    setConfidenceMin(0);
-    setConfidenceMax(1);
     setColorMode(coverageRun.unit === "object" ? "sparsity" : coverageRun.records.some((record) => record.label !== coverageRun.records[0]?.label)
       ? "class" : "sparsity");
     if (!reusedRun) {
@@ -524,7 +557,7 @@ export default function CoverageWorkspace({
   async function startAnalysis(
     event?: FormEvent,
     demo = false,
-    options: { view?: "embedding" | "attribute"; unit?: CoverageUnit; objectMode?: "scatter" | "blocks"; method?: ProjectionMethod; k?: number } = {},
+    options: { view?: "embedding" | "attribute"; unit?: CoverageUnit; objectMode?: "scatter" | "blocks"; method?: ProjectionMethod; k?: number; preserveAttributeRun?: boolean } = {},
   ) {
     event?.preventDefault();
     setError("");
@@ -567,7 +600,8 @@ export default function CoverageWorkspace({
       const created = demo ? await api.createCoverageDemoJob(modelId, "sumap", 2, 10)
         : await api.createCoverageJob(analysisFolders, modelId, requestedUnit, requestedMethod, dimension, requestedK, {
           folderGrantIds: api.folderGrantIds(analysisFolders),
-          ...(requestedUnit !== "image" ? { objectPolicy, classNames } : {}),
+          classNames,
+          ...(requestedUnit !== "image" ? { objectPolicy } : {}),
         });
       if (pendingFolder && !demo) {
         setFolders(analysisFolders);
@@ -590,6 +624,11 @@ export default function CoverageWorkspace({
         throw new Error(t("Coverage analysis did not finish. Retry after checking the local worker.", "覆蓋分析未完成。請檢查本機服務後再試。"));
       }
       const coverageRun = await api.coverageRun(status.run_id);
+      objectRunId.current = coverageRun.unit === "object" ? coverageRun.run_id : null;
+      if (!options.preserveAttributeRun) {
+        const imageRunId = coverageRun.unit === "image" ? coverageRun.run_id : coverageRun.unit_run_ids?.image;
+        setAttributeRun(imageRunId ? await api.coverageRun(imageRunId) : null);
+      }
       await installCoverageRun(coverageRun, requestedView, requestedObjectMode, demo, { method: requestedMethod, k: requestedK });
     } catch (reason) {
       setSetupOpen(true);
@@ -747,11 +786,13 @@ export default function CoverageWorkspace({
     }
     const cachedRunId = folderDraft.trim() && !folders.includes(folderDraft.trim())
       ? undefined
-      : run.unit_run_ids?.[nextUnit];
+      : nextUnit === "image" && attributeRun ? attributeRun.run_id
+        : nextUnit === "object" && objectRunId.current ? objectRunId.current : run.unit_run_ids?.[nextUnit];
     if (!cachedRunId) {
       await startAnalysis(undefined, false, {
         view: nextView,
         unit: nextUnit,
+        preserveAttributeRun: true,
         ...(overrides.objectMode ? { objectMode: overrides.objectMode } : {}),
         ...(overrides.method ? { method: overrides.method } : {}),
         ...(overrides.k !== undefined ? { k: overrides.k } : {}),
@@ -1009,7 +1050,7 @@ export default function CoverageWorkspace({
             data-testid="coverage-k"
             type="number"
             min={1}
-            max={run?.unit === "object" ? 50 : run ? Math.max(1, run.records.length - 1) : 1000}
+            max={run ? Math.max(1, run.records.length - 1) : undefined}
             value={k}
             onChange={(event) => void changeK(event.target.valueAsNumber)}
             disabled={sparsityBusy || projectionBusy || busy}
@@ -1391,8 +1432,9 @@ export default function CoverageWorkspace({
             }}>{t("Measure these gaps with an external reference", "用候選資料夾量這些缺口（切到外部參照）")}</button>}
           </div>}
         </section>}
+        {attributeRun && <div hidden={viewMode !== "attribute"}><AttributeCompleteness key={attributeRun.run_id} run={attributeRun} /></div>}
         {viewMode === "attribute" ? (
-          run?.unit === "image" ? <AttributeCompleteness run={run} /> : !busy && <p className="field-note">
+          !attributeRun && !busy && <p className="field-note">
             {t("Choose image folders and run coverage to build the attribute grid.", "選擇影像資料夾並開始分析，即可建立屬性棋盤。")}
           </p>
         ) : run ? (

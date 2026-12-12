@@ -184,6 +184,7 @@ export default function GroupDiffWorkspace({
   const [exportBusy, setExportBusy] = useState(false);
   const [exportFeedback, setExportFeedback] = useState<{ message: string; complete: boolean } | null>(null);
   const [error, setError] = useState("");
+  const [failedSignature, setFailedSignature] = useState<string | null>(null);
   const helpPopover = useRef<HTMLDivElement>(null);
   const advancedPopover = useRef<HTMLDivElement>(null);
   const dinoModels = useMemo(() => models.filter((model) => model.available && model.model_id.startsWith("dinov2_vit")), [models]);
@@ -202,7 +203,10 @@ export default function GroupDiffWorkspace({
     : !modelId ? "請先選擇可用的 DINOv2 模型。"
     : "";
   const currentSignature = JSON.stringify({ goodFolders: effectiveGoodFolders, badFolders: effectiveBadFolders, goodDraft: "", badDraft: "", modelId, nPerm, alpha, topK, seed });
-  const stale = Boolean(run && runSignature !== currentSignature);
+  const currentSignatureRef = useRef(currentSignature);
+  currentSignatureRef.current = currentSignature;
+  const analysisFailed = failedSignature === currentSignature;
+  const stale = Boolean(run && !analysisFailed && runSignature !== currentSignature);
   const selectedRegion = run?.regions.find((region) => region.rank === regionRank) ?? run?.regions[0] ?? null;
   const base = useMemo<{ side: Side; index: number } | null>(() => {
     if (!run) return null;
@@ -260,7 +264,7 @@ export default function GroupDiffWorkspace({
     if (badDraft.trim() && !bad.includes(badDraft.trim())) bad.push(badDraft.trim());
     if (!good.length || !bad.length) { setError("良品與不良品各需至少一個資料夾。"); return; }
     if (!modelId) { setError("請安裝可用的 DINOv2 模型後再分析。"); return; }
-    setError(""); setExportFeedback(null); setBusy(true); setJob(null);
+    setError(""); setFailedSignature(null); setExportFeedback(null); setBusy(true); setJob(null);
     const signature = JSON.stringify({ goodFolders: good, badFolders: bad, goodDraft: "", badDraft: "", modelId, nPerm, alpha, topK, seed });
     try {
       const created = await api.createGroupDiffJob({ good_dirs: good, bad_dirs: bad,
@@ -280,12 +284,12 @@ export default function GroupDiffWorkspace({
       setPca(null);
       setRun(result); setRunSignature(signature); setRegionRank(result.regions[0]?.rank ?? 1);
       setSpecificBase("");
-    } catch (reason) { setError(reason instanceof Error ? reason.message : "群組差異分析失敗。"); }
+    } catch (reason) { setFailedSignature(currentSignatureRef.current); setError(reason instanceof Error ? reason.message : "群組差異分析失敗。"); }
     finally { setBusy(false); }
   }
 
   async function exportReport() {
-    if (!run || !outputDir.trim()) return;
+    if (!run || busy || analysisFailed || !outputDir.trim()) return;
     setExportFeedback(null); setExportBusy(true);
     try {
       const folder = outputDir.trim();
@@ -380,7 +384,7 @@ export default function GroupDiffWorkspace({
         {!busy && job?.state === "completed" && <div className="completion-label" data-testid="groupdiff-job-status">✓ 分析完成</div>}
         {stale && <div className="alert alert-warning" role="status">設定已變更；下方仍是上次分析結果，請重新執行以套用新設定。</div>}
 
-        {run ? <>
+        {run && !analysisFailed && !busy ? <>
           <section className={`groupdiff-verdict comparison-evidence ${run.verdict ? "groupdiff-verdict-found" : "groupdiff-verdict-null"}`} data-testid="groupdiff-verdict" role="status">
             <h3>{run.verdict ? "兩群存在穩定的局部差異" : "未發現穩定差異"}</h3>
             <p>{run.verdict ? "可從熱圖和區域對照找出製程線索。" : "這次分析沒有足夠的統計證據區分兩群的局部特徵。熱圖僅供參考。"}</p>
@@ -434,7 +438,7 @@ export default function GroupDiffWorkspace({
             <p className="field-note">匯出熱圖、差異區域 CSV、良品與不良品對照圖及統計摘要。請另選來源以外的資料夾。</p>
             {exportFeedback && <p className={`alert ${exportFeedback.complete ? "alert-info" : "alert-error"}`} role={exportFeedback.complete ? "status" : "alert"}>{exportFeedback.message}</p>}
           </section>
-        </> : !busy && <section className="comparison-start" aria-labelledby="groupdiff-start-title">
+        </> : !busy && !analysisFailed && <section className="comparison-start" aria-labelledby="groupdiff-start-title">
           <h3 id="groupdiff-start-title">準備兩組對齊影像</h3>
           <p>選擇同一拍攝站點、相近角度與比例的影像。每組至少選一個資料夾。</p>
           <dl className="comparison-start-options">

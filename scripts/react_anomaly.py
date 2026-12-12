@@ -490,15 +490,26 @@ def explain_anomaly_record(record: dict, meta: dict, head: dict | None, options:
         result = attention_map(request)
         signed = False
         scores = result.display_patch_scores
-    overlay = render_overlay(result.input_image, scores, alpha=options["opacity"],
-                             cmap="blue_white_red" if gradcam else "viridis", signed=signed)
+    def render_scores(values, opacity, is_signed):
+        return render_overlay(result.input_image, values, alpha=opacity,
+                              cmap="blue_white_red" if gradcam else "viridis", signed=is_signed)
+
+    overlay = render_scores(scores, options["opacity"], signed)
     if options["grid"]:
         overlay = render_grid(overlay, result.grid)
     image.thumbnail((900, 900))
-    return {"method": options["method"], "metadata": metadata_dict(result), **{
+    payload = {"method": options["method"], "metadata": metadata_dict(result),
+               "grid": list(result.grid), "input_size": list(result.input_image.size), **{
         key: b64encode(export_png_bytes(bitmap)).decode("ascii")
-        for key, bitmap in (("overlay", overlay), ("original", image), ("model_input", result.input_image))
+        for key, bitmap in (("overlay", overlay), ("original", image), ("model_input", result.input_image),
+                            ("overlay_default", render_scores(result.display_patch_scores, 0.45, gradcam)),
+                            ("overlay_full_strength", render_scores(result.display_patch_scores, 1.0, gradcam)))
     }}
+    if gradcam:
+        positive = target_positive_norm(result.raw_patch_scores)
+        for key, opacity in (("positive_overlay_default", 0.45), ("positive_overlay_full_strength", 1.0)):
+            payload[key] = b64encode(export_png_bytes(render_scores(positive, opacity, False))).decode("ascii")
+    return payload
 
 
 def compare_anomaly_methods(a: dict, b: dict, run: dict, *, group_by_folder: bool, metadata: dict | None = None, metadata_field: str | None = None) -> dict:

@@ -1,7 +1,9 @@
+import { objectConfidenceLabel, stepObjectConfidence } from "./objectFilters";
 import {
   lazy,
   Suspense,
   useEffect,
+  useLayoutEffect,
   useId,
   useMemo,
   useRef,
@@ -849,6 +851,8 @@ export default function App() {
   const [duplicateDistance, setDuplicateDistance] = useState(0.05);
   const [duplicateResults, setDuplicateResults] = useState<DuplicateScanResult | null>(null);
   const [duplicateScanUsed, setDuplicateScanUsed] = useState<DuplicateScanInput | null>(null);
+  const duplicateMatchesModel = !duplicateResults || duplicateResults.method !== "embedding"
+    || duplicateResults.model_id === activeModelId;
   const [duplicateHandoff, setDuplicateHandoff] = useState<DuplicateLabelingHandoffResult | null>(null);
   const [duplicateIncludeHandled, setDuplicateIncludeHandled] = useState(false);
   const [duplicateNewRound, setDuplicateNewRound] = useState(true);
@@ -870,6 +874,15 @@ export default function App() {
   const [objectMinShortPx, setObjectMinShortPx] = useState(0);
   const [objectConfidenceMin, setObjectConfidenceMin] = useState(0);
   const [objectConfidenceMax, setObjectConfidenceMax] = useState(1);
+  const objectBlockFilterKey = JSON.stringify([objectMinShortPx, objectConfidenceMin, objectConfidenceMax]);
+  const previousObjectBlockFilterKey = useRef(objectBlockFilterKey);
+  useLayoutEffect(() => {
+    if (previousObjectBlockFilterKey.current === objectBlockFilterKey) return;
+    previousObjectBlockFilterKey.current = objectBlockFilterKey;
+    blockRequest.current += 1;
+    setBlockData(null);
+    setSelectedBlock(null);
+  }, [objectBlockFilterKey]);
   const [hiddenLegendSeries, setHiddenLegendSeries] = useState<Set<string>>(() => new Set());
   const rankingKey = JSON.stringify([currentRunId, activeModelId, rankingMetric, labelFilter, splitFilter]);
   const rankingResults = rankingResponse?.key === rankingKey ? rankingResponse.result : null;
@@ -1650,7 +1663,7 @@ export default function App() {
 
   async function exportDuplicateCandidates() {
     const runId = currentRunId;
-    if (!runId || !duplicateResults || !duplicateScanUsed) return;
+    if (!runId || !duplicateResults || !duplicateScanUsed || !duplicateMatchesModel) return;
     try {
       const blob = await api.duplicatePairsCsv(runId, duplicateScanUsed);
       const url = URL.createObjectURL(blob);
@@ -1668,7 +1681,7 @@ export default function App() {
 
   async function sendDuplicateCandidatesToLabeling() {
     const runId = currentRunId;
-    if (!runId || !duplicateResults?.results.length || !duplicateScanUsed) return;
+    if (!runId || !duplicateResults?.results.length || !duplicateScanUsed || !duplicateMatchesModel) return;
     const requestId = ++duplicateHandoffRequest.current;
     setDuplicateHandoff(null);
     setDuplicateError("");
@@ -2774,6 +2787,7 @@ export default function App() {
         <div className="coverage-layer" hidden={activeTool !== "coverage"}>
           <Suspense fallback={<WorkspaceLoading title={t("Coverage", "完整度熱力圖")} />}>
             <LazyCoverageWorkspace
+              objectFilters={{ minShortPx: objectMinShortPx, confidenceMin: objectConfidenceMin, confidenceMax: objectConfidenceMax, setMinShortPx: setObjectMinShortPx, setConfidenceMin: setObjectConfidenceMin, setConfidenceMax: setObjectConfidenceMax }}
               active={activeTool === "coverage"}
               models={models}
               connected={connected}
@@ -2788,6 +2802,7 @@ export default function App() {
         <div className="comparison-workspace-layer" hidden={activeTool !== "compare"}>
           <Suspense fallback={<WorkspaceLoading title={t("Compare", "資料分布比較")} />}>
             <LazyCompareDistributions
+              objectFilters={{ minShortPx: objectMinShortPx, confidenceMin: objectConfidenceMin, confidenceMax: objectConfidenceMax, setMinShortPx: setObjectMinShortPx, setConfidenceMin: setObjectConfidenceMin, setConfidenceMax: setObjectConfidenceMax }}
               active={activeTool === "compare"}
               models={models}
               loadingModels={loadingModels}
@@ -3372,19 +3387,21 @@ export default function App() {
                 {run.unit === "object" && <fieldset className="visualize-object-result-filters">
                   <legend>{t("Object filters", "物件篩選")}</legend>
                   <label>{t("Minimum source short side", "來源最短邊至少")} · {objectMinShortPx}px
-                    <input type="range" min={0} max={64} step={4} value={objectMinShortPx}
+                    <input type="range" min={0} max={4096} step={1} value={objectMinShortPx}
                       aria-label={t("Minimum source short side", "來源最短邊至少")} data-testid="visualize-min-short-px"
                       onChange={(event) => { setBlockData(null); setObjectMinShortPx(event.target.valueAsNumber); }} />
                   </label>
                   {hasObjectConfidence && <>
-                    <label>{t("Minimum confidence", "最低信心值")} · {objectConfidenceMin.toFixed(2)}
-                      <input type="range" min={0} max={objectConfidenceMax} step={0.05} value={objectConfidenceMin}
+                    <label>{t("Minimum confidence", "最低信心值")} · {objectConfidenceLabel(objectConfidenceMin)}
+                      <input type="range" min={0} max={objectConfidenceMax} step="any" value={objectConfidenceMin}
                         aria-label={t("Minimum confidence", "最低信心值")} data-testid="visualize-confidence-min"
+                        onKeyDown={(event) => stepObjectConfidence(event, setObjectConfidenceMin)}
                         onChange={(event) => { setBlockData(null); setObjectConfidenceMin(event.target.valueAsNumber); }} />
                     </label>
-                    <label>{t("Maximum confidence", "最高信心值")} · {objectConfidenceMax.toFixed(2)}
-                      <input type="range" min={objectConfidenceMin} max={1} step={0.05} value={objectConfidenceMax}
+                    <label>{t("Maximum confidence", "最高信心值")} · {objectConfidenceLabel(objectConfidenceMax)}
+                      <input type="range" min={objectConfidenceMin} max={1} step="any" value={objectConfidenceMax}
                         aria-label={t("Maximum confidence", "最高信心值")} data-testid="visualize-confidence-max"
+                        onKeyDown={(event) => stepObjectConfidence(event, setObjectConfidenceMax)}
                         onChange={(event) => { setBlockData(null); setObjectConfidenceMax(event.target.valueAsNumber); }} />
                     </label>
                   </>}
@@ -3969,7 +3986,10 @@ export default function App() {
                     {duplicateLoading && <div className="search-status" role="status">{availableDuplicateMethod === "phash"
                       ? t("Comparing perceptual hashes…", "正在比對影像感知雜湊…")
                       : t(`Comparing ${activeModelId} embeddings…`, `正在比對 ${activeModelId} 特徵向量…`)}</div>}
-                    {!duplicateLoading && duplicateResults && (
+                    {!duplicateLoading && duplicateResults && !duplicateMatchesModel && <p className="search-tool-note" role="status">
+                      {t("The duplicate results belong to another model. Switch back or scan again.", "查重結果使用另一個模型，請切回原模型或重新掃描。")}
+                    </p>}
+                    {!duplicateLoading && duplicateResults && duplicateMatchesModel && (
                       <>
                         <div className="search-status" data-testid="duplicate-status" role="status">
                           {t(`${duplicateResults.results.length} pair(s)`, `${duplicateResults.results.length} 組配對`)} · {duplicateResults.method === "phash" ? "dHash" : `${duplicateResults.model_id} embedding`}

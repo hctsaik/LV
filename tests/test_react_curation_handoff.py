@@ -548,8 +548,9 @@ def test_react_labeling_readback_updates_run_overlay_pool_round_and_audit(
         assert hashlib.sha256(image.read_bytes()).hexdigest() == source_sha
 
 
+@pytest.mark.parametrize("mode, unit", [("classifier", "image"), ("detector", "image"), ("detector", "object")])
 def test_react_round_probe_records_metrics_and_reports_insufficient_classes(
-    monkeypatch, tmp_path: Path,
+    monkeypatch, tmp_path: Path, mode: str, unit: str,
 ):
     output_dir = tmp_path / "output"
     monkeypatch.setenv("LV_OUTPUT_DIR", str(output_dir))
@@ -565,7 +566,7 @@ def test_react_round_probe_records_metrics_and_reports_insufficient_classes(
             [-1.0, 0.0], [-1.1, 0.0], [-0.9, -0.1], [-1.0, -0.1],
         ])
         application.state.runs[run_id] = {
-            "mode": "classifier", "unit": "image", "model_id": "fixture-model",
+            "mode": mode, "unit": unit, "model_id": "fixture-model",
             "records": [{"index": index, "filename": f"{index}.png", "label": label}
                         for index, label in enumerate(labels)],
         }

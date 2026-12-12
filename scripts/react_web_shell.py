@@ -149,7 +149,7 @@ from class_similarity_threshold import (
 from react_visualize import (
     JobCancelled, VisualizationInputError, legacy_object_crop_jpeg, legacy_object_crop_name, run_image_visualization,
 )
-from safe_io import safe_open_image
+from safe_io import is_readable_image, safe_open_image
 from visualize_embeddings import discover_detector_images
 
 API_VERSION = "1"
@@ -218,7 +218,7 @@ class VisualizeSampleExport(BaseModel):
 
 class VisualizeReviewHandoff(VisualizePredictionMining):
     kind: Literal["sampling", "prediction", "selection"]
-    indices: list[int] = Field(min_length=1, max_length=10000)
+    indices: list[int] = Field(min_length=1)
     queue: Literal["fn", "fp", "confused", "low_conf"] = "fn"
     sampling_strategy: Literal["fps", "hybrid"] = "fps"
     uncertainty: Literal["outlier", "disagreement", "low_conf"] = "outlier"
@@ -266,7 +266,7 @@ class CreateLabelQualityRequest(BaseModel):
 class ClassSimilarityEvaluationTemplateRequest(BaseModel):
     scope: Literal["all", "selected"] = "all"
     purpose: Literal["tuning", "heldout"] = "tuning"
-    selected_ids: list[str] = Field(default_factory=list, max_length=10000)
+    selected_ids: list[str] = Field(default_factory=list)
 
 
 class ClassSimilarityEvaluationRequest(BaseModel):
@@ -280,7 +280,7 @@ class ClassSimilarityEvaluationPreviewRequest(BaseModel):
 
 class ClassSimilarityReportRequest(BaseModel):
     scope: Literal["all", "candidates", "selected"] = "all"
-    selected_ids: list[str] = Field(default_factory=list, max_length=10000)
+    selected_ids: list[str] = Field(default_factory=list)
     policy: dict = Field(default_factory=lambda: {"mode": "threshold", "threshold": 0.0})
     format: Literal["csv", "json"]
 
@@ -290,8 +290,8 @@ class ClassSimilarityOperatingPointRequest(BaseModel):
 
 
 class CreateDetectionEvaluationRequest(BaseModel):
-    folders: list[str] = Field(default_factory=list, max_length=32)
-    folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
+    folders: list[str] = Field(default_factory=list)
+    folder_grant_ids: list[str | None] = Field(default_factory=list)
     prediction_csv: str = Field(min_length=1)
     consensus_csv: str | None = None
     iou_thresh: float = Field(default=0.5, ge=0.1, le=0.9)
@@ -664,8 +664,8 @@ class SetDetectorCohortRequest(SaveDetectorEvidenceRequest):
 
 
 class CreateAnomalyModelJobRequest(BaseModel):
-    train_folders: list[str] = Field(min_length=1, max_length=32)
-    folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
+    train_folders: list[str] = Field(min_length=1)
+    folder_grant_ids: list[str | None] = Field(default_factory=list)
     model_id: str = Field(min_length=1, max_length=128)
     score_mode: Literal["patch", "object"] = "patch"
     target_res: Literal[224, 336, 448, 560] = 224
@@ -674,23 +674,23 @@ class CreateAnomalyModelJobRequest(BaseModel):
     label_semantic: Literal["object", "defect"] = "object"
     n_min: int = Field(default=8, ge=2, le=10000)
     object_source: Literal["yolo", "whole_image"] = "yolo"
-    class_names: list[str] = Field(default_factory=list, max_length=256)
+    class_names: list[str] = Field(default_factory=list)
     confirmed: dict[str, Literal["good", "bad"]] = Field(default_factory=dict)
     training_model_id: str | None = Field(default=None, pattern=r"^am_[0-9a-f]{16}$")
 
 
 class CreateFewshotSampleBankJobRequest(BaseModel):
-    sample_folders: list[str] = Field(min_length=1, max_length=32)
-    folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
+    sample_folders: list[str] = Field(min_length=1)
+    folder_grant_ids: list[str | None] = Field(default_factory=list)
     model_id: str = Field(min_length=1, max_length=128)
     object_source: Literal["yolo", "whole_image"] = "yolo"
-    class_names: list[str] = Field(default_factory=list, max_length=256)
+    class_names: list[str] = Field(default_factory=list)
 
 
 class CreateFewshotScanJobRequest(BaseModel):
     sample_bank_id: str = Field(min_length=36, max_length=36)
-    target_folders: list[str] = Field(min_length=1, max_length=32)
-    folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
+    target_folders: list[str] = Field(min_length=1)
+    folder_grant_ids: list[str | None] = Field(default_factory=list)
     k: int = Field(default=100, ge=10, le=500, multiple_of=10)
     min_proposal_conf: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
 
@@ -716,8 +716,8 @@ class ExportFewshotCandidatesRequest(BaseModel):
 
 class FewshotMonitorLocation(BaseModel):
     sample_bank_id: str = Field(min_length=36, max_length=36)
-    target_folders: list[str] = Field(min_length=1, max_length=32)
-    folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
+    target_folders: list[str] = Field(min_length=1)
+    folder_grant_ids: list[str | None] = Field(default_factory=list)
     workspace_dir: str | None = Field(default=None, max_length=4096)
     workspace_folder_grant_id: str | None = Field(default=None, min_length=1, max_length=256)
 
@@ -737,10 +737,10 @@ class LabelFewshotMonitorItemRequest(BaseModel):
 
 
 class CreateAnomalyScoreJobRequest(BaseModel):
-    target_folders: list[str] = Field(min_length=1, max_length=32)
-    folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
+    target_folders: list[str] = Field(min_length=1)
+    folder_grant_ids: list[str | None] = Field(default_factory=list)
     contamination: float = Field(default=0.05, ge=0.0, le=1.0, allow_inf_nan=False)
-    class_names: list[str] = Field(default_factory=list, max_length=256)
+    class_names: list[str] = Field(default_factory=list)
     previous_run_id: str | None = None
     confirmed: dict[str, Literal["good", "bad", ""]] = Field(default_factory=dict)
 
@@ -808,8 +808,8 @@ class AnomalyQueueTransferRequest(BaseModel):
 
 
 class AnomalySelectionSources(BaseModel):
-    target_folders: list[str] = Field(min_length=1, max_length=32)
-    folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
+    target_folders: list[str] = Field(min_length=1)
+    folder_grant_ids: list[str | None] = Field(default_factory=list)
 
 
 class AnomalySelectionRequest(AnomalyReferenceRequest, AnomalySelectionSources):
@@ -903,7 +903,7 @@ class ExportFalsePositiveTrainingRequest(BaseModel):
     expected_revision: int = Field(ge=1)
     complete_images: list[str] = Field(min_length=1, max_length=5000)
     class_assignments: dict[str, str] = Field(default_factory=dict, max_length=10000)
-    class_names: list[str] = Field(min_length=1, max_length=256)
+    class_names: list[str] = Field(min_length=1)
     reviewer: str = Field(min_length=1, max_length=256)
     reason: str = Field(min_length=1, max_length=4000)
     confirmed_complete: bool
@@ -928,7 +928,7 @@ class CreateCoverageJob(BaseModel):
     unit: Literal["image", "object", "auto"] = "image"
     method: Literal["pca", "tsne", "umap", "lda", "sumap"] = "sumap"
     dimension: Literal[2, 3] = 2
-    k: int = Field(default=10, ge=1, le=1000)
+    k: int = Field(default=10, ge=1)
     object_policy: ComparisonObjectPolicy | None = None
     class_names: list[str] = Field(default_factory=list)
 
@@ -937,14 +937,14 @@ class CreateCoverageDemoJob(BaseModel):
     model_id: str = Field(min_length=1, max_length=128)
     method: Literal["pca", "tsne", "umap", "lda", "sumap"] = "sumap"
     dimension: Literal[2, 3] = 2
-    k: int = Field(default=10, ge=1, le=1000)
+    k: int = Field(default=10, ge=1)
 
 
 class CreateGroupDiffJob(BaseModel):
-    good_dirs: list[str] = Field(min_length=1, max_length=32)
-    bad_dirs: list[str] = Field(min_length=1, max_length=32)
-    good_folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
-    bad_folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
+    good_dirs: list[str] = Field(min_length=1)
+    bad_dirs: list[str] = Field(min_length=1)
+    good_folder_grant_ids: list[str | None] = Field(default_factory=list)
+    bad_folder_grant_ids: list[str | None] = Field(default_factory=list)
     model_id: str = Field(min_length=1, max_length=128)
     n_perm: Literal[100, 200, 500] = 200
     alpha: Literal[0.01, 0.05, 0.1] = 0.05
@@ -963,7 +963,7 @@ class CoverageProjectionRequest(BaseModel):
 
 
 class CoverageSparsityRequest(BaseModel):
-    k: int = Field(ge=1, le=1000)
+    k: int = Field(ge=1)
 
 
 class CoverageCompletenessFrequency(BaseModel):
@@ -998,7 +998,7 @@ class CoverageObjectViewRequest(BaseModel):
     confidence_max: float = Field(default=1.0, ge=0.0, le=1.0)
     method: Literal["pca", "tsne", "umap", "lda", "sumap"] = "pca"
     dimension: Literal[2, 3] = 2
-    k: int = Field(default=10, ge=1, le=1000)
+    k: int = Field(default=10, ge=1)
     block_k: int = Field(default=8, ge=3, le=20)
 
 
@@ -1020,14 +1020,14 @@ class CoverageCandidateViewRequest(BaseModel):
     confidence_max: float = Field(default=1.0, ge=0.0, le=1.0)
     method: Literal["pca", "tsne", "umap", "lda", "sumap"] = "pca"
     dimension: Literal[2, 3] = 2
-    k: int = Field(default=10, ge=1, le=1000)
+    k: int = Field(default=10, ge=1)
     limit: int = Field(default=12, ge=1, le=60)
     block_id: int | None = Field(default=None, ge=0, lt=20)
     block_k: int = Field(default=8, ge=3, le=20)
 
 
 class AddCoverageCandidateCurationRequest(BaseModel):
-    indices: list[int] = Field(min_length=1, max_length=10000)
+    indices: list[int] = Field(min_length=1)
     source: Literal["reference", "reference_class", "gap_filler", "objcov_backfill"]
     scores: dict[int, float] = Field(default_factory=dict)
     reason: str = Field(default="", max_length=2000)
@@ -1051,7 +1051,7 @@ class ComparisonCurationSelection(BaseModel):
 
 
 class AddComparisonCurationRequest(BaseModel):
-    selections: list[ComparisonCurationSelection] = Field(min_length=1, max_length=10000)
+    selections: list[ComparisonCurationSelection] = Field(min_length=1)
     reason: str = Field(default="", max_length=2000)
 
 
@@ -1076,7 +1076,7 @@ class KMeansBlocksRequest(BaseModel):
     k: int = Field(default=12, ge=4, le=30)
     label_filter: str | None = Field(default=None, max_length=256)
     split_filter: str | None = Field(default=None, max_length=128)
-    min_short_px: int = Field(default=0, ge=0, le=64)
+    min_short_px: int = Field(default=0, ge=0, le=4096)
     confidence_min: float = Field(default=0.0, ge=0.0, le=1.0)
     confidence_max: float = Field(default=1.0, ge=0.0, le=1.0)
     block_id: int | None = Field(default=None, ge=0, le=29)
@@ -1110,7 +1110,7 @@ class DuplicateLabelingHandoffRequest(DuplicateScanRequest):
 
 
 class AddCurationRequest(BaseModel):
-    indices: list[int] = Field(min_length=1, max_length=10000)
+    indices: list[int] = Field(min_length=1)
     source: str = Field(default="manual", min_length=1, max_length=128)
     scores: dict[int, float] = Field(default_factory=dict)
     reason: str = Field(default="", max_length=2000)
@@ -1130,7 +1130,7 @@ class AddAnomalyCurationRequest(BaseModel):
 
 
 class SetCurationReasonRequest(BaseModel):
-    item_ids: list[str] = Field(min_length=1, max_length=10000)
+    item_ids: list[str] = Field(min_length=1)
     reason: str = Field(min_length=1, max_length=2000)
 
 
@@ -1147,12 +1147,12 @@ class CurationSubsetExportRequest(CurationSubsetPreviewRequest):
 
 
 class CurationHandoffRequest(BaseModel):
-    item_ids: list[str] = Field(min_length=1, max_length=10000)
+    item_ids: list[str] = Field(min_length=1)
     include_handled: bool = False
 
 
 class SaveCurationJournalRequest(BaseModel):
-    indices: list[int] = Field(min_length=1, max_length=10000)
+    indices: list[int] = Field(min_length=1)
     reason: str = Field(min_length=1, max_length=2000)
 
 
@@ -6249,7 +6249,7 @@ def create_app(
                 roots = [Path(folder) for folder in job.request.folders]
                 detector_records, _ = discover_detector_images(roots)
                 try:
-                    summary_class_names = _detector_class_names(
+                    summary_class_names = list(job.request.class_names) or _detector_class_names(
                         roots, job.request.class_names, coverage_discovery=True,
                     )
                 except VisualizationInputError:
@@ -6345,14 +6345,14 @@ def create_app(
                     "warnings": warnings,
                 }, np.asarray(vectors, dtype=np.float32))
             with app.state.lock:
-                while len(app.state.coverage_runs) + len(runs) > 2:
+                while len(app.state.coverage_runs) + len(runs) > 4:
                     stale_run_id = next(iter(app.state.coverage_runs))
                     app.state.coverage_runs.pop(stale_run_id, None)
                     app.state.coverage_embeddings.pop(stale_run_id, None)
                     app.state.coverage_sparsity.pop(stale_run_id, None)
                     app.state.coverage_image_stats.pop(stale_run_id, None)
-                app.state.coverage_completeness_candidates.clear()
-                app.state.coverage_candidates.clear()
+                    app.state.coverage_completeness_candidates.pop(stale_run_id, None)
+                    app.state.coverage_candidates.pop(stale_run_id, None)
                 for run_unit, (run, vectors) in runs.items():
                     run_id = run["run_id"]
                     app.state.coverage_runs[run_id] = run
@@ -9413,9 +9413,21 @@ def create_app(
         return items
 
     @app.get("/api/v1/curation/items")
-    def get_curation_items(source: str = "all", original_images: bool = False) -> dict:
+    def get_curation_items(source: str = "all", original_images: bool = False, check_images: bool = False) -> dict:
         items = curation_snapshot(source, original_images=original_images)
-        return {"items": [public_curation_item(item) for item in items], "total": len(items)}
+        result = {"items": [public_curation_item(item) for item in items], "total": len(items)}
+        if check_images:
+            checked: dict[str, str | None] = {}
+            def issue(path: str) -> str | None:
+                if path not in checked:
+                    checked[path] = "missing" if not Path(path).is_file() else None if is_readable_image(path) else "unreadable"
+                return checked[path]
+            result["image_issues"] = {
+                item["id"]: {"thumbnail": issue(item["path"]), "original": issue(item.get("image_path") or item["path"])}
+                for item in items
+                if issue(item["path"]) or issue(item.get("image_path") or item["path"])
+            }
+        return result
 
     @app.get("/api/v1/runs/{run_id}/images/{index}/details")
     def get_run_image_details(run_id: str, index: int) -> dict:
@@ -9854,12 +9866,6 @@ def create_app(
                     "message": "Load a current Visualize run before running a probe evaluation.",
                     "request_id": uuid.uuid4().hex,
                 })
-            if run.get("mode") != "classifier" or run.get("unit") != "image":
-                raise HTTPException(status_code=422, detail={
-                    "code": "PROBE_REQUIRES_IMAGE_CLASSIFIER",
-                    "message": "Probe evaluation currently requires Image Classifier at whole-image level.",
-                    "request_id": uuid.uuid4().hex,
-                })
             model_id = str(run.get("model_id") or "")
             model_vectors = app.state.raw_embeddings.get(request.run_id, {}).get(model_id)
             records = run.get("records", [])
@@ -10223,6 +10229,7 @@ def create_app(
         fingerprints = []
         available_hashes: set[str] = set()
         missing_files: list[str] = []
+        corrupt_files: list[str] = []
         label_files: set[str] = set()
         source_roots: set[str] = set()
         available = 0
@@ -10279,9 +10286,13 @@ def create_app(
             try:
                 if image_path.is_file():
                     image_sha = _sha256_file(image_path)
-                    image_state = "available"
-                    available += 1
-                    available_hashes.add(image_sha)
+                    if is_readable_image(image_path):
+                        image_state = "available"
+                        available += 1
+                        available_hashes.add(image_sha)
+                    else:
+                        image_state = "corrupt"
+                        corrupt_files.append(image_path.name)
                 else:
                     missing_files.append(image_path.name)
             except OSError:
@@ -10340,6 +10351,8 @@ def create_app(
             "deduplicated": max(0, available - len(available_hashes)),
             "missing": len(missing_files),
             "missing_filenames": missing_files[:50],
+            "corrupt": len(corrupt_files),
+            "corrupt_filenames": corrupt_files[:50],
             "label_files": len(label_files),
             "object_items": sum(
                 1 for item in selected if item.get("level") == "object"

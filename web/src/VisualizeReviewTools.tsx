@@ -113,7 +113,8 @@ function ThumbnailList({ run, runId, items, onInspect }: Pick<ReviewProps, "run"
   return <ul className="visualize-review-thumbnails">{items.map(({ index, note }) => {
     const record = run.records[index];
     if (!record) return null;
-    const source = (window.NATIVEAPP_LOCAL_API || "") + "/api/v1/runs/" + encodeURIComponent(runId) + "/images/" + index + "/thumbnail";
+    const imageType = run.unit === "object" ? "crop" : "thumbnail";
+    const source = (window.NATIVEAPP_LOCAL_API || "") + "/api/v1/runs/" + encodeURIComponent(runId) + "/images/" + index + "/" + imageType;
     return <li key={index}><button type="button" onClick={() => onInspect(index, items.map((item) => item.index))}>
       <img src={source} alt="" loading="lazy" /><strong>{record.filename}</strong>
       <small>{record.label} · {record.split}{note && " · " + note}</small>

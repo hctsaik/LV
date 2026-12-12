@@ -217,7 +217,7 @@ export default function LabelQualityWorkspace({
             </button>
             <div className="label-quality-candidate-grid" data-testid="label-quality-candidate-grid">
               {result.candidates.map((item) => <article className="label-quality-candidate" data-testid="label-quality-candidate" key={`${item.index}-${item.own}-${item.suggested}`}>
-                <img src={`/api/v1/runs/${encodeURIComponent(runId)}/images/${item.index}/thumbnail`} alt={item.filename} loading="lazy" />
+                <img src={`${window.NATIVEAPP_LOCAL_API || ""}/api/v1/runs/${encodeURIComponent(runId)}/images/${item.index}/${unit === "object" ? "crop" : "thumbnail"}`} alt={item.filename} loading="lazy" />
                 <div><strong>{item.own} → {item.suggested}</strong><span>{item.filename}</span><small>{t(
                   `Suggested class in ${(item.suggested_frac * 100).toFixed(0)}% of neighbors · current class ${(item.own_frac * 100).toFixed(0)}%`,
                   `建議類別占近鄰 ${(item.suggested_frac * 100).toFixed(0)}% · 目前類別占 ${(item.own_frac * 100).toFixed(0)}%`)}</small></div>

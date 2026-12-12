@@ -177,11 +177,6 @@ export default function FewshotSampleBankWorkspace({ models, connected }: Props)
         setMonitorDirectory(path);
         setMonitorDirectoryIsDefault(false);
       } else {
-        const current = target === "sample" ? sampleFolders : targetFolders;
-        const paths = splitLines(current);
-        if (!paths.includes(path) && paths.length >= 32) {
-          throw new Error("最多可選擇 32 個資料夾。");
-        }
         const update = target === "sample" ? setSampleFolders : setTargetFolders;
         update((value) => [...new Set([...splitLines(value), path])].join("\n"));
       }

@@ -122,11 +122,10 @@ export default function AnomalyBankWorkspace({ active, models, connected, curati
   }, []);
 
   async function chooseClassesFile(file: File) {
-    const invalid = t("Choose a classes.txt file with 1 to 256 names.", "請選擇包含 1 至 256 個類別名稱的 classes.txt。");
+    const invalid = t("Choose a classes.txt file with at least one name.", "請選擇至少包含一個類別名稱的 classes.txt。");
     try {
-      if (file.size > 64 * 1024) throw new Error(invalid);
       const names = splitLines(await file.text());
-      if (!names.length || names.length > 256) throw new Error(invalid);
+      if (!names.length) throw new Error(invalid);
       setClassFile({ name: file.name, names });
       setError("");
     } catch (reason) {
@@ -153,11 +152,6 @@ export default function AnomalyBankWorkspace({ active, models, connected, curati
       } else if (target === "export-model") {
         setModelExportFolder(path);
       } else {
-        const current = target === "training" ? foldersText : targetFoldersText;
-        const paths = splitLines(current);
-        if (!paths.includes(path) && paths.length >= 32) {
-          throw new Error("最多可選擇 32 個資料夾。");
-        }
         const update = target === "training" ? setFoldersText : setTargetFoldersText;
         update((value) => [...new Set([...splitLines(value), path])].join("\n"));
         if (target === "training") setOfferWholeImage(false);

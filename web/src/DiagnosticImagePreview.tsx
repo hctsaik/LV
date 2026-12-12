@@ -1,6 +1,8 @@
 import type { DiagnosticExplanationResult } from "./api";
 import "./diagnosticImagePreview.css";
 
+type DiagnosticImage = Pick<DiagnosticExplanationResult, "grid" | "input_size" | "model_input_png_base64" | "overlay_png_base64" | "overlay_full_strength_png_base64">;
+
 export const defaultDiagnosticOpacity = 0.45;
 
 function png(base64: string) {
@@ -8,7 +10,7 @@ function png(base64: string) {
 }
 
 export default function DiagnosticImagePreview({ result, overlay, opacity, showGrid, alt, caption }: {
-  result: DiagnosticExplanationResult;
+  result: DiagnosticImage;
   overlay?: boolean;
   opacity: number;
   showGrid: boolean;
@@ -48,7 +50,7 @@ async function decodePng(data: string) {
   return image;
 }
 
-export async function exportDiagnosticOverlay(result: DiagnosticExplanationResult, opacity: number, showGrid: boolean) {
+export async function exportDiagnosticOverlay(result: DiagnosticImage, opacity: number, showGrid: boolean) {
   const defaultOpacity = opacity === defaultDiagnosticOpacity;
   const base = await decodePng(defaultOpacity ? result.overlay_png_base64 : result.model_input_png_base64);
   const canvas = document.createElement("canvas");

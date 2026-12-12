@@ -1279,7 +1279,7 @@ export type CurationItem = {
   added_at: string;
 };
 
-export type CurationItemsResponse = { items: CurationItem[]; total: number };
+export type CurationItemsResponse = { items: CurationItem[]; total: number; image_issues?: Record<string, { thumbnail: string | null; original: string | null }> };
 export type CurationModeSnapshotResponse = { snapshot_id: string; cleared: number; total: number };
 export type RunImageDetails = {
   curation_id: string;
@@ -1309,6 +1309,8 @@ export type CurationSubsetPreview = {
   deduplicated: number;
   missing: number;
   missing_filenames: string[];
+  corrupt: number;
+  corrupt_filenames: string[];
   label_files: number;
   object_items: number;
   preview_token: string;
@@ -2693,7 +2695,7 @@ export const api = {
   comparisonImageUrl: (runId: string, side: "a" | "b", index: number, crop = false) =>
     (window.NATIVEAPP_LOCAL_API || "") + "/api/v1/comparisons/" + encodeURIComponent(runId)
       + "/images/" + side + "/" + index + (crop ? "?crop=1" : ""),
-  curationItems: () => request<CurationItemsResponse>("/api/v1/curation/items"),
+  curationItems: (checkImages = false) => request<CurationItemsResponse>(`/api/v1/curation/items${checkImages ? "?check_images=true" : ""}`),
   snapshotAndClearCurationForModeSwitch: () => request<CurationModeSnapshotResponse>("/api/v1/curation/mode-snapshots", { method: "POST" }),
   restoreCurationModeSnapshot: (snapshotId: string) => request<CurationItemsResponse & { restored: number; skipped: number }>(
     "/api/v1/curation/mode-snapshots/" + encodeURIComponent(snapshotId) + "/restore", { method: "POST" }),

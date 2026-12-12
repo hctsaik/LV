@@ -161,6 +161,7 @@ export default function CurationWorkspace({ view = "curation", onCountChange, cu
   const [subsetReport, setSubsetReport] = useState<CurationSubsetExport | null>(null);
   const [rounds, setRounds] = useState<ActiveLearningRound[]>([]);
   const [orphanEventCount, setOrphanEventCount] = useState(0);
+  const [imageIssues, setImageIssues] = useState<Record<string, { thumbnail: string | null; original: string | null }>>({});
   const [handoffs, setHandoffs] = useState<LabelingHandoff[]>([]);
   const [selectedReadbackId, setSelectedReadbackId] = useState("");
   const [readbackAudit, setReadbackAudit] = useState<ReadbackAuditResponse | null>(null);
@@ -180,8 +181,9 @@ export default function CurationWorkspace({ view = "curation", onCountChange, cu
 
   const refresh = useCallback(async () => {
     setError("");
-    const response = await api.curationItems();
+    const response = await api.curationItems(true);
     setItems(response.items);
+    setImageIssues(response.image_issues ?? {});
     onCountChange(response.total);
     return response;
   }, [onCountChange]);
@@ -193,9 +195,10 @@ export default function CurationWorkspace({ view = "curation", onCountChange, cu
     }
     setLoading(true);
     let active = true;
-    api.curationItems().then((response) => {
+    api.curationItems(true).then((response) => {
       if (!active) return;
       setItems(response.items);
+      setImageIssues(response.image_issues ?? {});
       onCountChange(response.total);
     }).catch((reason: unknown) => {
       if (active) setError(reason instanceof Error ? reason.message : "Could not load the curation list.");
@@ -539,6 +542,7 @@ export default function CurationWorkspace({ view = "curation", onCountChange, cu
       {notice && <div className="alert alert-info" role="status">{notice}</div>}
 
       {isCurationView && <>
+      {items.some((item) => imageIssues[item.id]) && <p className="alert alert-warning" role="status">{t("Some source images are missing or unreadable. They will be skipped when exporting the image subset.", "部分來源影像缺檔或無法讀取，匯出影像子集時會略過。")}</p>}
       <section className="curation-controls" aria-label={t("Curation list controls", "策展清單操作")}>
         <label>
           <span>{t("Filter by source", "來源篩選")}</span>
@@ -650,6 +654,7 @@ export default function CurationWorkspace({ view = "curation", onCountChange, cu
             `${subsetPreview.missing} source image(s) are missing or unreadable: ${subsetPreview.missing_filenames.slice(0, 5).join(", ")}${subsetPreview.missing > 5 ? "…" : ""}`,
             `${subsetPreview.missing} 張來源影像遺失或無法讀取：${subsetPreview.missing_filenames.slice(0, 5).join("、")}${subsetPreview.missing > 5 ? "…" : ""}`,
           )}</span> : null}
+          {subsetPreview?.corrupt ? <span role="alert">{t(`${subsetPreview.corrupt} unreadable image(s): `, `${subsetPreview.corrupt} 張影像無法讀取：`)}{subsetPreview.corrupt_filenames.join("、")}</span> : null}
           <span>{t("This is a deliberately selected, non-random subset. Use an independent hold-out set for evaluation.", "這是刻意挑選的非隨機子集；評估請使用獨立的 hold-out 資料。")}</span>
         </div>
         {subsetReport && <SubsetExportIssues report={subsetReport} />}

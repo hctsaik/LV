@@ -310,8 +310,8 @@ def run_image_visualization(
 
     selected_models = list(model_names or ([model_name] if model_name else []))
     selected_models = list(dict.fromkeys(selected_models))
-    if not selected_models or len(selected_models) > 8:
-        raise VisualizationInputError("MODEL_UNAVAILABLE", "Choose between one and eight installed models.")
+    if not selected_models:
+        raise VisualizationInputError("MODEL_UNAVAILABLE", "Choose at least one installed model.")
     if any(not re.fullmatch(r"[A-Za-z0-9_.-]+", name) for name in selected_models):
         raise VisualizationInputError("MODEL_UNAVAILABLE", "A selected model is unavailable.")
 
@@ -379,7 +379,8 @@ def run_image_visualization(
                     if not coverage_has_annotations([str(folder)]):
                         continue
                     rows, _ = discover_detector_images([folder])
-                    names = _detector_class_names([folder], class_names, coverage_discovery=True)
+                    names = (list(class_names) if prefer_class_names and class_names
+                             else _detector_class_names([folder], class_names, coverage_discovery=True))
                     for row in rows:
                         path = Path(row["path"]).resolve()
                         if path in detected_paths:

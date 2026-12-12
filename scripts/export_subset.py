@@ -51,7 +51,7 @@ from label_formats import (  # pure stdlib+PIL,與本模組同可移植性約束
     parse_labelme_boxes,
     voc_xml_for_image,
 )
-from safe_io import safe_open_image, safe_read_text
+from safe_io import is_readable_image, safe_open_image, safe_read_text
 
 # ── constants ────────────────────────────────────────────────────────────────
 LV_VERSION = "0.0.0-dev"  # placeholder until a real release stamp exists
@@ -740,6 +740,10 @@ def _export_yolo(merged, dst, mode, on_exists, class_remap, report,
             manifest_rows.append(man_row)
             continue
 
+        if not is_readable_image(src_img):
+            report.corrupt.append({"sha256": sha, "src": str(src_img), "code": "image-corrupt",
+                                   "reason": "image corrupt/unreadable — skipped"})
+            continue
         final_img = _resolve_target(target_img, on_exists, report, sha)
         if final_img is None:
             continue
