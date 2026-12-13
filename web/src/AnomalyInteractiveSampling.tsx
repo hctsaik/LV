@@ -6,15 +6,15 @@ import "./anomalySampling.css";
 
 const modes = ["novelty", "confusion", "balanced", "pure"] as const;
 
-export default function AnomalyInteractiveSampling({ run, trainingModelId, disabled, onCurationCountChange }: {
+export default function AnomalyInteractiveSampling({ run, trainingModelId, disabled, active, onCurationCountChange }: {
   run: AnomalyRun;
   trainingModelId?: string;
   disabled: boolean;
+  active: boolean;
   onCurationCountChange: (count: number) => void;
 }) {
   const { t } = useUiLanguage();
   const maxK = Math.max(1, Math.min(48, run.n_objects));
-  const [open, setOpen] = useState(false);
   const [similarOpen, setSimilarOpen] = useState(false);
   const [k, setK] = useState(Math.min(12, maxK));
   const [similarK, setSimilarK] = useState(Math.min(12, Math.max(1, maxK - 1)));
@@ -33,7 +33,7 @@ export default function AnomalyInteractiveSampling({ run, trainingModelId, disab
   const { run_id: runId, revision } = run;
 
   useEffect(() => {
-    if (!open) return;
+    if (!active) return;
     const controller = new AbortController();
     setOptions(null);
     setError("");
@@ -43,7 +43,7 @@ export default function AnomalyInteractiveSampling({ run, trainingModelId, disab
       if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : t("Sampling failed.", "無法載入選樣。"));
     });
     return () => controller.abort();
-  }, [open, runId, revision, k, perCluster, t]);
+  }, [active, runId, revision, k, perCluster, t]);
 
   const names = {
     novelty: t("Prioritize novel anomalies", "偏異常（稀有或未見物件優先）"),
@@ -105,9 +105,9 @@ export default function AnomalyInteractiveSampling({ run, trainingModelId, disab
 
   return <section className="anomaly-card" data-testid="anomaly-interactive-sampling">
     <h2 id="anomaly-sampling-title" tabIndex={-1}>{t("Sample scored objects for review", "挑樣送人工標註")}</h2>
-    <details onToggle={(event) => setOpen(event.currentTarget.open)}>
-      <summary>{t("Choose a sampling strategy", "2 × 2 取樣策略")}</summary>
-      {open && <div className="anomaly-sampling-content">
+    <div className="anomaly-sampling-strategy">
+      <h3>{t("Choose a sampling strategy", "2 × 2 取樣策略")}</h3>
+      <div className="anomaly-sampling-content">
         <label>{t("Objects to select", "挑選物件數")} <input type="range" min={1} max={maxK} value={k} disabled={disabled || busy || maxK === 1} onChange={(event) => setK(event.target.valueAsNumber)} /> <output>{k}</output></label>
         <label>{t("Maximum per cluster", "每群上限")} <input type="range" min={1} max={5} value={perCluster} disabled={disabled || busy} onChange={(event) => setPerCluster(event.target.valueAsNumber)} /> <output>{perCluster}</output></label>
         {!options && !error && <p role="status">{t("Ranking scored objects…", "正在排序已評分物件…")}</p>}
@@ -128,8 +128,8 @@ export default function AnomalyInteractiveSampling({ run, trainingModelId, disab
             <button type="button" className="run-button" data-testid="anomaly-sampling-labeling" disabled={disabled || busy || !selected.length} onClick={send}>{t("Send straight to Labeling", "直送 Labeling 覆核")}</button>
           </div>
         </>}
-      </div>}
-    </details>
+      </div>
+    </div>
     <details onToggle={(event) => setSimilarOpen(event.currentTarget.open)}>
       <summary>{t("Find similar objects", "找同款物件")}</summary>
       {similarOpen && <div className="anomaly-sampling-content">

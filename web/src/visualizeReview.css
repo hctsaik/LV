@@ -43,7 +43,7 @@
   color: #263b62;
   padding: 7px 11px;
 }
-.visualize-review-actions button[aria-expanded="true"], .visualize-review-actions button[aria-pressed="true"] {
+.visualize-review-actions button[aria-expanded="true"], .visualize-review-actions button[aria-pressed="true"], .visualize-review-actions button[aria-selected="true"] {
   background: #e7efff;
   border-color: #7594d2;
   color: #17396e;

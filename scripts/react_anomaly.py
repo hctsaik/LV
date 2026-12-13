@@ -561,13 +561,19 @@ def anomaly_score_projection(obj_emb, model_projection: dict | None) -> dict | N
 
 
 def _anomaly_filtered_indices(
-    run: dict, verdict: str | None, class_label: str | None, score_min: float | None, score_max: float | None,
+    run: dict,
+    verdict: str | None,
+    class_label: str | None,
+    score_min: float | None,
+    score_max: float | None,
+    class_labels: list[str] | None = None,
 ) -> list[int]:
     scores, labels, records = run["scores"], run["labels"], run["records"]
     return [
         int(index) for index in run["ranking"]
         if (not verdict or labels[index] == verdict)
         and (not class_label or str(records[index].get("label") or "") == class_label)
+        and (not class_labels or str(records[index].get("label") or "") in class_labels)
         and (score_min is None or scores[index] >= score_min)
         and (score_max is None or scores[index] <= score_max)
     ]
@@ -580,6 +586,7 @@ def anomaly_run_objects(
     limit: int = 60,
     verdict: str | None = None,
     class_label: str | None = None,
+    class_labels: list[str] | None = None,
     score_min: float | None = None,
     score_max: float | None = None,
 ) -> dict:
@@ -587,7 +594,7 @@ def anomaly_run_objects(
     limit = min(200, max(1, int(limit)))
     scores = np.asarray(run["scores"], dtype=float)
     labels = np.asarray(run["labels"], dtype=object)
-    indices = _anomaly_filtered_indices(run, verdict, class_label, score_min, score_max)
+    indices = _anomaly_filtered_indices(run, verdict, class_label, score_min, score_max, class_labels)
     visible = []
     for index in indices[offset:offset + limit]:
         row = run["records"][index]
@@ -613,22 +620,25 @@ def anomaly_run_objects(
 
 
 def anomaly_projection_view(
-    run: dict, *, verdict: str | None, class_label: str | None, score_min: float | None, score_max: float | None,
+    run: dict,
+    *,
+    verdict: str | None,
+    class_label: str | None,
+    score_min: float | None,
+    score_max: float | None,
+    class_labels: list[str] | None = None,
 ) -> dict:
     """Expose bounded coordinates and identities, never source paths or embeddings."""
     projection = run.get("score_projection")
     scores, labels, records = run["scores"], run["labels"], run["records"]
-    indices = _anomaly_filtered_indices(run, verdict, class_label, score_min, score_max)
+    indices = _anomaly_filtered_indices(run, verdict, class_label, score_min, score_max, class_labels)
     points = []
     reference = np.empty((0, 2), dtype=float)
     reference_total = 0
     if projection is not None and len(projection["coords"]) == len(records):
         visible = set(indices)
-        max_points = 5000
-        shown = indices[:max_points]
-        if len(shown) < max_points:
-            dimmed = [int(index) for index in run["ranking"] if index not in visible]
-            shown.extend(dimmed[:max_points - len(shown)])
+        shown = list(indices)
+        shown.extend(int(index) for index in run["ranking"] if index not in visible)
         for index in shown:
             row = records[index]
             x, y = projection["coords"][index]
@@ -640,8 +650,6 @@ def anomaly_projection_view(
             })
         reference = projection["reference"]
         reference_total = len(reference)
-        if reference_total > 2000:
-            reference = reference[np.linspace(0, reference_total - 1, 2000, dtype=int)]
     return {
         "run_id": run["run_id"], "revision": int(run["revision"]),
         "method": projection["method"] if projection is not None and points else None,

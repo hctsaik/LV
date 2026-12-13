@@ -1,4 +1,4 @@
-import { useEffect, useState, type CSSProperties, type FormEvent } from "react";
+import { useEffect, useState, type CSSProperties, type FormEvent, type ReactNode } from "react";
 import {
   api,
   type AnomalyBatch,
@@ -21,6 +21,7 @@ type Props = {
   disabled: boolean;
   onCurationCountChange: (count: number) => void;
   onModelSaved: () => Promise<void>;
+  afterBatch?: ReactNode;
 };
 
 type SelectionSettings = {
@@ -40,21 +41,24 @@ function SelectionControls({ settings, changeSettings, model, run, disabled, mon
   monitoring?: boolean;
 }) {
   const { t } = useUiLanguage();
+  const objectives: Array<{ value: AnomalySelectionObjective; label: string }> = [
+    { value: "novelty", label: t("Find novel anomalies", "抓沒看過的異常") },
+    { value: "uncertain", label: t("Anomaly and class uncertainty", "又異常又難分種類") },
+    { value: "confusion", label: t("Class confusion", "最難分辨是哪一種") },
+    { value: "similar", label: t("Find similar objects", "找同款物件") },
+  ];
   return <>
-    <div className="anomaly-persist-controls">
-      <label>{monitoring ? t("Monitor selection objective", "監看選樣目標") : t("Selection objective", "選樣目標")}
-        <select value={settings.objective} disabled={disabled} onChange={(event) => changeSettings({ ...settings, objective: event.target.value as AnomalySelectionObjective })}>
-          <option value="novelty">{t("Find novel anomalies", "抓沒看過的異常")}</option>
-          <option value="uncertain">{t("Anomaly and class uncertainty", "又異常又難分種類")}</option>
-          <option value="confusion">{t("Class confusion", "最難分辨是哪一種")}</option>
-          <option value="similar">{t("Find similar objects", "找同款物件")}</option>
-        </select>
-      </label>
-      <label>{monitoring ? t("Candidates per monitor scan", "每次監看保留候選數") : t("Keep top candidates", "保留候選數")}
-        <input type="number" min={10} max={500} step={10} value={Number.isFinite(settings.k) ? settings.k : ""}
-          disabled={disabled} onChange={(event) => changeSettings({ ...settings, k: event.target.valueAsNumber })} />
-      </label>
-    </div>
+    <fieldset className="anomaly-selection-objective">
+      <legend>{monitoring ? t("Monitor selection objective", "監看選樣目標") : t("Selection objective", "選樣目標")}</legend>
+      <div role="group" aria-label={monitoring ? t("Monitor selection objective", "監看選樣目標") : t("Selection objective", "選樣目標")}>
+        {objectives.map(({ value, label }) => <button key={value} type="button" aria-pressed={settings.objective === value} disabled={disabled}
+          onClick={() => changeSettings({ ...settings, objective: value })}>{label}</button>)}
+      </div>
+    </fieldset>
+    <label className="anomaly-selection-count">{monitoring ? t("Candidates per monitor scan", "每次監看保留候選數") : t("Keep top candidates", "保留候選數")} · {settings.k}
+      <input type="range" min={10} max={500} step={10} value={Number.isFinite(settings.k) ? settings.k : 100}
+        disabled={disabled} onChange={(event) => changeSettings({ ...settings, k: event.target.valueAsNumber })} />
+    </label>
     {settings.objective === "novelty" && <p>{t("Ranks candidates by anomaly score.", "依純異常分數排序候選。")}</p>}
     {settings.objective === "uncertain" && <p>{t("A resumable scan uses model uncertainty to approximate class ambiguity.", "可續跑的批次掃描會用模型不確定度近似類別難判程度。")}</p>}
     {settings.objective === "similar" && <AnomalyReferencePicker modelId={model?.training_available ? model.model_id : undefined}
@@ -82,7 +86,7 @@ function BatchScoreDistribution({ scores }: { scores: number[] }) {
   </figure>;
 }
 
-export default function AnomalySelectionWorkspace({ model, targets, run, disabled, onCurationCountChange, onModelSaved }: Props) {
+export default function AnomalySelectionWorkspace({ model, targets, run, disabled, onCurationCountChange, onModelSaved, afterBatch }: Props) {
   const { t } = useUiLanguage();
   const [batchSettings, setBatchSettings] = useState(defaultSettings);
   const [monitorSettings, setMonitorSettings] = useState(defaultSettings);
@@ -98,8 +102,7 @@ export default function AnomalySelectionWorkspace({ model, targets, run, disable
   const [progress, setProgress] = useState("");
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
-  const [scoreMin, setScoreMin] = useState("");
-  const [scoreMax, setScoreMax] = useState("");
+  const [scoreRange, setScoreRange] = useState<[number, number] | null>(null);
 
   const sources = {
     target_folders: targets,
@@ -180,8 +183,7 @@ export default function AnomalySelectionWorkspace({ model, targets, run, disable
       const result = await awaitSelection(started.job_id);
       if (!("batch_id" in result)) throw new Error(t("Missing batch result.", "未取得分批掃描結果。"));
       setBatch(result);
-      setScoreMin("");
-      setScoreMax("");
+      setScoreRange(null);
       setBatchLimit(60);
       await onModelSaved();
     });
@@ -223,9 +225,12 @@ export default function AnomalySelectionWorkspace({ model, targets, run, disable
     });
   }
 
-  const candidates = batch?.candidates.filter((item) => batch.objective !== "novelty"
-    || ((scoreMin === "" || item.score >= Number(scoreMin)) && (scoreMax === "" || item.score <= Number(scoreMax)))) ?? [];
   const batchScores = batch?.candidates.map((item) => item.score) ?? [];
+  const scoreMin = batchScores.length ? Math.min(...batchScores) : 0;
+  const scoreMax = batchScores.length ? Math.max(...batchScores) : 0;
+  const selectedScoreRange = scoreRange ?? [scoreMin, scoreMax];
+  const candidates = batch?.candidates.filter((item) => batch.objective !== "novelty"
+    || (item.score >= selectedScoreRange[0] && item.score <= selectedScoreRange[1])) ?? [];
   const monitorDecisions = { good: t("Normal", "正常"), defect: t("Defect", "瑕疵"), skip: t("Skip", "略過") };
 
   return <section className="anomaly-card" data-testid="anomaly-selection-workspace">
@@ -245,12 +250,22 @@ export default function AnomalySelectionWorkspace({ model, targets, run, disable
       {batch.skipped_count > 0 && <p>{batch.skipped_count} {t("unreadable images skipped", "張無法讀取的影像已略過")}</p>}
       <p data-testid="anomaly-batch-filter-count">{t(`Showing ${candidates.length} of ${batch.candidates.length} candidates`, `符合篩選 ${candidates.length}／${batch.candidates.length} 個候選`)}</p>
       {batch.objective === "novelty" && batchScores.length > 0 && <>
-        <div className="anomaly-persist-controls">
-          <label>{t("Minimum anomaly score", "最低異常分數")}<input type="number" step="0.01" value={scoreMin}
-            placeholder={Math.min(...batchScores).toFixed(2)} onChange={(event) => setScoreMin(event.target.value)} /></label>
-          <label>{t("Maximum anomaly score", "最高異常分數")}<input type="number" step="0.01" value={scoreMax}
-            placeholder={Math.max(...batchScores).toFixed(2)} onChange={(event) => setScoreMax(event.target.value)} /></label>
-        </div>
+        {scoreMax > scoreMin && <fieldset className="anomaly-score-range" data-testid="anomaly-batch-score-range">
+          <legend>{t("Filter: anomaly score range [low–high]", "篩選：異常分數範圍［低–高］")}</legend>
+          <output>{selectedScoreRange[0].toFixed(2)}–{selectedScoreRange[1].toFixed(2)}</output>
+          <div className="anomaly-dual-range" role="group" aria-label={t("Anomaly score range", "異常分數範圍")}
+            style={{ "--range-start": `${(selectedScoreRange[0] - scoreMin) / (scoreMax - scoreMin) * 100}%`,
+              "--range-end": `${(selectedScoreRange[1] - scoreMin) / (scoreMax - scoreMin) * 100}%` } as CSSProperties}>
+            <div className="anomaly-dual-range-track" aria-hidden="true" />
+            <input className="anomaly-dual-range-low" type="range" min={scoreMin} max={selectedScoreRange[1]} step="0.01" value={selectedScoreRange[0]}
+              aria-label={t("Minimum anomaly score", "異常分數下限")}
+              onChange={(event) => setScoreRange([event.currentTarget.valueAsNumber, selectedScoreRange[1]])} />
+            <input className="anomaly-dual-range-high" type="range" min={selectedScoreRange[0]} max={scoreMax} step="0.01" value={selectedScoreRange[1]}
+              aria-label={t("Maximum anomaly score", "異常分數上限")}
+              onChange={(event) => setScoreRange([selectedScoreRange[0], event.currentTarget.valueAsNumber])} />
+          </div>
+          <div className="anomaly-dual-range-labels"><span>{scoreMin.toFixed(2)}</span><span>{scoreMax.toFixed(2)}</span></div>
+        </fieldset>}
         {candidates.length > 0 && <BatchScoreDistribution scores={candidates.map((item) => item.score)} />}
       </>}
       {candidates.length > 0 ? <div className="anomaly-persist-controls">
@@ -259,18 +274,19 @@ export default function AnomalySelectionWorkspace({ model, targets, run, disable
         <label>{t("Thumbnail height", "縮圖高度")} · {thumbnailHeight} px<input type="range" min={120} max={400} step={10} value={thumbnailHeight}
           onChange={(event) => setThumbnailHeight(event.target.valueAsNumber)} /></label>
       </div> : <p>{batch.candidates.length ? t("No candidates match the score range.", "此分數區間沒有候選，請放寬篩選範圍。") : t("The batch queue is empty.", "這次掃描沒有找到候選。")}</p>}
-      <button type="button" className="secondary-action" disabled={disabledActions || !candidates.length} onClick={() => void action(async () => {
-        const result = await api.queueAnomalyBatch(batch.batch_id, candidates.map(({ index }) => index));
-        onCurationCountChange(result.total);
-        setNotice(t(`Added ${result.added} original images to Curation.`, `已將 ${result.added} 張原圖加入策展清單。`));
-      })}>{t(`Add ${candidates.length} candidates to Curation`, `將 ${candidates.length} 個候選加入策展`)}</button>
       <div className="anomaly-selection-grid" style={{ "--selection-cols": batchColumns, "--selection-thumb-height": `${thumbnailHeight}px` } as CSSProperties}>
         {candidates.slice(0, batchLimit).map((item) => <article key={item.item_id} className="anomaly-object" data-testid="anomaly-batch-candidate">
         <img className="anomaly-object-preview" loading="lazy" src={api.anomalyBatchPreviewUrl(batch.batch_id, item.index)} alt={item.filename} />
         <div><strong>{item.filename}</strong><p>{item.label} · {item.score.toFixed(3)} · {item.reason}</p></div>
       </article>)}</div>
       {batchLimit < candidates.length && <button type="button" className="secondary-action" onClick={() => setBatchLimit((value) => value + 60)}>{t("More candidates", "載入更多候選")}</button>}
+      <button type="button" className="secondary-action anomaly-batch-add" disabled={disabledActions || !candidates.length} onClick={() => void action(async () => {
+        const result = await api.queueAnomalyBatch(batch.batch_id, candidates.map(({ index }) => index));
+        onCurationCountChange(result.total);
+        setNotice(t(`Added ${result.added} original images to Curation.`, `已將 ${result.added} 張原圖加入策展清單。`));
+      })}>{t(`Add ${candidates.length} candidates to Curation`, `將 ${candidates.length} 個候選加入策展`)}</button>
     </details>}
+    {afterBatch}
     <details onToggle={(event) => setMonitorOpen(event.currentTarget.open)} data-testid="anomaly-monitor">
       <summary>{t("Monitor new images", "監看新影像")}</summary>
       <SelectionControls settings={monitorSettings} changeSettings={setMonitorSettings} model={model} run={run} disabled={disabledActions} monitoring />

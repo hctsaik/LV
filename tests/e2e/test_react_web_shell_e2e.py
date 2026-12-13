@@ -620,9 +620,8 @@ def test_lv_web_01_ic_01_ic_02_real_model(tmp_path: Path, monkeypatch: pytest.Mo
 
             page.get_by_test_id("open-label-quality").click()
             expect(page.get_by_test_id("label-quality-workspace")).to_be_visible()
-            expect(page.get_by_label("Label quality K")).to_have_value("10")
-            page.get_by_test_id("label-quality-calculate").click()
-            expect(page.get_by_test_id("label-quality-summary")).to_contain_text("K=10", timeout=30_000)
+            expect(page.get_by_test_id("label-quality-confusion-matrix")).to_be_visible(timeout=30_000)
+            expect(page.get_by_test_id("label-quality-summary")).to_contain_text("dinov2_vits14")
             assert label_quality_payloads, "React UI did not request label-quality results"
             label_quality = label_quality_payloads[-1]
             assert label_quality["run_id"] == real_run_id
@@ -1073,8 +1072,7 @@ def test_lv_web_01_cs_01_visible_class_similarity_evidence(
             assert restarted_worker.pid != os.getpid()
             page.goto(restarted_url, wait_until="networkidle")
             page.get_by_test_id("open-curation").click()
-            expect(page.get_by_test_id("curation-item")).to_have_count(4)
-            expect(page.get_by_test_id("curation-item").first).to_contain_text("類別相似度")
+            expect(page.get_by_test_id("curation-item")).to_have_count(0)
             browser.close()
     finally:
         if restarted_worker is not None:
@@ -2347,8 +2345,6 @@ def test_lv_web_01_view_01_selected_gallery_navigation_and_yolo_overlay(
             first_point.click()
             expect(thumbs).to_have_count(1)
             expect(thumbs.first).to_have_attribute("data-index", "0")
-            expect(image_name).to_have_count(0)
-            thumbs.first.click()
             expect(image_name).to_have_text("01.png")
             first_point.click()
             expect(image_name).to_have_text("01.png")
@@ -2356,20 +2352,17 @@ def test_lv_web_01_view_01_selected_gallery_navigation_and_yolo_overlay(
             expect(page.get_by_test_id("selection-gallery")).to_be_visible()
             expect(thumbs).to_have_count(1)
             expect(thumbs.first).to_have_attribute("data-index", "1")
-            expect(image_name).to_have_count(0)
-            thumbs.first.click()
             expect(image_name).to_have_text("02.png")
             second_point.click(modifiers=["Shift"])
-            expect(thumbs).to_have_count(1)
-            expect(image_name).to_have_text("02.png")
+            expect(thumbs).to_have_count(0)
+            expect(image_name).to_have_count(0)
+            second_point.click()
             first_point.click(modifiers=["Shift"])
             expect(thumbs).to_have_count(2)
-            expect(image_name).to_have_count(0)
-            page.locator('[data-testid="selection-thumbnail"][data-index="0"]').click()
             expect(image_name).to_have_text("01.png")
             first_point.click(modifiers=["Shift"])
             expect(thumbs).to_have_count(1)
-            expect(image_name).to_have_count(0)
+            expect(image_name).to_have_text("02.png")
             first_point.click(modifiers=["Shift"])
             page.get_by_label("Sort selected images").select_option("filename")
             expect(thumbs).to_have_count(2)
@@ -3898,10 +3891,10 @@ def test_lv_web_03_ref_01_visible_candidate_pool_reference_and_curation_journey(
     }
 
 
-def test_lv_web_01_cart_01_visible_curation_exports_and_new_pid_readback(
+def test_lv_web_01_cart_01_visible_curation_exports_and_new_pid_clear(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
-    """Visible React preserves selection/cart semantics through run and worker restarts."""
+    """Visible React preserves cart semantics in-session and clears after worker restart."""
     if not (ROOT / "web" / "dist" / "index.html").is_file():
         pytest.skip("build the web workspace with npm run build before running this E2E")
 
@@ -3948,7 +3941,6 @@ def test_lv_web_01_cart_01_visible_curation_exports_and_new_pid_readback(
 
         page.get_by_test_id("open-curation").click()
         expect(page.get_by_test_id("curation-empty")).to_be_visible()
-        expect(page.get_by_test_id("curation-export-csv")).to_be_disabled()
         page.get_by_role("button", name="Visualize", exact=True).click()
         points = page.get_by_test_id("embedding-point")
         points.first.scroll_into_view_if_needed()
@@ -3976,28 +3968,30 @@ def test_lv_web_01_cart_01_visible_curation_exports_and_new_pid_readback(
         page.get_by_test_id("open-curation").click()
         expect(page.get_by_test_id("curation-item")).to_have_count(2)
         expect(page.get_by_test_id("open-curation")).to_contain_text("2")
-        page.get_by_label("Reason for visible curation items").fill("checked in the visible React review")
-        page.get_by_role("button", name="Apply reason").click()
+        page.get_by_role("tab", name=re.compile("Export list")).click()
+        export_list = page.get_by_test_id("visualize-export-list-panel")
+        expect(export_list.locator(".visualize-export-item")).to_have_count(2)
+        export_list.get_by_text("Add a reason to this group", exact=True).click()
+        export_list.get_by_label("Reason for visible curation items").fill("checked in the visible React review")
+        export_list.get_by_role("button", name="Apply to visible items").click()
+        expect(export_list.locator(".visualize-export-notice")).to_contain_text("Added the reason to 2 item(s).")
         expect(page.locator(".curation-item-reason")).to_have_count(2)
         expect(page.locator(".curation-item-reason").first).to_have_text("checked in the visible React review")
 
-        expect(page.get_by_test_id("curation-labeling-preview")).to_contain_text("2 sendable · 2 new · 0 already handled")
-        page.get_by_test_id("curation-send-labeling").click()
-        expect(page.locator(".alert-info")).to_contain_text("Saved 2 image(s) to the local Labeling inbox")
-        expect(page.get_by_test_id("curation-labeling-preview")).to_contain_text("0 sendable · 0 new · 2 already handled")
-        expect(page.get_by_test_id("curation-send-labeling")).to_be_disabled()
+        expect(export_list.locator(".visualize-export-handoff-status")).to_contain_text("Sendable 2")
+        export_list.get_by_role("button", name="Send (2) to Labeling").click()
+        expect(export_list.locator(".visualize-export-notice")).to_contain_text("Saved 2 image(s) to the local Labeling inbox")
+        expect(export_list.locator(".visualize-export-handoff-status")).to_contain_text("Sendable 0")
         page.get_by_label("Interface language").select_option("zh-Hant")
-        send_panel = page.get_by_test_id("curation-labeling-handoff")
-        preview = send_panel.get_by_test_id("curation-labeling-preview")
+        preview = export_list.locator(".visualize-export-handoff-status")
         expect(page.get_by_test_id("curation-item").first).to_contain_text("手動選取")
+        expect(export_list.locator(".visualize-export-item").first).to_contain_text("手選")
+        export_list.get_by_label("仍包含已送標／已標的樣本").check()
+        expect(preview).to_contain_text("可送標 2 張 · 已處理 2 張")
+        export_list.get_by_role("button", name="送 2 張影像到 Labeling").click()
+        expect(export_list.locator(".visualize-export-notice")).to_contain_text("已將 2 張影像送到本機 Labeling 收件匣")
+        page.get_by_test_id("open-labeling-feedback").click()
         expect(page.get_by_test_id("active-learning-round").first).to_contain_text("已送出 2 筆")
-        expect(send_panel).to_contain_text("清單內有 2 筆")
-        expect(preview).to_contain_text("預設會略過 2 張已處理影像")
-        send_panel.get_by_label("納入已處理的樣本").check()
-        expect(preview).to_contain_text("可送標 2 張 · 新增 0 張 · 已處理 2 張")
-        expect(preview).to_contain_text("來源影像 2 張（不重複）")
-        send_panel.get_by_role("button", name="送 2 張影像到 Labeling").click()
-        expect(page.locator(".alert-info")).to_contain_text("已將 2 張影像送到本機 Labeling 收件匣")
         page.get_by_label("介面語言").select_option("en")
 
         rounds = page.request.get(base_url + "/api/v1/rounds").json()["rounds"]
@@ -4056,6 +4050,7 @@ def test_lv_web_01_cart_01_visible_curation_exports_and_new_pid_readback(
         assert "Fixture Annotator" in audit_csv
         assert page.request.get(base_url + "/api/v1/readback/audit").json()["summary"]["n_images"] == 2
 
+        page.get_by_test_id("open-curation").click()
         subset_dir = tmp_path / "curation-yolo-subset"
         page.get_by_label("Subset destination folder").fill(str(subset_dir))
         page.get_by_test_id("curation-subset-preview-button").click()
@@ -4068,8 +4063,11 @@ def test_lv_web_01_cart_01_visible_curation_exports_and_new_pid_readback(
         assert (subset_dir / "lineage.json").is_file()
         assert len(list((subset_dir / "images").rglob("*.png"))) == 2
 
+        page.get_by_role("button", name="Visualize", exact=True).click()
+        page.get_by_role("tab", name=re.compile("Export list")).click()
+        export_list = page.get_by_test_id("visualize-export-list-panel")
         with page.expect_download() as csv_download:
-            page.get_by_test_id("curation-export-csv").click()
+            export_list.get_by_role("button", name="Export CSV").click()
         with Path(csv_download.value.path()).open(encoding="utf-8-sig", newline="") as handle:
             csv_rows = list(csv.DictReader(handle))
         assert len(csv_rows) == 2
@@ -4077,15 +4075,8 @@ def test_lv_web_01_cart_01_visible_curation_exports_and_new_pid_readback(
         assert all(row["reason"] == "checked in the visible React review" for row in csv_rows)
         assert all(len(row["sha256"]) == 64 for row in csv_rows)
 
-        with page.expect_download() as json_download:
-            page.get_by_test_id("curation-export-json").click()
-        json_items = json.loads(Path(json_download.value.path()).read_text(encoding="utf-8"))
-        assert len(json_items) == 2
-        assert all(Path(item["path"]).is_file() for item in json_items)
-        assert all(item["reason"] == "checked in the visible React review" for item in json_items)
-
         with page.expect_download() as zip_download:
-            page.get_by_test_id("curation-export-zip").click()
+            export_list.get_by_role("button", name="Export ZIP").click()
         with zipfile.ZipFile(zip_download.value.path()) as archive:
             assert "manifest.csv" in archive.namelist()
             assert len([name for name in archive.namelist() if name.startswith("images/")]) == 2
@@ -4097,8 +4088,8 @@ def test_lv_web_01_cart_01_visible_curation_exports_and_new_pid_readback(
         assert worker.pid != first_pid
         page.goto(restarted_url, wait_until="networkidle")
         page.get_by_test_id("open-curation").click()
-        expect(page.get_by_test_id("curation-item")).to_have_count(2)
-        expect(page.locator(".curation-item-reason").first).to_have_text("checked in the visible React review")
+        expect(page.get_by_test_id("curation-item")).to_have_count(0)
+        page.get_by_test_id("open-labeling-feedback").click()
         expect(page.get_by_test_id("active-learning-round")).to_have_count(2)
         assert len(page.request.get(restarted_url + "/api/v1/rounds").json()["rounds"]) == 2
         expect(page.get_by_test_id("labeling-readback-audit")).to_contain_text("2 corrected image(s)")
@@ -4117,7 +4108,7 @@ def test_lv_web_01_cart_01_visible_curation_exports_and_new_pid_readback(
             for point in page.get_by_test_id("embedding-point").all()
         ]
         assert sum("reviewed-label" in label for label in reviewed_points) == 2
-        page.get_by_test_id("open-curation").click()
+        page.get_by_test_id("open-labeling-feedback").click()
         expect(page.get_by_test_id("active-learning-round")).to_have_count(2)
         insufficient_round_id = rounds[1]["round_id"]
         page.get_by_test_id(f"active-learning-probe-{insufficient_round_id}").click()
@@ -4211,13 +4202,12 @@ def test_lv_web_10_send_readback_cross_repo_react_browser_journey(
             expect(lv_page.get_by_test_id("selection-count")).to_have_text("1 selected")
             lv_page.get_by_test_id("add-selection-to-curation").click()
             expect(lv_page.locator(".alert-info")).to_contain_text("Added 1 item(s) to curation")
-            lv_page.get_by_test_id("open-curation").click()
-            expect(lv_page.get_by_test_id("curation-item")).to_have_count(1)
-            expect(lv_page.get_by_test_id("curation-labeling-preview")).to_contain_text(
-                "1 sendable · 1 new · 0 already handled"
-            )
-            lv_page.get_by_test_id("curation-send-labeling").click()
-            expect(lv_page.locator(".alert-info")).to_contain_text(
+            lv_page.get_by_role("tab", name=re.compile("Export list")).click()
+            export_list = lv_page.get_by_test_id("visualize-export-list-panel")
+            expect(export_list.locator(".visualize-export-item")).to_have_count(1)
+            expect(export_list.locator(".visualize-export-handoff-status")).to_contain_text("Sendable 1")
+            export_list.get_by_role("button", name="Send (1) to Labeling").click()
+            expect(export_list.locator(".visualize-export-notice")).to_contain_text(
                 "Saved 1 image(s) to the local Labeling inbox"
             )
         else:
@@ -4958,7 +4948,6 @@ def test_lv_web_01_od_02_object_flow_through_visible_react_ui(
             page.get_by_label("Filter by class").select_option(label="stain")
             expect(page.get_by_test_id("embedding-point")).to_have_count(2)
             page.get_by_test_id("embedding-point").nth(0).click()
-            page.get_by_test_id("selection-thumbnail").click()
             expect(page.get_by_role("heading", name="Selected object")).to_be_visible()
             expect(page.get_by_test_id("selected-image-name")).to_have_text("02.png")
             expect(page.get_by_test_id("selected-object-index")).to_have_text("2")
@@ -4966,6 +4955,19 @@ def test_lv_web_01_od_02_object_flow_through_visible_react_ui(
             expect(page.get_by_role("button", name="Object crop", exact=True)).to_have_attribute("aria-pressed", "true")
             expect(page.get_by_test_id("selected-image")).to_have_attribute("src", re.compile(r"/images/2/crop$"))
             expect(page.get_by_test_id("selected-object-bbox")).to_have_count(0)
+            expect(page.get_by_test_id("selection-thumbnail").first).to_have_accessible_name("Open 02.png · Object 2")
+            page.get_by_test_id("find-selection-similar").click()
+            similar = page.get_by_test_id("similar-panel")
+            expect(similar.get_by_test_id("similar-result").first.locator("img")).to_have_attribute(
+                "src", re.compile(r"/images/\d+/crop$"),
+            )
+            similar.get_by_role("button", name="Close similar search", exact=True).click()
+            preview = page.get_by_role("button", name="Open full-size image")
+            preview.click()
+            enlarged_crop = page.get_by_role("dialog", name="02.png")
+            expect(enlarged_crop.get_by_role("img", name="02.png")).to_have_attribute("src", re.compile(r"/images/2/crop$"))
+            page.keyboard.press("Escape")
+            expect(enlarged_crop).not_to_be_visible()
             page.get_by_role("button", name="Original image", exact=True).click()
             expect(page.get_by_test_id("selected-image")).to_have_attribute("src", re.compile(r"/images/2/overlay$"))
             expect(page.get_by_test_id("selected-object-bbox")).to_be_visible()
@@ -7438,7 +7440,7 @@ def test_lv_web_06_bank_01_real_dinov2_normal_bank_build(
                 and payload.get("result", {}).get("summary", {}).get("has_head") is False
                 for payload in job_payloads
             )
-            page.get_by_test_id("anomaly-label-semantic").select_option("defect")
+            page.get_by_test_id("anomaly-label-semantic").locator('input[value="defect"]').check()
             page.get_by_test_id("anomaly-build").click()
             expect(page.get_by_test_id("anomaly-model-status")).to_contain_text("能分辨瑕疵種類", timeout=300000)
             assert any(
@@ -8287,7 +8289,7 @@ def test_anomaly_class_file_and_whole_image_recovery(tmp_path: Path, monkeypatch
             expect(page.get_by_test_id("anomaly-resolution")).to_have_count(0)
             page.get_by_test_id("anomaly-score-mode").select_option("patch")
             expect(page.get_by_test_id("anomaly-resolution")).to_have_value("224")
-            page.get_by_test_id("anomaly-label-semantic").select_option("defect")
+            page.get_by_test_id("anomaly-label-semantic").locator('input[value="defect"]').check()
             expect(page.get_by_label("分類頭最小樣本數")).to_be_hidden()
             class_source = page.get_by_test_id("anomaly-class-source")
             expect(class_source.locator("input[type=file]")).to_be_hidden()
@@ -8737,7 +8739,7 @@ def test_lv_web_10_prelabel_01_visible_preview_safe_export_and_no_head_message(
 
             # A defect head enables M11 preview and safe export.
             page.get_by_test_id("anomaly-step-build").click()
-            page.get_by_test_id("anomaly-label-semantic").select_option("defect")
+            page.get_by_test_id("anomaly-label-semantic").locator('input[value="defect"]').check()
             page.get_by_test_id("anomaly-build").click()
             expect(page.get_by_test_id("anomaly-model-status")).to_contain_text("能分辨瑕疵種類")
             page.get_by_test_id("anomaly-step-apply").click()

@@ -2882,7 +2882,8 @@ def _anomaly_render_scatter(result: dict, *, context: str) -> None:
         _tb1.caption("💡 在散點上拖曳框選/套索離群點 → 下方可加購物車或標正常/瑕疵。")
         _clear_slot = _tb2.empty()
         ev = st.plotly_chart(fig, key=_skey, on_select="rerun",
-                             selection_mode=("box", "lasso"))
+                             selection_mode=("box", "lasso"),
+                             config={"scrollZoom": True})
         if ev and getattr(ev, "selection", None):
             sel_idx = selection_points_to_indices(ev.selection.get("points", []))
             sel_idx = [i for i in sel_idx if _passes[i]]
@@ -5751,6 +5752,7 @@ def _visualize_embeddings_ui() -> None:
                 event = st.plotly_chart(
                     fig, use_container_width=True, key=scatter_key,
                     on_select="rerun", selection_mode=("points", "box", "lasso"),
+                    config={"scrollZoom": True},
                 )
                 sel_points: list[dict] = []
                 if event is not None:
@@ -5841,7 +5843,8 @@ def _visualize_embeddings_ui() -> None:
                                 _bfig, use_container_width=True,
                                 key=f"viz_block2d_{_ckey}_{_bk}",
                                 on_select="rerun",
-                                selection_mode=("points", "box", "lasso"))
+                                selection_mode=("points", "box", "lasso"),
+                                config={"scrollZoom": True})
                             _bpts = []
                             if _bev is not None:
                                 _so = _bev.get("selection") if hasattr(_bev, "get") else None
@@ -6267,7 +6270,8 @@ def _render_compare_by_class() -> None:
                           updatemenus=_legend_toggle_buttons())
         ev = st.plotly_chart(
             fig, use_container_width=True, key=f"cmpc2d_{_sel_tok}_{_cn}_{_obj_filter_tag()}",
-            on_select="rerun", selection_mode=("points", "box", "lasso"))
+            on_select="rerun", selection_mode=("points", "box", "lasso"),
+            config={"scrollZoom": True})
         if ev is not None:
             _so = ev.get("selection") if hasattr(ev, "get") else None
             if _so:
@@ -6320,7 +6324,8 @@ def _render_compare_by_class() -> None:
                 _bev = st.plotly_chart(
                     _bfig, use_container_width=True,
                     key=f"cmpc_block2d_{_ck}_{_bk}_{_cn}",
-                    on_select="rerun", selection_mode=("points", "box", "lasso"))
+                    on_select="rerun", selection_mode=("points", "box", "lasso"),
+                    config={"scrollZoom": True})
                 if _bev is not None:
                     _bso = _bev.get("selection") if hasattr(_bev, "get") else None
                     if _bso:
@@ -7332,7 +7337,8 @@ def _render_coverage_view(records: list[dict], emb: np.ndarray, model: str) -> N
             event = st.plotly_chart(
                 fig, use_container_width=True,
                 key=f"cov_emb_scatter_{_cov_cn}_{_obj_filter_tag()}",
-                on_select="rerun", selection_mode=("points", "box", "lasso"))
+                on_select="rerun", selection_mode=("points", "box", "lasso"),
+                config={"scrollZoom": True})
             sel_pts: list[dict] = []
             if event is not None:
                 so = event.get("selection") if hasattr(event, "get") else None
@@ -7963,7 +7969,8 @@ def _render_objcov_view(records: list[dict], model: str) -> None:
             ev = st.plotly_chart(
                 fig, use_container_width=True,
                 key=f"objcov2d_{_otok}_{_ocn}_{_obj_filter_tag()}",
-                on_select="rerun", selection_mode=("points", "box", "lasso"))
+                on_select="rerun", selection_mode=("points", "box", "lasso"),
+                config={"scrollZoom": True})
             if ev is not None:
                 _so = ev.get("selection") if hasattr(ev, "get") else None
                 if _so:
@@ -10365,7 +10372,8 @@ def _groupdiff_ui() -> None:
             fig.update_layout(height=380, margin=dict(l=10, r=10, t=24, b=10),
                               xaxis_title=f"PC1（{pc['evr'][0]:.0%}）",
                               yaxis_title=f"PC2（{pc['evr'][1]:.0%}）")
-            st.plotly_chart(fig, use_container_width=True, key="gpd_pca")
+            st.plotly_chart(fig, use_container_width=True, key="gpd_pca",
+                            config={"scrollZoom": True})
             st.caption("軸為**非監督** PCA（不吃 Good/Bad 標籤，避免人工推開兩群的假分離）。"
                        "兩群在這裡也分開＝額外旁證；分不開＝局部差異要更保守解讀。"
                        "要框選看縮圖／整體漂移分數 → Compare Distributions（整張影像模式）。")
@@ -10610,7 +10618,8 @@ def _wmap_render_wafer(i: int, w: dict, sig: dict) -> None:
                       for d in group]))
         fig.update_layout(height=260, margin=dict(l=10, r=10, t=10, b=10),
                           yaxis=dict(autorange="reversed"), showlegend=False)
-        st.plotly_chart(fig, use_container_width=True, key=f"wmap_chart_{i}")
+        st.plotly_chart(fig, use_container_width=True, key=f"wmap_chart_{i}",
+                        config={"scrollZoom": True})
         if sig["verdict"] == "none":
             extra = ("——" + "、".join(sig["reasons"])) if sig["reasons"] else ""
             st.markdown(f"**看不出模式**{extra}")

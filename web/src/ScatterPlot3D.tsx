@@ -12,7 +12,7 @@ import { coverageCandidateColor, coverageCandidateLabel, unknownCoverageClassCol
 const Plot = createPlotlyComponent(Plotly);
 const labelColors = ["#4976d0", "#e08144", "#38a27c", "#9a6cc3", "#c95567", "#718096"];
 const standardEye = { x: 1.25, y: 1.25, z: 1.25 };
-const visualizeEye = { x: 1.42, y: 1.42, z: 1.42 };
+const visualizeEye = { x: 1.85, y: 1.85, z: 1.85 };
 
 function colorMap(points: EmbeddingPoint[], palette: string[]) {
   const labels = [...new Set(points.map((point) => point.label))].sort();
@@ -26,7 +26,9 @@ function objectDescription(point: EmbeddingPoint) {
 export default function ScatterPlot3D({
   points,
   selectedIndices,
+  inspectedIndex,
   onToggleSelection,
+  onPointerSelect,
   candidatePoints = [],
   selectedCandidateIndices = [],
   onToggleCandidateSelection,
@@ -41,7 +43,9 @@ export default function ScatterPlot3D({
 }: {
   points: EmbeddingPoint[];
   selectedIndices: number[];
+  inspectedIndex?: number | null;
   onToggleSelection: (index: number) => void;
+  onPointerSelect?: (index: number, additive: boolean) => void;
   candidatePoints?: CoverageCandidatePoint[];
   selectedCandidateIndices?: number[];
   onToggleCandidateSelection?: (index: number) => void;
@@ -59,7 +63,7 @@ export default function ScatterPlot3D({
   const { plot, setPlot, camera, onRelayout } = usePlotCamera(viewKey, defaultEye);
   const colors = coveragePresentation?.colors ?? visualizeClassColors ?? colorMap(points, labelColors);
   const numericColor = colorValues !== undefined && colorValues.length === points.length;
-  const chartHeight = coveragePresentation?.height ?? 440;
+  const chartHeight = coveragePresentation?.height ?? (visualizeClassColors ? 550 : 440);
   const selected = new Set(selectedIndices);
   const selectedCandidates = new Set(selectedCandidateIndices);
   const selectedCandidatePositions = selectedCandidateIndices
@@ -141,14 +145,17 @@ export default function ScatterPlot3D({
       showlegend: false,
     });
   }
-  if (visualizeClassColors && selectedIndices.length) {
-    const highlighted = points.filter((point) => selected.has(point.index));
+  const highlighted = visualizeClassColors && (selected.size || inspectedIndex != null)
+    ? points.filter((point) => selected.has(point.index) || point.index === inspectedIndex)
+    : [];
+  if (highlighted.length) {
     data.push({
       type: "scatter3d",
       mode: "markers",
       x: highlighted.map((point) => point.x),
       y: highlighted.map((point) => point.y),
       z: highlighted.map((point) => point.z),
+      customdata: highlighted.map((point) => [point.index]),
       marker: { symbol: "circle-open", size: 12, color: "#222222" },
       hoverinfo: "skip",
       showlegend: false,
@@ -179,9 +186,9 @@ export default function ScatterPlot3D({
     scene: {
       dragmode: "orbit",
       camera,
-      xaxis: { title: { text: axisTitles[0] }, backgroundcolor: "#ffffff", gridcolor: "#e5eaf1" },
-      yaxis: { title: { text: axisTitles[1] }, backgroundcolor: "#ffffff", gridcolor: "#e5eaf1" },
-      zaxis: { title: { text: axisTitles[2] }, backgroundcolor: "#ffffff", gridcolor: "#e5eaf1" },
+      xaxis: { title: { text: axisTitles[0] }, backgroundcolor: "#ffffff", gridcolor: "#e5eaf1", ...(visualizeClassColors ? { nticks: 4 } : {}) },
+      yaxis: { title: { text: axisTitles[1] }, backgroundcolor: "#ffffff", gridcolor: "#e5eaf1", ...(visualizeClassColors ? { nticks: 5 } : {}) },
+      zaxis: { title: { text: axisTitles[2] }, backgroundcolor: "#ffffff", gridcolor: "#e5eaf1", ...(visualizeClassColors ? { nticks: 5 } : {}) },
       bgcolor: "#ffffff",
       ...(visualizeClassColors ? {
         annotations: clusterCenters.map((center) => ({
@@ -210,7 +217,8 @@ export default function ScatterPlot3D({
     const custom = point?.customdata;
     if (!Array.isArray(custom)) return;
     const index = Number(custom[0]);
-    if (point.curveNumber === 1) onToggleCandidateSelection?.(index);
+    if (candidatePoints.length && point.curveNumber === 1) onToggleCandidateSelection?.(index);
+    else if (onPointerSelect) onPointerSelect(index, event.event?.shiftKey ?? false);
     else onToggleSelection(index);
   }
 
@@ -225,7 +233,7 @@ export default function ScatterPlot3D({
         style={{ width: "100%", height: chartHeight }}
         onInitialized={(_, graph) => setPlot(graph)}
         onRelayout={onRelayout}
-        onClick={selectPoint}
+        onClick={visualizeClassColors || coveragePresentation ? undefined : selectPoint}
       />
       <ChartPointControls points={points} selectedIndices={selectedIndices} onToggleSelection={onToggleSelection} testIdPrefix={testIdPrefix}
         candidatePoints={candidatePoints} selectedCandidateIndices={selectedCandidateIndices} onToggleCandidateSelection={onToggleCandidateSelection} />

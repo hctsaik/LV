@@ -61,7 +61,7 @@ def test_step_two_batch_keeps_checkpoint_and_monitor_restores_without_init(tmp_p
 
             open_anomaly(base_url)
             page.get_by_test_id("anomaly-train-folders").fill(str(target))
-            page.get_by_test_id("anomaly-object-source").select_option("whole_image")
+            page.get_by_test_id("anomaly-object-source").locator('input[value="whole_image"]').check()
             page.get_by_test_id("anomaly-build").click()
             expect(page.get_by_test_id("anomaly-model-status")).to_be_visible(timeout=20_000)
             page.get_by_test_id("anomaly-step-apply").click()

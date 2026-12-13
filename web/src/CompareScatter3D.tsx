@@ -1,6 +1,6 @@
 import createPlotlyComponent from "react-plotly.js/factory";
 import Plotly from "plotly.js-dist-min";
-import type { Data, Layout, PlotMouseEvent } from "plotly.js";
+import type { Data, Layout } from "plotly.js";
 import type { ComparisonBlockCenter, ComparisonPoint } from "./api";
 import type { ComparisonGroups } from "./CompareDistributions";
 import PlotCameraControls, { usePlotCamera } from "./PlotCameraControls";
@@ -77,14 +77,6 @@ export default function CompareScatter3D({
     },
   };
 
-  function selectPoint(event: Readonly<PlotMouseEvent>) {
-    const custom = event.points?.[0]?.customdata;
-    if (Array.isArray(custom)) {
-      const found = points.find((point) => point.group === custom[0] && point.index === Number(custom[1]));
-      if (found) onSelect(found);
-    }
-  }
-
   return (
     <div className="plot-frame plot-frame-3d" data-testid="comparison-plot-3d">
       <PlotCameraControls plot={plot} defaultEye={defaultEye} axisTitles={axisTitles} />
@@ -96,7 +88,6 @@ export default function CompareScatter3D({
         style={{ width: "100%", height: "440px" }}
         onInitialized={(_, graph) => setPlot(graph)}
         onRelayout={onRelayout}
-        onClick={selectPoint}
       />
       <ChartPointList entries={points.map((point) => ({
         key: `${point.group}:${point.index}`, filename: point.filename,

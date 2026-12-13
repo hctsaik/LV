@@ -12,6 +12,7 @@ export default function EvaluationWorkspace() {
   const [confThresh, setConfThresh] = useState(0);
   const [classAware, setClassAware] = useState(true);
   const [result, setResult] = useState<DetectionEvaluation | null>(null);
+  const [resultSignature, setResultSignature] = useState("");
   const [rounds, setRounds] = useState<ActiveLearningRound[]>([]);
   const [selectedRoundId, setSelectedRoundId] = useState("");
   const [busy, setBusy] = useState(false);
@@ -20,6 +21,16 @@ export default function EvaluationWorkspace() {
   const [notice, setNotice] = useState("");
   const [roundLoadError, setRoundLoadError] = useState("");
   const [attachedRoundId, setAttachedRoundId] = useState("");
+
+  const configSignature = JSON.stringify({
+    folders,
+    prediction: predictionFile ? [predictionFile.name, predictionFile.size, predictionFile.lastModified] : null,
+    consensus: consensusFile ? [consensusFile.name, consensusFile.size, consensusFile.lastModified] : null,
+    iouThresh,
+    confThresh,
+    classAware,
+  });
+  const resultIsStale = Boolean(result && !result.demo && resultSignature !== configSignature);
 
   useEffect(() => {
     let active = true;
@@ -37,8 +48,6 @@ export default function EvaluationWorkspace() {
   function addFolder(path: string) {
     const normalized = path.trim();
     if (!normalized) return;
-    setResult(null);
-    setAttachedRoundId("");
     setFolders((current) => current.includes(normalized) ? current : [...current, normalized]);
     setFolderDraft("");
   }
@@ -58,6 +67,7 @@ export default function EvaluationWorkspace() {
   }
 
   async function runEvaluation() {
+    const evaluatedConfigSignature = configSignature;
     setError("");
     setNotice("");
     if (!folders.length) {
@@ -69,8 +79,6 @@ export default function EvaluationWorkspace() {
       return;
     }
     setBusy(true);
-    setResult(null);
-    setAttachedRoundId("");
     try {
       const evaluated = await api.evaluateDetections({
         folders,
@@ -82,6 +90,8 @@ export default function EvaluationWorkspace() {
         classAware,
       });
       setResult(evaluated);
+      setResultSignature(evaluatedConfigSignature);
+      setAttachedRoundId("");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "The detection evaluation failed.");
     } finally {
@@ -93,10 +103,10 @@ export default function EvaluationWorkspace() {
     setError("");
     setNotice("");
     setBusy(true);
-    setResult(null);
-    setAttachedRoundId("");
     try {
       setResult(await api.demoDetectionEvaluation());
+      setResultSignature("");
+      setAttachedRoundId("");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "The sample evaluation failed.");
     } finally {
@@ -170,7 +180,7 @@ export default function EvaluationWorkspace() {
               <li key={path} title={api.folderTitle(path)}>
                 <span className="folder-chip-dot" />
                 <span className="folder-chip-name" title={api.folderTitle(path)}>{api.folderName(path)}</span>
-                <button type="button" aria-label={t(`Remove ${api.folderTitle(path)}`, `移除 ${api.folderTitle(path)}`)} onClick={() => { setResult(null); setFolders((current) => current.filter((item) => item !== path)); }}>×</button>
+                <button type="button" aria-label={t(`Remove ${api.folderTitle(path)}`, `移除 ${api.folderTitle(path)}`)} onClick={() => setFolders((current) => current.filter((item) => item !== path))}>×</button>
               </li>
             ))}
           </ul>
@@ -185,7 +195,7 @@ export default function EvaluationWorkspace() {
             data-testid="evaluation-predictions-file"
             type="file"
             accept=".csv,text/csv"
-            onChange={(event) => { setResult(null); setPredictionFile(event.target.files?.[0] || null); }}
+            onChange={(event) => setPredictionFile(event.target.files?.[0] || null)}
           />
           <p className="field-note">欄位：filename,class,cx,cy,w,h[,score]；座標使用 0 到 1 的正規化 YOLO 格式。</p>
           <label className="field-label" htmlFor="evaluation-consensus-file">共識子集 consensus_set.csv（可選）</label>
@@ -195,7 +205,7 @@ export default function EvaluationWorkspace() {
             data-testid="evaluation-consensus-file"
             type="file"
             accept=".csv,text/csv"
-            onChange={(event) => { setResult(null); setConsensusFile(event.target.files?.[0] || null); }}
+            onChange={(event) => setConsensusFile(event.target.files?.[0] || null)}
           />
           <p className="field-note">支援影像層級或框層級共識；灰帶 GT 會獨立計數，不會算成漏抓。</p>
         </div>
@@ -205,13 +215,13 @@ export default function EvaluationWorkspace() {
           <label className="evaluation-slider-label" htmlFor="evaluation-iou-threshold">
             <span>IoU 門檻</span><output>{iouThresh.toFixed(2)}</output>
           </label>
-          <input id="evaluation-iou-threshold" aria-label="IoU threshold" type="range" min="0.1" max="0.9" step="0.05" value={iouThresh} onChange={(event) => { setResult(null); setIouThresh(Number(event.target.value)); }} />
+          <input id="evaluation-iou-threshold" aria-label="IoU threshold" type="range" min="0.1" max="0.9" step="0.05" value={iouThresh} onChange={(event) => setIouThresh(Number(event.target.value))} />
           <label className="evaluation-slider-label" htmlFor="evaluation-confidence-threshold">
             <span>信心門檻</span><output>{confThresh.toFixed(2)}</output>
           </label>
-          <input id="evaluation-confidence-threshold" aria-label="Confidence threshold" type="range" min="0" max="1" step="0.05" value={confThresh} onChange={(event) => { setResult(null); setConfThresh(Number(event.target.value)); }} />
+          <input id="evaluation-confidence-threshold" aria-label="Confidence threshold" type="range" min="0" max="1" step="0.05" value={confThresh} onChange={(event) => setConfThresh(Number(event.target.value))} />
           <label className="evaluation-checkbox">
-            <input type="checkbox" aria-label="Class-aware matching" checked={classAware} onChange={(event) => { setResult(null); setClassAware(event.target.checked); }} />
+            <input type="checkbox" aria-label="Class-aware matching" checked={classAware} onChange={(event) => setClassAware(event.target.checked)} />
             <span>類別需相符（class-aware）</span>
           </label>
           <button className="run-button" type="button" data-testid="run-detection-evaluation" disabled={busy} onClick={() => void runEvaluation()}>
@@ -224,6 +234,7 @@ export default function EvaluationWorkspace() {
       {notice && <div className="evaluation-notice" role="status">{notice}</div>}
 
       {result && <section className="evaluation-results" aria-label="Evaluation results" data-testid="evaluation-results">
+        {resultIsStale && <div className="evaluation-notice" role="status" data-testid="evaluation-stale-result">設定已變更；以下仍是上次評估結果。重新評估後才會套用目前條件。</div>}
         <div className="evaluation-result-heading">
           <div>
             <div className="eyebrow">{t("RESULTS", "評估結果")}</div>
@@ -255,10 +266,12 @@ export default function EvaluationWorkspace() {
           </div>
           {result.demo ? (
             <p role="status" data-testid="sample-evaluation-not-attachable">範例結果不能加入正式回合。</p>
-          ) : roundLoadError ? (
-            <p role="alert">無法載入回合：{roundLoadError}</p>
           ) : existingEvaluationRound || attachedRoundId ? (
             <p role="status" data-testid="evaluation-round-attached">此評估已加入回合 {attachedRoundId || existingEvaluationRound?.round_id}。</p>
+          ) : resultIsStale ? (
+            <p role="status">請先重新評估，再將結果加入回合。</p>
+          ) : roundLoadError ? (
+            <p role="alert">無法載入回合：{roundLoadError}</p>
           ) : rounds.length === 0 ? (
             <p role="status">目前沒有可加入的回合。請先在 Curation 送出標註批次建立回合。</p>
           ) : (

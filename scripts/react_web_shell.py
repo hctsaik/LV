@@ -11,6 +11,7 @@ import math
 import mimetypes
 import os
 import re
+import sqlite3
 import tempfile
 import threading
 import uuid
@@ -47,6 +48,7 @@ from _utils import (
 from interaction import (
     crop_bbox,
     draw_yolo_boxes,
+    discover_yolo_objects,
     find_duplicate_pairs_embedding,
     find_duplicate_pairs_phash,
     nearest_labels,
@@ -60,6 +62,12 @@ from interaction import (
 from curation_store import CurationStore, CurationStoreError, curation_item_id
 from react_visualize_setup import VisualizeSetup, VisualizeSetupStore
 from fp_case_store import FalsePositiveCaseStore, public_case, utc_now as fp_case_utc_now
+from cleanlab_review_store import (
+    CleanLabReviewStore,
+    CleanLabStoreConflict,
+    cleanlab_database_path,
+    review_identity,
+)
 from fp_external_models import ExternalModelRegistry, MAX_MODEL_BYTES
 from fp_external_runtime import Runtime as ExternalOnnxRuntime, compare_reference as compare_external_reference
 import react_detector_attribution as detector_attribution
@@ -149,6 +157,7 @@ from react_visualize import (
     JobCancelled, VisualizationInputError, legacy_object_crop_jpeg, legacy_object_crop_name, run_image_visualization,
 )
 from safe_io import safe_open_image
+from visualize_embeddings import discover_detector_images
 
 API_VERSION = "1"
 logger = logging.getLogger("lv.react_web")
@@ -174,16 +183,16 @@ class ComparisonObjectPolicy(BaseModel):
 
 
 class CreateVisualizationJob(BaseModel):
-    folders: list[str] = Field(min_length=1, max_length=32)
-    folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
+    folders: list[str] = Field(min_length=1)
+    folder_grant_ids: list[str | None] = Field(default_factory=list)
     mode: Literal["classifier", "detector"] = "classifier"
     unit: Literal["image", "object"] = "image"
-    class_names: list[str] = Field(default_factory=list, max_length=256)
+    class_names: list[str] = Field(default_factory=list)
     prefer_class_names: bool = False
     object_policy: ComparisonObjectPolicy | None = None
     model_id: str | None = Field(default=None, min_length=1, max_length=128)
     method: str = "pca"
-    model_ids: list[str] = Field(default_factory=list, max_length=8)
+    model_ids: list[str] = Field(default_factory=list)
     methods: list[str] = Field(default_factory=list, max_length=5)
     umap_reference: bool = False
     umap_rebuild: bool = False
@@ -232,9 +241,9 @@ class VisualizeReviewHandoff(VisualizePredictionMining):
 
 
 class CreateObjectPolicyAutotuneJob(BaseModel):
-    folders: list[str] = Field(min_length=1, max_length=32)
-    folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
-    class_names: list[str] = Field(default_factory=list, max_length=256)
+    folders: list[str] = Field(min_length=1)
+    folder_grant_ids: list[str | None] = Field(default_factory=list)
+    class_names: list[str] = Field(default_factory=list)
     prefer_class_names: bool = False
     model_id: str = Field(min_length=1, max_length=128)
 
@@ -244,9 +253,9 @@ class SaveObjectPolicyProfileRequest(BaseModel):
 
 
 class ObjectPolicyProfileMatchRequest(BaseModel):
-    folders: list[str] = Field(min_length=1, max_length=32)
-    folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
-    class_names: list[str] = Field(default_factory=list, max_length=256)
+    folders: list[str] = Field(min_length=1)
+    folder_grant_ids: list[str | None] = Field(default_factory=list)
+    class_names: list[str] = Field(default_factory=list)
     prefer_class_names: bool = False
 
 
@@ -259,6 +268,16 @@ class CreateClassSimilarityJob(BaseModel):
 class CreateLabelQualityRequest(BaseModel):
     model_id: str = Field(min_length=1, max_length=128)
     k: int = Field(default=10, ge=1, le=20)
+
+
+class CleanLabReviewSaveRequest(BaseModel):
+    model_id: str = Field(min_length=1, max_length=128)
+    snapshot_id: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+    expected_revision: int = Field(ge=0)
+    operation_id: str = Field(min_length=1, max_length=128)
+    decision: Literal["accept_suggestion", "keep_original", "relabel", "defer"]
+    suggested_label: str = Field(min_length=1, max_length=256)
+    label: str | None = Field(default=None, max_length=256)
 
 
 class ClassSimilarityEvaluationTemplateRequest(BaseModel):
@@ -673,7 +692,7 @@ class CreateAnomalyModelJobRequest(BaseModel):
     n_min: int = Field(default=8, ge=2, le=10000)
     object_source: Literal["yolo", "whole_image"] = "yolo"
     class_names: list[str] = Field(default_factory=list, max_length=256)
-    confirmed: dict[str, Literal["good", "bad"]] = Field(default_factory=dict, max_length=10000)
+    confirmed: dict[str, Literal["good", "bad"]] = Field(default_factory=dict)
     training_model_id: str | None = Field(default=None, pattern=r"^am_[0-9a-f]{16}$")
 
 
@@ -739,12 +758,20 @@ class CreateAnomalyScoreJobRequest(BaseModel):
     folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
     contamination: float = Field(default=0.05, ge=0.0, le=1.0, allow_inf_nan=False)
     class_names: list[str] = Field(default_factory=list, max_length=256)
+    previous_run_id: str | None = None
+    confirmed: dict[str, Literal["good", "bad", ""]] = Field(default_factory=dict)
 
 
 class ReapplyAnomalyRunRequest(BaseModel):
     expected_revision: int = Field(ge=1)
     contamination: float = Field(default=0.05, ge=0.0, le=1.0, allow_inf_nan=False)
-    confirmed: dict[str, Literal["good", "bad", ""]] = Field(default_factory=dict, max_length=10000)
+    confirmed: dict[str, Literal["good", "bad", ""]] = Field(default_factory=dict)
+
+
+class AnomalyCostDraftRequest(BaseModel):
+    expected_revision: int = Field(ge=1)
+    cost_ratio: int = Field(default=50, ge=1, le=1000)
+    confirmed: dict[str, Literal["good", "bad", ""]] = Field(default_factory=dict)
 
 
 class AnomalyMethodRunRequest(BaseModel):
@@ -752,6 +779,7 @@ class AnomalyMethodRunRequest(BaseModel):
     expected_revision: int = Field(ge=1)
     group_by_folder: bool = False
     metadata_field: str | None = Field(default=None, min_length=1, max_length=256)
+    confirmed: dict[str, Literal["good", "bad", ""]] = Field(default_factory=dict)
 
 
 class AnomalyMethodMetadataRequest(BaseModel):
@@ -899,27 +927,27 @@ class ExportFalsePositiveTrainingRequest(BaseModel):
 
 
 class CreateComparisonJob(BaseModel):
-    folders_a: list[str] = Field(min_length=1, max_length=32)
-    folder_grant_ids_a: list[str | None] = Field(default_factory=list, max_length=32)
-    folders_b: list[str] = Field(min_length=1, max_length=32)
-    folder_grant_ids_b: list[str | None] = Field(default_factory=list, max_length=32)
+    folders_a: list[str] = Field(min_length=1)
+    folder_grant_ids_a: list[str | None] = Field(default_factory=list)
+    folders_b: list[str] = Field(min_length=1)
+    folder_grant_ids_b: list[str | None] = Field(default_factory=list)
     model_id: str = Field(min_length=1, max_length=128)
     unit: Literal["whole", "object"] = "object"
-    class_names: list[str] = Field(default_factory=list, max_length=256)
+    class_names: list[str] = Field(default_factory=list)
     object_policy: ComparisonObjectPolicy | None = None
     tune_only: bool = False
 
 
 class CreateCoverageJob(BaseModel):
-    folders: list[str] = Field(min_length=1, max_length=32)
-    folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
+    folders: list[str] = Field(min_length=1)
+    folder_grant_ids: list[str | None] = Field(default_factory=list)
     model_id: str = Field(min_length=1, max_length=128)
     unit: Literal["image", "object", "auto"] = "image"
     method: Literal["pca", "tsne", "umap", "lda", "sumap"] = "sumap"
     dimension: Literal[2, 3] = 2
     k: int = Field(default=10, ge=1, le=1000)
     object_policy: ComparisonObjectPolicy | None = None
-    class_names: list[str] = Field(default_factory=list, max_length=256)
+    class_names: list[str] = Field(default_factory=list)
 
 
 class CreateCoverageDemoJob(BaseModel):
@@ -971,8 +999,8 @@ class CoverageCompletenessRequest(BaseModel):
 
 
 class CoverageCompletenessCandidateRequest(BaseModel):
-    folders: list[str] = Field(min_length=1, max_length=32)
-    folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
+    folders: list[str] = Field(min_length=1)
+    folder_grant_ids: list[str | None] = Field(default_factory=list)
     axis_x: Literal["label", "split", "brightness", "contrast", "sharpness", "aspect"] = "label"
     axis_y: Literal["label", "split", "brightness", "contrast", "sharpness", "aspect"] = "brightness"
     bins: int = Field(default=3, ge=2, le=8)
@@ -996,9 +1024,9 @@ class CoverageRootCauseRequest(CoverageObjectViewRequest):
 
 
 class CreateCoverageCandidateJob(BaseModel):
-    folders: list[str] = Field(min_length=1, max_length=32)
-    folder_grant_ids: list[str | None] = Field(default_factory=list, max_length=32)
-    class_names: list[str] = Field(default_factory=list, max_length=256)
+    folders: list[str] = Field(min_length=1)
+    folder_grant_ids: list[str | None] = Field(default_factory=list)
+    class_names: list[str] = Field(default_factory=list)
 
 
 class CoverageCandidateViewRequest(BaseModel):
@@ -1074,13 +1102,13 @@ class KMeansBlocksRequest(BaseModel):
 class SimilarSearchRequest(BaseModel):
     model_id: str = Field(min_length=1, max_length=128)
     query_index: int = Field(ge=0)
-    k: int = Field(default=9, ge=1, le=10000)
+    k: int = Field(default=9, ge=1)
 
 
 class TextSearchRequest(BaseModel):
     model_id: str = Field(min_length=1, max_length=128)
     query: str = Field(min_length=1, max_length=512)
-    k: int = Field(default=9, ge=1, le=10000)
+    k: int = Field(default=9, ge=1)
 
 
 class DuplicateScanRequest(BaseModel):
@@ -1105,13 +1133,17 @@ class AddCurationRequest(BaseModel):
     reason: str = Field(default="", max_length=2000)
 
 
+class RunCurationStatusRequest(BaseModel):
+    indices: list[int] = Field(min_length=1, max_length=240)
+
+
 class AddCoverageMainCurationRequest(AddCurationRequest):
     source: Literal["sparse"] = "sparse"
 
 
 class AddAnomalyCurationRequest(BaseModel):
     expected_revision: int = Field(ge=1)
-    indices: Annotated[list[int], Field(min_length=1, max_length=10000)] | Literal["all_bad"]
+    indices: Annotated[list[int], Field(min_length=1)] | Literal["all_bad"]
 
 
 class SetCurationReasonRequest(BaseModel):
@@ -1461,6 +1493,7 @@ def create_app(
                 manager.close()
 
     app = FastAPI(title="VisualLatent Local API", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app.state.worker_instance_id = uuid.uuid4().hex
     app.state.jobs = {}
     app.state.object_policy_jobs = {}
     app.state.class_similarity_jobs = {}
@@ -1470,6 +1503,9 @@ def create_app(
     app.state.diagnostic_heads = {}
     app.state.raw_embeddings = {}
     app.state.ranking_scores = {}
+    app.state.label_quality_results = {}
+    app.state.label_quality_full_candidates = {}
+    app.state.cleanlab_review_store = None
     app.state.visualize_calibration_lock = threading.Lock()
     visualize_setup = VisualizeSetupStore()
     app.state.visualize_health_radii = {}
@@ -1502,6 +1538,7 @@ def create_app(
     app.state.fewshot_monitor_workspaces = {}
     app.state.fewshot_lock = threading.RLock()
     app.state.anomaly_runs = {}
+    app.state.anomaly_review_marks = {}
     app.state.anomaly_method_slots = {}
     app.state.anomaly_method_metadata = None
     app.state.current_anomaly_run_id = None
@@ -1510,6 +1547,11 @@ def create_app(
     app.state.anomaly_model_builder = anomaly_model_builder
     app.state.anomaly_scorer = anomaly_scorer
     app.state.curation_store = CurationStore()
+    # Streamlit keeps this cart only for the current session. The event log is
+    # durable for exports during this worker lifetime, but must not be replayed
+    # when a new worker starts.
+    app.state.curation_store.clear()
+    app.state.curation_mode_snapshots = {}
     app.state.fp_case_store = FalsePositiveCaseStore()
     app.state.reference_dataset_registry = ReferenceDatasetRegistry(app.state.fp_case_store)
     app.include_router(reference_dataset_router(app.state.reference_dataset_registry))
@@ -1571,12 +1613,17 @@ def create_app(
         except Exception:  # a broken model directory must not leak a traceback
             models_available = 0
             model_catalog_ready = False
-        return {
+        result = {
             "ok": True,
             "api_version": API_VERSION,
+            "worker_instance_id": app.state.worker_instance_id,
             "model_catalog_ready": model_catalog_ready,
             "models_available": models_available,
         }
+        release_commit = os.environ.get("LV_RELEASE_COMMIT", "").strip()
+        if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", release_commit):
+            result["release_commit"] = release_commit
+        return result
 
     @app.get("/api/v1/visualize/setup")
     def get_visualize_setup() -> dict:
@@ -3940,9 +3987,12 @@ def create_app(
         try:
             workspace = resolve_fewshot_monitor_location(request)
             if not (workspace["path"] / "profile.yaml").exists():
-                return {"monitor": None}
+                return {"monitor": None, "workspace_dir": str(workspace["path"])}
             profile = load_scoped_fewshot_monitor_profile(workspace)
-            return {"monitor": register_fewshot_monitor(workspace, profile["k"])}
+            return {
+                "monitor": register_fewshot_monitor(workspace, profile["k"]),
+                "workspace_dir": str(workspace["path"]),
+            }
         except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, yaml.YAMLError) as exc:
             raise HTTPException(status_code=422, detail="無法讀回監看設定，請確認工作區、樣本集及目標資料夾相符") from exc
 
@@ -4198,6 +4248,8 @@ def create_app(
                 # old run summaries stay readable without pinning model arrays.
                 app.state.raw_embeddings.clear()
                 app.state.ranking_scores.clear()
+                app.state.label_quality_results.clear()
+                app.state.label_quality_full_candidates.clear()
                 app.state.visualize_health_radii.clear()
                 app.state.block_cache.clear()
                 app.state.diagnostic_heads.clear()
@@ -4453,12 +4505,18 @@ def create_app(
             "policy": ComparisonObjectPolicy.model_validate(profile["policy"]).model_dump(),
         }
 
+    def object_policy_images(folders: list[Path], object_eval) -> list[Path]:
+        records, unrecognized = discover_detector_images(folders)
+        images = [record["path"] for record in records]
+        images.extend(image for folder in unrecognized for image in object_eval.list_images(folder))
+        return list(dict.fromkeys(images))
+
     @app.post("/api/v1/object-policy/profile-match")
     def get_object_policy_profile_match(request: ObjectPolicyProfileMatchRequest) -> dict:
         import object_eval as oe
 
         folders = [Path(folder) for folder in _resolve_request_folders(request)]
-        images = [image for folder in folders for image in oe.list_images(folder)]
+        images = object_policy_images(folders, oe)
         if not images:
             raise HTTPException(
                 status_code=422,
@@ -4483,7 +4541,7 @@ def create_app(
             import object_eval as oe
 
             folders = [Path(folder) for folder in job.request.folders]
-            images = [image for folder in folders for image in oe.list_images(folder)]
+            images = object_policy_images(folders, oe)
             if not images:
                 with app.state.lock:
                     job.state, job.phase, job.message = "failed", "failed", "找不到可用的圖片"
@@ -4745,6 +4803,10 @@ def create_app(
                 raise HTTPException(status_code=404, detail="找不到瑕疵偵測建模工作")
             return _anomaly_job_view(job)
 
+    def anomaly_record_identity(record: dict) -> tuple:
+        bbox = record.get("bbox")
+        return (str(record.get("image_path")), record.get("obj_index"), tuple(bbox) if bbox is not None else ())
+
     def execute_anomaly_score_job(job: _AnomalyScoreJob, bundle: dict) -> None:
         try:
             with app.state.lock:
@@ -4762,7 +4824,7 @@ def create_app(
             if scorer is None:
                 from react_anomaly import score_targets
                 scorer = score_targets
-            request_data = job.request.model_dump(exclude={"folder_grant_ids"})
+            request_data = job.request.model_dump(exclude={"folder_grant_ids", "previous_run_id", "confirmed"})
             run = scorer(request_data, bundle, progress=update_progress)
             if not run.get("records"):
                 raise ValueError("找不到符合模型物件來源的目標影像或標註")
@@ -4772,7 +4834,23 @@ def create_app(
             run["target_folders"] = list(job.request.target_folders)
             run["labels"] = np.asarray(run["labels"], dtype=object)
             run["revision"] = 1
-            from react_anomaly import anomaly_run_view, anomaly_score_projection
+            from react_anomaly import anomaly_run_view, anomaly_score_projection, reclassify_anomaly_run
+            with app.state.lock:
+                previous = app.state.anomaly_runs.get(job.request.previous_run_id or "")
+                target_key = tuple(sorted(run["target_folders"]))
+                by_record = dict(app.state.anomaly_review_marks.get(target_key, {}))
+                if previous and sorted(previous.get("target_folders", [])) == list(target_key):
+                    marks = dict(previous.get("confirmed") or {})
+                    for index, verdict in job.request.confirmed.items():
+                        if verdict:
+                            marks[index] = verdict
+                        else:
+                            marks.pop(index, None)
+                    by_record = {anomaly_record_identity(record): marks[str(index)] for index, record in enumerate(previous["records"]) if str(index) in marks}
+                mapped = {str(index): by_record[anomaly_record_identity(record)] for index, record in enumerate(run["records"]) if anomaly_record_identity(record) in by_record}
+                if mapped:
+                    reclassify_anomaly_run(run, expected_revision=1, confirmed=mapped, contamination=job.request.contamination)
+                app.state.anomaly_review_marks[target_key] = by_record
             run["score_projection"] = anomaly_score_projection(run.get("obj_emb"), bundle.get("projection"))
             view = anomaly_run_view(run)
             with app.state.lock:
@@ -4867,6 +4945,7 @@ def create_app(
         limit: int = 60,
         verdict: Literal["good", "bad"] | None = None,
         class_label: str | None = None,
+        class_labels: list[str] = Query(default=[]),
         score_min: float | None = None,
         score_max: float | None = None,
     ) -> dict:
@@ -4878,7 +4957,7 @@ def create_app(
                 raise HTTPException(status_code=404, detail="找不到目前 worker 的瑕疵偵測結果")
             return anomaly_run_objects(
                 run, offset=offset, limit=limit, verdict=verdict,
-                class_label=class_label, score_min=score_min, score_max=score_max,
+                class_label=class_label, class_labels=class_labels, score_min=score_min, score_max=score_max,
             )
 
     def anomaly_chart_run(run_id: str, expected_revision: int) -> dict:
@@ -4907,7 +4986,8 @@ def create_app(
     @app.get("/api/v1/anomaly/runs/{run_id}/projection")
     def get_anomaly_run_projection(
         run_id: str, expected_revision: int, verdict: Literal["good", "bad"] | None = None,
-        class_label: str | None = None, score_min: float | None = None, score_max: float | None = None,
+        class_label: str | None = None, class_labels: list[str] = Query(default=[]),
+        score_min: float | None = None, score_max: float | None = None,
     ) -> dict:
         from react_anomaly import anomaly_projection_view
 
@@ -4915,7 +4995,8 @@ def create_app(
         with app.state.lock:
             run = anomaly_chart_run(run_id, expected_revision)
             return anomaly_projection_view(
-                run, verdict=verdict, class_label=class_label, score_min=score_min, score_max=score_max,
+                run, verdict=verdict, class_label=class_label, class_labels=class_labels,
+                score_min=score_min, score_max=score_max,
             )
 
     @app.get("/api/v1/anomaly/runs/{run_id}/review-seeds")
@@ -4936,6 +5017,41 @@ def create_app(
             snapshot = {key: run[key] for key in ("run_id", "revision", "scores", "threshold")}
             snapshot["confirmed"] = dict(run.get("confirmed") or {})
         return anomaly_cost_curve_view(snapshot, cost_ratio)
+
+    @app.post("/api/v1/anomaly/runs/{run_id}/cost-curve")
+    def get_anomaly_draft_cost_curve(run_id: str, request: AnomalyCostDraftRequest) -> dict:
+        from react_anomaly import anomaly_cost_curve_view
+        with app.state.lock:
+            run = anomaly_chart_run(run_id, request.expected_revision)
+            marks = dict(run.get("confirmed") or {})
+            for index, verdict in request.confirmed.items():
+                if not index.isdecimal() or int(index) >= len(run["scores"]):
+                    raise HTTPException(status_code=422, detail="人工標記的物件索引無效")
+                if verdict:
+                    marks[index] = verdict
+                else:
+                    marks.pop(index, None)
+            snapshot = {key: run[key] for key in ("run_id", "revision", "scores", "threshold")}
+            snapshot["confirmed"] = marks
+        return anomaly_cost_curve_view(snapshot, request.cost_ratio)
+
+    @app.put("/api/v1/anomaly/runs/{run_id}/review-draft")
+    def preserve_anomaly_review_draft(run_id: str, request: AnomalyCostDraftRequest) -> dict:
+        with app.state.lock:
+            run = anomaly_chart_run(run_id, request.expected_revision)
+            marks = dict(run.get("confirmed") or {})
+            for index, verdict in request.confirmed.items():
+                if not index.isdecimal() or int(index) >= len(run["records"]):
+                    raise HTTPException(status_code=422, detail="人工標記的物件索引無效")
+                if verdict:
+                    marks[index] = verdict
+                else:
+                    marks.pop(index, None)
+            app.state.anomaly_review_marks[tuple(sorted(run["target_folders"]))] = {
+                anomaly_record_identity(record): marks[str(index)]
+                for index, record in enumerate(run["records"]) if str(index) in marks
+            }
+        return {"saved": len(marks)}
 
     def anomaly_method_slots() -> dict:
         return {
@@ -5008,6 +5124,14 @@ def create_app(
             a, b = slots["A"], slots["B"]
             # Keep the revision's verdicts and confirmations together without copying feature arrays.
             paired_input = {key: run[key] for key in ("model_id", "score_mode", "threshold", "records", "labels", "target_folders", "confirmed")}
+            paired_input["confirmed"] = dict(run.get("confirmed") or {})
+            for index, verdict in request.confirmed.items():
+                if not index.isdecimal() or int(index) >= len(run["records"]):
+                    raise HTTPException(status_code=422, detail="人工標記的物件索引無效")
+                if verdict:
+                    paired_input["confirmed"][index] = verdict
+                else:
+                    paired_input["confirmed"].pop(index, None)
             metadata = app.state.anomaly_method_metadata
             if request.metadata_field and (not metadata or metadata["targets"] != set(run["target_folders"])
                     or request.metadata_field not in metadata["summary"]["fields"]):
@@ -5712,18 +5836,23 @@ def create_app(
                     confirmed=request.confirmed,
                     contamination=request.contamination,
                 )
+                app.state.anomaly_review_marks[tuple(sorted(run["target_folders"]))] = {
+                    anomaly_record_identity(record): run["confirmed"][str(index)]
+                    for index, record in enumerate(run["records"]) if str(index) in run["confirmed"]
+                }
             except ValueError as exc:
                 status = 409 if "已更新" in str(exc) else 422
                 raise HTTPException(status_code=status, detail=str(exc)) from exc
             return anomaly_run_view(run)
 
+    @app.post("/api/v1/anomaly/models/{run_id}/training/curation/items", status_code=201)
     @app.post("/api/v1/anomaly/runs/{run_id}/curation/items", status_code=201)
     def add_anomaly_candidates_to_curation(
         run_id: str,
         request: AddAnomalyCurationRequest,
     ) -> dict:
         with app.state.lock:
-            run = app.state.anomaly_runs.get(run_id)
+            run = anomaly_training_run(run_id) if run_id.startswith("am_") else app.state.anomaly_runs.get(run_id)
             if run is None:
                 raise HTTPException(status_code=404, detail="找不到目前 worker 的瑕疵偵測結果")
             if request.expected_revision != int(run["revision"]):
@@ -5743,13 +5872,6 @@ def create_app(
                     "message": "選取的異常候選不屬於目前這次評分結果。",
                     "request_id": uuid.uuid4().hex,
                 })
-            if any(labels[index] != "bad" for index in indices):
-                raise HTTPException(status_code=422, detail={
-                    "code": "ANOMALY_CANDIDATE_NOT_BAD",
-                    "message": "只能將目前判為異常候選的物件加入策展清單；請重新整理分數清單。",
-                    "request_id": uuid.uuid4().hex,
-                })
-
             entries = []
             for index in dict.fromkeys(indices):
                 record = records[index]
@@ -5864,9 +5986,8 @@ def create_app(
             anomaly_chart_run(run_id, request.expected_revision)
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
-    @app.get("/api/v1/anomaly/runs/{run_id}/objects/{index}/heatmap.png")
-    def get_anomaly_object_heatmap(run_id: str, index: int) -> Response:
-        run, _record, crop = anomaly_object_crop(run_id, index)
+    def anomaly_heatmap_evidence(run_id: str, index: int):
+        run, record, crop = anomaly_object_crop(run_id, index)
         if run["score_mode"] != "patch" or run.get("bank") is None:
             raise HTTPException(status_code=409, detail="物件分數模式沒有 patch 熱圖")
         try:
@@ -5880,10 +6001,41 @@ def create_app(
         except Exception as exc:
             logger.exception("LV anomaly heatmap failed (run=%s, index=%s)", run_id, index)
             raise HTTPException(status_code=500, detail="無法產生物件熱圖；請檢查本機模型權重與 worker 記錄") from exc
+        metadata = {"kind": "anomaly", "source_id": Path(record["image_path"]).name,
+                    "model_id": str(meta["model"]), "grid": list(np.asarray(patch_scores).shape),
+                    "raw_min": float(np.min(patch_scores)), "raw_max": float(np.max(patch_scores)),
+                    "raw_sum": float(np.sum(patch_scores)), "warning": "相對 Normal Bank 的局部異常分數"}
+        return heatmap, metadata
+
+    @app.get("/api/v1/anomaly/runs/{run_id}/objects/{index}/heatmap.png")
+    def get_anomaly_object_heatmap(run_id: str, index: int) -> Response:
+        heatmap, _metadata = anomaly_heatmap_evidence(run_id, index)
         heatmap.thumbnail((768, 768))
         output = BytesIO()
         heatmap.save(output, format="PNG", optimize=True)
         return Response(content=output.getvalue(), media_type="image/png", headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/v1/anomaly/runs/{run_id}/objects/{index}/heatmap.json")
+    def get_anomaly_object_heatmap_metadata(run_id: str, index: int) -> Response:
+        _heatmap, metadata = anomaly_heatmap_evidence(run_id, index)
+        return JSONResponse(metadata, headers={"Content-Disposition": "attachment; filename=anomaly_heatmap.json"})
+
+    @app.get("/api/v1/anomaly/predictions/{artifact_id}/export.zip")
+    def export_anomaly_patch_predictions(artifact_id: str) -> Response:
+        from react_anomaly import anomaly_prediction_directory
+        from zipfile import ZIP_DEFLATED, ZipFile
+        try:
+            folder = anomaly_prediction_directory(artifact_id)
+            if not folder.is_dir():
+                raise ValueError("missing")
+            output = BytesIO()
+            with ZipFile(output, "w", ZIP_DEFLATED) as archive:
+                for path in sorted(folder.rglob("*.txt")):
+                    if path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(folder.resolve()):
+                        archive.write(path, path.relative_to(folder).as_posix())
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=404, detail="找不到預標資料夾") from exc
+        return Response(content=output.getvalue(), media_type="application/zip", headers={"Content-Disposition": "attachment; filename=anomaly_yolo_predictions.zip"})
 
     @app.get("/api/v1/anomaly/models")
     def list_anomaly_models() -> dict:
@@ -6058,12 +6210,12 @@ def create_app(
             if job.request.model_id not in set(catalog()):
                 raise VisualizationInputError("MODEL_UNAVAILABLE", "The selected model is not installed.")
 
-            def update_progress(done: int, total: int) -> None:
+            def update_progress(unit: str, done: int, total: int) -> None:
                 with app.state.lock:
                     job.phase = "embedding"
                     job.done = done
                     job.total = total
-                    job.message = f"Extracting embeddings ({done}/{total})"
+                    job.message = f"Extracting {unit} embeddings ({done}/{total})"
 
             def embed_coverage(unit: str) -> dict:
                 return run_image_visualization(
@@ -6079,75 +6231,156 @@ def create_app(
                     model_loader=loader,
                     object_model_loader=object_loader,
                     include_raw_embeddings=True,
-                    progress=update_progress,
+                    progress=lambda done, total: update_progress(unit, done, total),
                     cancelled=job.cancel_event.is_set,
                 )
 
+            has_detection_annotations = coverage_has_annotations(job.request.folders)
+            object_unit_available = has_detection_annotations
             unit = job.request.unit
             fallback_warnings: list[str] = []
             if unit == "auto":
-                unit = "object" if coverage_has_annotations(job.request.folders) else "image"
-            try:
-                result = embed_coverage(unit)
-            except VisualizationInputError as exc:
-                if job.request.unit != "auto" or unit != "object" or exc.code not in {"NO_OBJECTS", "INVALID_DETECTOR_DATASET"}:
-                    raise
-                unit = "image"
-                result = embed_coverage(unit)
-                fallback_warnings.append("找不到可用的偵測框。已切回整張影像。")
+                unit = "object" if has_detection_annotations else "image"
+            unit_results: dict[str, dict] = {}
+            if unit == "object":
+                # Streamlit always keeps the image-level embedding run in session state,
+                # then lazily builds object embeddings when object coverage is shown.
+                # Keep both successful units under this analysis so switching between
+                # the attribute grid and object map does not repeat the image analysis.
+                unit_results["image"] = embed_coverage("image")
+                try:
+                    unit_results["object"] = embed_coverage("object")
+                except VisualizationInputError as exc:
+                    if exc.code not in {"NO_OBJECTS", "INVALID_DETECTOR_DATASET"}:
+                        raise
+                    unit = "image"
+                    object_unit_available = False
+                    fallback_warnings.append("找不到可用的偵測框。已切回整張影像。")
+            else:
+                unit_results["image"] = embed_coverage("image")
             if job.cancel_event.is_set():
                 raise JobCancelled()
 
-            vectors = result.pop("_raw_embeddings", {}).get(job.request.model_id)
-            if vectors is None or len(vectors) != len(result["records"]):
-                raise VisualizationInputError("INVALID_EMBEDDINGS", "The coverage embeddings are unavailable.")
-            records = result["records"]
-            labels = [str(record.get("label", "")) for record in records]
-            coordinates, used_method, projection_warnings = coverage_projection(
-                vectors,
-                labels,
-                job.request.method,
-                job.request.dimension,
-            )
-            k = min(job.request.k, max(1, len(vectors) - 1))
-            scores = coverage_sparsity(vectors, k)
-            threshold, sparse_count = sparse_threshold(scores)
-            run_id = uuid.uuid4().hex
-            warnings = fallback_warnings + list(result.get("warnings", [])) + projection_warnings
-            run = {
-                "run_id": run_id,
-                "model_id": job.request.model_id,
-                "unit": unit,
-                "object_policy": result.get("object_policy"),
-                "class_names": result.get("class_names", []),
-                "explicit_class_names": job.request.class_names,
-                "method": used_method,
-                "requested_method": job.request.method,
-                "dimension": job.request.dimension,
-                "records": records,
-                "image_paths": result["image_paths"],
-                "points": coverage_points(records, coordinates),
-                "embedding_shape": result["embedding_shape"],
-                "k": k,
-                "sparsity": np.asarray(scores, dtype=float).tolist(),
-                "sparse_threshold": threshold,
-                "sparse_count": sparse_count,
-                "sparse_percentile": COVERAGE_SPARSE_PERCENTILE,
-                "warnings": warnings,
-            }
+            image_result = unit_results["image"]
+            if has_detection_annotations:
+                from collections import Counter
+                from react_visualize import _detector_class_names
+
+                roots = [Path(folder) for folder in job.request.folders]
+                detector_records, _ = discover_detector_images(roots)
+                try:
+                    summary_class_names = _detector_class_names(
+                        roots, job.request.class_names, coverage_discovery=True,
+                    )
+                except VisualizationInputError:
+                    summary_class_names = list(job.request.class_names)
+                label_paths = {
+                    Path(row["path"]).resolve(): row.get("label_path")
+                    for row in detector_records
+                }
+                summary_objects = discover_yolo_objects(
+                    [Path(path) for path in image_result["image_paths"]],
+                    summary_class_names,
+                    label_for=lambda path: label_paths.get(Path(path).resolve()),
+                )
+                object_counts = Counter(str(row.get("label") or "unknown") for row in summary_objects)
+                summary_labels = list(summary_class_names) if summary_class_names else sorted(object_counts)
+                summary_rows = [{"label": label, "count": int(object_counts.get(label, 0))} for label in summary_labels]
+                observed = [row["count"] for row in summary_rows if row["count"] > 0]
+                dataset_summary = {
+                    "kind": "detection",
+                    "image_count": len(image_result["records"]),
+                    "object_count": len(summary_objects),
+                    "class_count": len(summary_labels),
+                    "classes": summary_rows,
+                    "missing_classes": [row["label"] for row in summary_rows if row["count"] == 0],
+                    "imbalance_ratio": (float(max(observed) / min(observed)) if observed else None),
+                }
+            else:
+                from collections import Counter
+
+                image_counts = Counter(str(record.get("label") or "未分類") for record in image_result["records"])
+                dataset_summary = {
+                    "kind": "classification",
+                    "image_count": len(image_result["records"]),
+                    "object_count": None,
+                    "class_count": len(image_counts),
+                    "classes": [{"label": label, "count": int(count)} for label, count in sorted(image_counts.items())],
+                    "missing_classes": [],
+                    "imbalance_ratio": None,
+                }
+
+            run_ids = {name: uuid.uuid4().hex for name in unit_results}
+            available_units = ["image", "object"] if object_unit_available else ["image"]
+            runs: dict[str, tuple[dict, np.ndarray]] = {}
+            for run_unit, result in unit_results.items():
+                vectors = result.pop("_raw_embeddings", {}).get(job.request.model_id)
+                if vectors is None or len(vectors) != len(result["records"]):
+                    raise VisualizationInputError("INVALID_EMBEDDINGS", "The coverage embeddings are unavailable.")
+                records = result["records"]
+                k = min(job.request.k, max(1, len(vectors) - 1))
+                if run_unit == unit:
+                    labels = [str(record.get("label", "")) for record in records]
+                    coordinates, used_method, projection_warnings = coverage_projection(
+                        vectors,
+                        labels,
+                        job.request.method,
+                        job.request.dimension,
+                    )
+                    scores = coverage_sparsity(vectors, k)
+                    threshold, sparse_count = sparse_threshold(scores)
+                    points = coverage_points(records, coordinates)
+                else:
+                    # The alternate image run is kept for the attribute view. Its
+                    # projection and sparsity are built only if the user switches back
+                    # to the embedding map, as Streamlit does when that view is opened.
+                    used_method = job.request.method
+                    projection_warnings = []
+                    scores = []
+                    threshold, sparse_count = 0.0, 0
+                    points = []
+                warnings = (fallback_warnings if run_unit == unit else []) + list(result.get("warnings", [])) + projection_warnings
+                runs[run_unit] = ({
+                    "run_id": run_ids[run_unit],
+                    "unit_run_ids": run_ids,
+                    "model_id": job.request.model_id,
+                    "unit": run_unit,
+                    "available_units": available_units,
+                    "object_policy": result.get("object_policy"),
+                    "class_names": result.get("class_names", []),
+                    "dataset_summary": dataset_summary,
+                    "explicit_class_names": job.request.class_names,
+                    "method": used_method,
+                    "requested_method": job.request.method,
+                    "dimension": job.request.dimension,
+                    "records": records,
+                    "image_paths": result["image_paths"],
+                    "points": points,
+                    "embedding_shape": result["embedding_shape"],
+                    "k": k,
+                    "sparsity": np.asarray(scores, dtype=float).tolist(),
+                    "sparse_threshold": threshold,
+                    "sparse_count": sparse_count,
+                    "sparse_percentile": COVERAGE_SPARSE_PERCENTILE,
+                    "warnings": warnings,
+                }, np.asarray(vectors, dtype=np.float32))
             with app.state.lock:
-                app.state.coverage_runs.clear()
-                app.state.coverage_embeddings.clear()
-                app.state.coverage_sparsity.clear()
-                app.state.coverage_image_stats.clear()
+                while len(app.state.coverage_runs) + len(runs) > 2:
+                    stale_run_id = next(iter(app.state.coverage_runs))
+                    app.state.coverage_runs.pop(stale_run_id, None)
+                    app.state.coverage_embeddings.pop(stale_run_id, None)
+                    app.state.coverage_sparsity.pop(stale_run_id, None)
+                    app.state.coverage_image_stats.pop(stale_run_id, None)
                 app.state.coverage_completeness_candidates.clear()
                 app.state.coverage_candidates.clear()
-                app.state.coverage_runs[run_id] = run
-                app.state.coverage_embeddings[run_id] = np.asarray(vectors, dtype=np.float32)
-                app.state.coverage_sparsity[run_id] = {k: run["sparsity"]}
-                job.run_id = run_id
+                for run_unit, (run, vectors) in runs.items():
+                    run_id = run["run_id"]
+                    app.state.coverage_runs[run_id] = run
+                    app.state.coverage_embeddings[run_id] = vectors
+                    app.state.coverage_sparsity[run_id] = {run["k"]: run["sparsity"]}
+                job.run_id = run_ids[unit]
                 job.state, job.phase = "completed", "completed"
-                job.done = job.total = len(records)
+                job.done = job.total = len(runs[unit][0]["records"])
                 job.message = "Completed"
         except JobCancelled:
             with app.state.lock:
@@ -6251,6 +6484,11 @@ def create_app(
             mode = "detector" if run["unit"] == "object" else "classifier"
             explicit_names = job.request.class_names or run.get("explicit_class_names", [])
             fallback_names = explicit_names or run.get("class_names", [])
+            candidate_recursive = None
+            if mode == "classifier":
+                from visualize_embeddings import discover_images_classifier
+                candidate_recursive = not bool(discover_images_classifier([Path(folder) for folder in job.request.folders]))
+            seen_images: set[Path] = set()
             for folder_index, folder_value in enumerate(job.request.folders):
                 if job.cancel_event.is_set():
                     raise JobCancelled()
@@ -6273,6 +6511,8 @@ def create_app(
                         class_names=fallback_names,
                         prefer_class_names=bool(explicit_names),
                         coverage_discovery=True,
+                        coverage_candidate_discovery=True,
+                        coverage_candidate_recursive=candidate_recursive,
                         object_policy=run.get("object_policy"),
                         model_loader=loader,
                         object_model_loader=object_loader,
@@ -6293,6 +6533,19 @@ def create_app(
                 hashes = result["_source_sha256"]
                 if len(hashes) != len(result["records"]):
                     raise VisualizationInputError("INVALID_EMBEDDINGS", "Candidate source identities could not be aligned.")
+                if mode == "classifier":
+                    keep = []
+                    for index, path in enumerate(result["image_paths"]):
+                        resolved = Path(path).resolve()
+                        if resolved not in seen_images:
+                            seen_images.add(resolved)
+                            keep.append(index)
+                    if not keep:
+                        continue
+                    result["records"] = [result["records"][index] for index in keep]
+                    result["image_paths"] = [result["image_paths"][index] for index in keep]
+                    hashes = [hashes[index] for index in keep]
+                    vectors = np.asarray(vectors)[keep]
                 offset = len(records)
                 records.extend({**record, "index": offset + index}
                                for index, record in enumerate(result["records"])
@@ -6596,6 +6849,7 @@ def create_app(
                 methods=["pca"],
                 mode="classifier",
                 unit="image",
+                coverage_candidate_discovery=True,
                 model_loader=loader,
                 include_raw_embeddings=True,
             )
@@ -6834,8 +7088,7 @@ def create_app(
         ]
         candidate_indices = [
             index for index, record in enumerate(candidate_records)
-            if (blockwise or not object_mode or coverage_object_matches(record, request))
-            and (request.class_label is None or str(record.get("label", "")) == request.class_label)
+            if request.class_label is None or str(record.get("label", "")) == request.class_label
         ]
         selected_main_records = [main_records[index] for index in main_indices]
         selected_candidate_records = [candidate_records[index] for index in candidate_indices]
@@ -7803,7 +8056,9 @@ def create_app(
                 raise HTTPException(status_code=404, detail="Image not found")
             path = paths[index]
             class_names = run.get("class_names") or None
-        image = draw_yolo_boxes(path, yolo_label_path_for(path), class_names)
+            label_paths = run.get("_yolo_label_paths")
+            label_path = label_paths[index] if label_paths is not None else yolo_label_path_for(path)
+        image = draw_yolo_boxes(path, label_path, class_names)
         if image is None:
             raise HTTPException(status_code=404, detail="Image is no longer available")
         output = BytesIO()
@@ -7856,7 +8111,7 @@ def create_app(
                 raise HTTPException(status_code=404, detail="Run not found")
             return {
                 key: value for key, value in run.items()
-                if key not in {"image_paths", "_raw_embeddings", "_phashes", "_source_sha256", "_record_manifests"}
+                if key not in {"image_paths", "_raw_embeddings", "_phashes", "_source_sha256", "_record_manifests", "_yolo_label_paths"}
             }
 
     def class_similarity_job_view(job: _ClassSimilarityJob) -> dict:
@@ -8502,6 +8757,7 @@ def create_app(
 
     @app.post("/api/v1/runs/{run_id}/label-quality")
     def create_label_quality_result(run_id: str, request: CreateLabelQualityRequest) -> dict:
+        cache_key = (run_id, request.model_id, request.k)
         with app.state.lock:
             run = app.state.runs.get(run_id)
             if run is None:
@@ -8512,6 +8768,7 @@ def create_app(
                     "message": "This Visualize run is no longer current. Run Visualize again before label review.",
                     "request_id": uuid.uuid4().hex,
                 })
+            cached = app.state.label_quality_results.get(cache_key)
             raw_by_model = app.state.raw_embeddings.get(run_id, {})
             raw_embeddings = raw_by_model.get(request.model_id)
             records = [dict(record) for record in run.get("records", [])]
@@ -8550,6 +8807,8 @@ def create_app(
                 "message": "A source image changed after this Visualize run. Run Visualize again before label review.",
                 "request_id": uuid.uuid4().hex,
             })
+        if cached is not None:
+            return cached
 
         try:
             from object_eval import neighbor_confusion
@@ -8574,14 +8833,13 @@ def create_app(
 
         candidates = sorted(
             (item for item in result["per_object"] if item["mismatch"]),
-            key=lambda item: item["suggested_frac"],
-            reverse=True,
+            key=lambda item: (-float(item["suggested_frac"]), int(item["idx"])),
         )
-        public_candidates = []
-        for item in candidates[:30]:
+        full_candidates = []
+        for item in candidates:
             index = int(item["idx"])
             record = records[index]
-            public_candidates.append({
+            full_candidates.append({
                 "index": index,
                 "filename": str(record.get("filename") or Path(run_snapshot["image_paths"][index]).name),
                 "own": str(item["own"]),
@@ -8592,7 +8850,8 @@ def create_app(
                 "bbox": record.get("bbox"),
                 "obj_index": record.get("obj_index"),
             })
-        return {
+        public_candidates = full_candidates[:30]
+        response = {
             "run_id": run_id,
             "model_id": model_id,
             "unit": unit,
@@ -8604,6 +8863,195 @@ def create_app(
             "mismatch_count": len(candidates),
             "candidates": public_candidates,
         }
+        with app.state.lock:
+            if app.state.current_run_id == run_id and app.state.runs.get(run_id) is run:
+                app.state.label_quality_results[cache_key] = response
+                app.state.label_quality_full_candidates[cache_key] = full_candidates
+        return response
+
+    def cleanlab_review_store() -> CleanLabReviewStore:
+        with app.state.lock:
+            store = app.state.cleanlab_review_store
+            if store is None:
+                store = CleanLabReviewStore(cleanlab_database_path())
+                app.state.cleanlab_review_store = store
+            return store
+
+    def cleanlab_current_candidates(run_id: str, model_id: str):
+        try:
+            quality = create_label_quality_result(
+                run_id, CreateLabelQualityRequest(model_id=model_id, k=10),
+            )
+        except HTTPException as exc:
+            detail = exc.detail if isinstance(exc.detail, dict) else {}
+            if detail.get("code") == "STALE_LABEL_QUALITY_SOURCE":
+                raise HTTPException(status_code=409, detail={
+                    "code": "CLEANLAB_STALE_SOURCE",
+                    "message": "An image changed after this Visualize run. Run the analysis again before reviewing labels.",
+                    "request_id": uuid.uuid4().hex,
+                }) from exc
+            raise
+        with app.state.lock:
+            run = app.state.runs.get(run_id)
+            if run is None or app.state.current_run_id != run_id:
+                raise HTTPException(status_code=409, detail={
+                    "code": "CLEANLAB_STALE_RUN",
+                    "message": "Visualize changed. Run the analysis again before reviewing labels.",
+                    "request_id": uuid.uuid4().hex,
+                })
+            run_snapshot = copy.deepcopy(run)
+            full_candidates = copy.deepcopy(app.state.label_quality_full_candidates.get((run_id, model_id, 10)))
+        if full_candidates is None:
+            raise HTTPException(status_code=409, detail={
+                "code": "CLEANLAB_CANDIDATES_UNAVAILABLE",
+                "message": "The full candidate ranking is unavailable. Re-run label-quality analysis.",
+                "request_id": uuid.uuid4().hex,
+            })
+        identity = review_identity(run_snapshot)
+        if identity is None:
+            raise HTTPException(status_code=409, detail={
+                "code": "CLEANLAB_STALE_SOURCE",
+                "message": "An image, annotation, or class mapping changed after this Visualize run. Run the analysis again.",
+                "request_id": uuid.uuid4().hex,
+            })
+        return quality, run_snapshot, full_candidates, identity
+
+    @app.get("/api/v1/runs/{run_id}/cleanlab/candidates")
+    def cleanlab_candidates(
+        run_id: str,
+        model_id: str = Query(min_length=1, max_length=128),
+        offset: int = Query(default=0, ge=0),
+        limit: int = Query(default=30, ge=1, le=30),
+    ) -> dict:
+        quality, _run, full_candidates, identity = cleanlab_current_candidates(run_id, model_id)
+        store = cleanlab_review_store()
+        try:
+            saved = store.list_snapshot(identity["snapshot_id"])
+        except (sqlite3.Error, OSError) as exc:
+            logger.exception("LV CleanLab review store could not be read")
+            raise HTTPException(status_code=500, detail={
+                "code": "CLEANLAB_STORE_UNAVAILABLE",
+                "message": "The local review store could not be read. Retry the request.",
+                "request_id": uuid.uuid4().hex,
+            }) from exc
+        record_ids = {index: record_id for record_id, index in identity["record_ids"].items()}
+        candidates = []
+        for item in full_candidates[offset:offset + limit]:
+            record_id = record_ids.get(int(item["index"]))
+            if record_id is None:
+                raise HTTPException(status_code=409, detail={
+                    "code": "CLEANLAB_SOURCE_IDENTITY_INCOMPLETE",
+                    "message": "A candidate does not have a stable source identity. Run Visualize again.",
+                    "request_id": uuid.uuid4().hex,
+                })
+            candidates.append({
+                **item,
+                "record_id": record_id,
+                "review": saved.get(record_id),
+            })
+        first_unreviewed = next((
+            index for index, item in enumerate(full_candidates)
+            if record_ids.get(int(item["index"])) not in saved
+        ), None)
+        return {
+            "snapshot_id": identity["snapshot_id"],
+            "total": len(full_candidates),
+            "offset": offset,
+            "limit": limit,
+            "first_unreviewed_offset": first_unreviewed,
+            "classes": quality["classes"],
+            "candidates": candidates,
+        }
+
+    @app.put("/api/v1/runs/{run_id}/cleanlab/reviews/{record_id}")
+    def save_cleanlab_review(
+        run_id: str,
+        record_id: str,
+        request: CleanLabReviewSaveRequest,
+    ) -> dict:
+        if not re.fullmatch(r"[0-9a-f]{64}", record_id):
+            raise HTTPException(status_code=404, detail="CleanLab candidate not found")
+        quality, run_snapshot, full_candidates, identity = cleanlab_current_candidates(run_id, request.model_id)
+        if request.snapshot_id != identity["snapshot_id"]:
+            raise HTTPException(status_code=409, detail={
+                "code": "CLEANLAB_STALE_SNAPSHOT",
+                "message": "The source snapshot changed. Run Visualize again before saving this review.",
+                "request_id": uuid.uuid4().hex,
+            })
+        index = identity["record_ids"].get(record_id)
+        candidate = next((item for item in full_candidates if int(item["index"]) == index), None)
+        if candidate is None or index is None:
+            raise HTTPException(status_code=404, detail="CleanLab candidate not found")
+        original_label = str(run_snapshot["records"][index].get("label") or "")
+        if request.suggested_label != candidate["suggested"]:
+            raise HTTPException(status_code=409, detail={
+                "code": "CLEANLAB_SUGGESTION_CHANGED",
+                "message": "The suggested class changed. Reload the candidate before saving.",
+                "request_id": uuid.uuid4().hex,
+            })
+        has_label = "label" in request.model_fields_set
+        if request.decision == "accept_suggestion":
+            if has_label:
+                raise HTTPException(status_code=422, detail="Only relabel may include a label.")
+            resolved_label = str(candidate["suggested"])
+        elif request.decision == "keep_original":
+            if has_label:
+                raise HTTPException(status_code=422, detail="Only relabel may include a label.")
+            resolved_label = original_label
+        elif request.decision == "defer":
+            if has_label:
+                raise HTTPException(status_code=422, detail="Only relabel may include a label.")
+            resolved_label = None
+        else:
+            if not has_label or not request.label or request.label not in quality["classes"]:
+                raise HTTPException(status_code=422, detail="Choose a valid class to relabel this candidate.")
+            if request.label == original_label:
+                raise HTTPException(status_code=422, detail="Relabel must use a class different from the current label.")
+            resolved_label = request.label
+
+        with app.state.lock:
+            current_run = app.state.runs.get(run_id)
+            if app.state.current_run_id != run_id or current_run is None:
+                raise HTTPException(status_code=409, detail={
+                    "code": "CLEANLAB_STALE_RUN",
+                    "message": "Visualize changed before the decision could be saved. Run the analysis again.",
+                    "request_id": uuid.uuid4().hex,
+                })
+            current_identity = review_identity(current_run)
+            if current_identity is None or current_identity["snapshot_id"] != request.snapshot_id:
+                raise HTTPException(status_code=409, detail={
+                    "code": "CLEANLAB_STALE_SOURCE",
+                    "message": "An image, annotation, or class mapping changed before the decision could be saved.",
+                    "request_id": uuid.uuid4().hex,
+                })
+            try:
+                saved = cleanlab_review_store().save(
+                    snapshot_id=request.snapshot_id,
+                    record_id=record_id,
+                    expected_revision=request.expected_revision,
+                    operation_id=request.operation_id,
+                    decision=request.decision,
+                    original_label=original_label,
+                    suggested_label=request.suggested_label,
+                    resolved_label=resolved_label,
+                    model_id=request.model_id,
+                    k=int(quality["k"]),
+                )
+            except CleanLabStoreConflict as exc:
+                raise HTTPException(status_code=409, detail={
+                    "code": "CLEANLAB_REVIEW_CONFLICT",
+                    "message": str(exc),
+                    "current": exc.current,
+                    "request_id": uuid.uuid4().hex,
+                }) from exc
+            except (sqlite3.Error, OSError) as exc:
+                logger.exception("LV CleanLab review store could not be updated")
+                raise HTTPException(status_code=500, detail={
+                    "code": "CLEANLAB_STORE_UNAVAILABLE",
+                    "message": "The local review store could not be updated. Your draft is still available to retry.",
+                    "request_id": uuid.uuid4().hex,
+                }) from exc
+        return {"review": saved}
 
     def diagnostic_head_key(run_id: str, run: dict, model_id: str, resolution: int) -> str:
         policy = dict(run.get("object_policy") or {})
@@ -9194,6 +9642,25 @@ def create_app(
             "manifest": {key: entry.get(key) for key in ("sha256", "phash", "size", "captured_at", "embedding_refs")}
             if entry is not None else None,
         }
+
+    @app.post("/api/v1/runs/{run_id}/curation/status")
+    def get_run_curation_status(run_id: str, payload: RunCurationStatusRequest) -> dict:
+        with app.state.lock:
+            run = app.state.runs.get(run_id)
+            if run is None:
+                raise HTTPException(status_code=404, detail="Run not found")
+            if any(not 0 <= index < len(run["records"]) for index in payload.indices):
+                raise HTTPException(status_code=404, detail="Image not found")
+            curation_ids = {
+                index: curation_item_id({
+                    "path": run["image_paths"][index],
+                    "level": run.get("unit", "image"),
+                    "obj_index": run["records"][index].get("obj_index"),
+                })
+                for index in payload.indices
+            }
+        existing_ids = {item["id"] for item in curation_snapshot()}
+        return {"in_curation": [index for index, item_id in curation_ids.items() if item_id in existing_ids]}
 
     def current_journal_run(run_id: str) -> tuple[list[dict], list[str], list[Path]]:
         run = app.state.runs.get(run_id)
@@ -10443,6 +10910,47 @@ def create_app(
             raise curation_store_error() from exc
         return {"cleared": cleared, "items": [], "total": 0}
 
+    @app.post("/api/v1/curation/mode-snapshots")
+    def snapshot_and_clear_curation_for_mode_switch() -> dict:
+        now = datetime.now(timezone.utc).timestamp()
+        with app.state.lock:
+            snapshots = app.state.curation_mode_snapshots
+            snapshot_id = uuid.uuid4().hex
+            try:
+                items = app.state.curation_store.snapshot_and_clear()
+            except CurationStoreError as exc:
+                raise curation_store_error() from exc
+            snapshots[snapshot_id] = {"created_at": now, "items": items}
+            while len(snapshots) > 8:
+                oldest = min(snapshots, key=lambda key: snapshots[key]["created_at"])
+                snapshots.pop(oldest, None)
+        return {"snapshot_id": snapshot_id, "cleared": len(items), "total": 0}
+
+    @app.post("/api/v1/curation/mode-snapshots/{snapshot_id}/restore")
+    def restore_curation_after_mode_switch(snapshot_id: str) -> dict:
+        with app.state.lock:
+            snapshot = app.state.curation_mode_snapshots.get(snapshot_id)
+            if snapshot is None:
+                raise HTTPException(status_code=404, detail="Curation mode snapshot expired")
+            try:
+                restored, skipped = app.state.curation_store.restore_snapshot(snapshot["items"])
+                items = app.state.curation_store.list_items()
+            except CurationStoreError as exc:
+                raise curation_store_error() from exc
+            app.state.curation_mode_snapshots.pop(snapshot_id, None)
+        return {
+            "restored": restored,
+            "skipped": skipped,
+            "items": [public_curation_item(item) for item in items],
+            "total": len(items),
+        }
+
+    @app.delete("/api/v1/curation/mode-snapshots/{snapshot_id}")
+    def discard_curation_mode_snapshot(snapshot_id: str) -> dict:
+        with app.state.lock:
+            discarded = app.state.curation_mode_snapshots.pop(snapshot_id, None) is not None
+        return {"discarded": discarded}
+
     @app.get("/api/v1/curation/items/{item_id}/thumbnail")
     def get_curation_thumbnail(item_id: str) -> Response:
         item = next((row for row in curation_snapshot() if row.get("id") == item_id), None)
@@ -10509,10 +11017,13 @@ def create_app(
             raise HTTPException(status_code=409, detail="此模型的原始特徵已不存在，請重新分析。")
         return run, raw, scores
 
-    def visualize_prediction_root(run: dict, request: VisualizePredictionFolder) -> Path:
+    def visualize_prediction_root(
+        run: dict, request: VisualizePredictionFolder, *, image_paths: list[Path] | None = None,
+    ) -> Path:
         from gt_pred_diff import pred_label_path_for
         from react_anomaly import ANOMALY_PREDICTION_PREFIX, anomaly_prediction_directory
 
+        paths = run["image_paths"] if image_paths is None else image_paths
         if run["mode"] != "detector":
             raise HTTPException(status_code=422, detail="請先執行物件偵測分析。")
         if not request.prediction_folder or not request.prediction_folder.strip():
@@ -10527,7 +11038,7 @@ def create_app(
                 roots = [Path(folder).resolve() for folder in saved["target_folders"]]
                 if saved.get("schema_version") != 1 or not roots:
                     raise ValueError("invalid prediction manifest")
-                if any(not any(Path(path).resolve().is_relative_to(folder) for folder in roots) for path in run["image_paths"]):
+                if any(not any(Path(path).resolve().is_relative_to(folder) for folder in roots) for path in paths):
                     raise HTTPException(status_code=422, detail="請用產生此預標時的目標資料夾進行 Visualize 分析。")
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 raise HTTPException(status_code=422, detail="異常熱圖預標不存在，請回瑕疵偵測重新產生。") from exc
@@ -10539,7 +11050,7 @@ def create_app(
         if not root.is_dir():
             raise HTTPException(status_code=422, detail="模型預測資料夾不存在。")
         try:
-            for path in set(run["image_paths"]):
+            for path in set(paths):
                 if not pred_label_path_for(path, root).resolve().is_relative_to(root):
                     raise HTTPException(status_code=403, detail="預測標註必須位於所選資料夾內。")
         except (OSError, RuntimeError) as exc:
@@ -10678,8 +11189,8 @@ def create_app(
         run, _, _ = visualize_review_run(run_id)
         if not 0 <= index < len(run["records"]):
             raise HTTPException(status_code=404, detail="找不到原圖。")
-        root = visualize_prediction_root(run, request)
         path = run["image_paths"][index]
+        root = visualize_prediction_root(run, request, image_paths=[path])
         image = draw_two_sources(
             path, _gt_boxes_for(path), parse_yolo_boxes_conf(pred_label_path_for(path, root)),
             run.get("class_names"),
@@ -10734,6 +11245,9 @@ def create_app(
             strategy, parameters = source, {"task": task}
             if source == "viewer" and len(indices) != 1:
                 raise HTTPException(status_code=422, detail="檢視窗一次只能送出一張影像。")
+            if request.seed_source == "pred":
+                seed_source = "pred"
+                pred_root = visualize_prediction_root(run, request)
         if not indices or any(not 0 <= index < len(records) for index in indices):
             raise HTTPException(status_code=422, detail="所選佇列沒有有效的影像。")
         use_crops = run["unit"] == "object" and request.kind != "prediction"
@@ -10766,6 +11280,13 @@ def create_app(
             send_indices = [by_sha[sha] for sha in (by_sha if request.include_handled else new_shas)]
             if not send_indices:
                 raise HTTPException(status_code=422, detail="沒有尚未送標的影像。")
+            if request.kind == "selection" and seed_source == "pred":
+                from gt_pred_diff import pred_label_path_for
+                for index in send_indices:
+                    image_path = Path(records[index]["path"])
+                    prediction = pred_label_path_for(image_path, pred_root).resolve()
+                    if not prediction.is_relative_to(pred_root):
+                        raise HTTPException(status_code=403, detail="預測標註必須位於所選資料夾內。")
             try:
                 folder = labeling_handoff.send_to_labeling(
                     records, send_indices, source=source, task=task, manifest=manifest,
@@ -10961,13 +11482,11 @@ def create_app(
             cached_query = app.state.text_vectors.get(request.model_id)
         if run is None:
             raise HTTPException(status_code=404, detail="Run not found")
-        if run.get("mode") != "classifier" or run.get("unit") != "image":
-            raise HTTPException(status_code=409, detail="Text search requires classifier image embeddings")
         if not supports_text_query(request.model_id):
             raise HTTPException(status_code=409, detail="Text search requires a Chinese-CLIP model")
         raw = (raw_by_model or {}).get(request.model_id)
         if raw is None:
-            raise HTTPException(status_code=404, detail="Chinese-CLIP image embeddings are unavailable for this run")
+            raise HTTPException(status_code=404, detail="Chinese-CLIP embeddings are unavailable for this run")
         if cached_query is not None and cached_query[0] == query_text:
             query = cached_query[1]
         else:

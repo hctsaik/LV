@@ -38,6 +38,7 @@ from label_formats import (  # noqa: F401 — re-export:app/測試沿用 interac
 )
 from safe_io import safe_open_image, safe_read_text
 from signal_strength import SIGNAL_NONE, SIGNAL_OBVIOUS
+from yolo_layout import find_yolo_label, mirrored_yolo_label
 
 
 def parse_folder_paths(text: str) -> list[Path]:
@@ -940,15 +941,14 @@ def spatial_order(
 
 
 def yolo_label_path_for(image_path: Path) -> Path:
-    """Map an image path under ``<root>/images/x.jpg`` to its YOLO label
-    file ``<root>/labels/x.txt`` (detector-mode dataset layout)."""
+    """Find a YOLO label, or return its expected mirrored path if absent."""
     image_path = Path(image_path)
-    return image_path.parent.parent / "labels" / f"{image_path.stem}.txt"
+    return find_yolo_label(image_path) or mirrored_yolo_label(image_path)
 
 
 def draw_yolo_boxes(
     image_path: Path,
-    label_path: Path,
+    label_path: Path | None,
     class_names: list[str] | None = None,
 ) -> Image.Image | None:
     """Return the image with its YOLO boxes drawn (red, 2px, class tag).
@@ -962,9 +962,8 @@ def draw_yolo_boxes(
     img = safe_open_image(image_path)
     if img is None:  # 影像壞了無法畫框 → 由呼叫端守 None
         return None
-    label_path = Path(label_path)
     rows: list[tuple[int, float, float, float, float, str | None]] = []
-    if label_path.exists():
+    if label_path is not None and Path(label_path).exists():
         for line in safe_read_text(label_path).splitlines():
             parts = line.split()
             if len(parts) < 5 or len(parts) >= 7:  # >=7 欄=seg/OBB,不硬畫錯框
@@ -1311,7 +1310,7 @@ def crop_bbox(
 def discover_yolo_objects(
     image_paths: Sequence[Path],
     class_names: Sequence[str] | None = None,
-    label_for: Callable[[Path], Path] | None = None,
+    label_for: Callable[[Path], Path | None] | None = None,
 ) -> list[dict]:
     """Expand detection images into one record PER OBJECT by reading each
     image's YOLO label file.
@@ -1322,13 +1321,15 @@ def discover_yolo_objects(
     :func:`yolo_label_path_for`); ``class_names`` maps class_id → name
     (fallback ``"class_<id>"``).
     """
-    resolve = label_for or yolo_label_path_for
+    resolve = label_for or find_yolo_label
     names = list(class_names) if class_names else None
     out: list[dict] = []
     for ip in image_paths:
         ip = Path(ip)
+        label_path = resolve(ip)
+        boxes = parse_yolo_boxes_conf(label_path) if label_path is not None else []
         rows = [(cid, cx, cy, w, h, score, None)
-                for (cid, cx, cy, w, h, score) in parse_yolo_boxes_conf(resolve(ip))]
+                for (cid, cx, cy, w, h, score) in boxes]
         if not rows:  # 無 YOLO txt(或空)→ 試 COCO/VOC/LabelMe/NDJSON;txt 永遠優先
             rows = annotation_boxes_for_image(ip) or []
         for k, (cid, cx, cy, w, h, score, cname) in enumerate(rows):

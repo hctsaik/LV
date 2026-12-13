@@ -1,0 +1,416 @@
+"""Durable, source-bound human decisions for the CleanLab review workspace."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import threading
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+_REPO = Path(__file__).resolve().parents[1]
+
+
+def cleanlab_database_path() -> Path:
+    root = Path(os.environ.get("LV_CACHE_DIR") or (_REPO / ".lv_cache")).expanduser()
+    return root.resolve() / "cleanlab_reviews.sqlite3"
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _json(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _dependency_state(path: Path) -> dict:
+    resolved = Path(path).expanduser().resolve(strict=False)
+    if not resolved.exists():
+        return {"path": str(resolved), "sha256": None}
+    if not resolved.is_file():
+        raise OSError("A review source dependency is not a file.")
+    return {"path": str(resolved), "sha256": sha256_file(resolved)}
+
+
+def _unique_states(paths) -> list[dict]:
+    result: dict[str, dict] = {}
+    for value in paths:
+        state = _dependency_state(Path(value))
+        previous = result.get(state["path"])
+        if previous is not None and previous != state:
+            raise OSError("A review source changed while its identity was being captured.")
+        result[state["path"]] = state
+    return [result[key] for key in sorted(result)]
+
+
+def annotation_source_paths(image_path: Path, label_path: Path | None, *, object_mode: bool) -> list[Path]:
+    """Return files that produced this image's actual annotation labels/boxes."""
+    image_path = Path(image_path).expanduser().resolve(strict=False)
+    paths: list[Path] = []
+    yolo = Path(label_path).expanduser().resolve(strict=False) if label_path is not None else None
+    yolo_rows = []
+    if yolo is not None and yolo.is_file():
+        paths.append(yolo)
+        try:
+            from interaction import parse_yolo_boxes_conf
+
+            yolo_rows = parse_yolo_boxes_conf(yolo)
+        except (OSError, ValueError):
+            yolo_rows = []
+    if yolo_rows or (not object_mode and yolo is not None):
+        return paths
+
+    # Object discovery falls through to the same COCO → VOC → LabelMe → NDJSON
+    # resolver used by the analysis pipeline when YOLO has no valid boxes.
+    from label_formats import (
+        coco_file_for_root,
+        ndjson_file_for_root,
+        parse_labelme_boxes,
+        voc_xml_for_image,
+    )
+
+    roots = (image_path.parent, image_path.parent.parent)
+    coco = None
+    for root in roots:
+        coco = coco_file_for_root(root)
+        if coco is not None:
+            break
+    if coco is not None:
+        paths.append(coco)
+        return list(dict.fromkeys(paths))
+    voc = voc_xml_for_image(image_path)
+    if voc is not None:
+        paths.append(voc)
+        return list(dict.fromkeys(paths))
+    labelme = image_path.with_suffix(".json")
+    if labelme.is_file() and parse_labelme_boxes(labelme) is not None:
+        paths.append(labelme)
+        return list(dict.fromkeys(paths))
+    ndjson = None
+    for root in roots:
+        ndjson = ndjson_file_for_root(root)
+        if ndjson is not None:
+            break
+    if ndjson is not None:
+        paths.append(ndjson)
+    return list(dict.fromkeys(paths))
+
+
+def taxonomy_dependency_paths(folders, *, prefer_manual: bool = False, coverage_discovery: bool = False) -> list[Path]:
+    if prefer_manual:
+        return []
+    paths: list[Path] = []
+    for folder in (folders if coverage_discovery else list(folders)[:1]):
+        root = Path(folder).expanduser().resolve(strict=False)
+        for candidate_root in (root.parent, root, root.parent.parent):
+            paths.extend((candidate_root / "classes.txt", candidate_root / "data.yaml"))
+    return list(dict.fromkeys(paths))
+
+
+def capture_review_dependencies(
+    records: list[dict],
+    *,
+    mode: str,
+    unit: str,
+    folders=(),
+    prefer_manual_classes: bool = False,
+    coverage_discovery: bool = False,
+) -> tuple[list[list[dict]], list[dict]]:
+    per_record_paths: list[list[Path]] = []
+    for record in records:
+        image = Path(record["path"])
+        label_path = record.get("label_path")
+        paths = annotation_source_paths(
+            image,
+            label_path,
+            object_mode=(unit == "object"),
+        ) if mode == "detector" or unit == "object" else []
+        if mode == "detector" and label_path is None:
+            # Remember the expected mirrored YOLO location as absent too: a
+            # label file created after this run makes the run stale.
+            from interaction import yolo_label_path_for
+
+            paths.append(yolo_label_path_for(image))
+        per_record_paths.append(list(dict.fromkeys(paths)))
+
+    taxonomy_paths = taxonomy_dependency_paths(
+        folders,
+        prefer_manual=prefer_manual_classes,
+        coverage_discovery=coverage_discovery,
+    ) if mode == "detector" else []
+    per_record = [_unique_states(paths) for paths in per_record_paths]
+    all_states = _unique_states([path for paths in per_record_paths for path in paths] + taxonomy_paths)
+    return per_record, all_states
+
+
+def dependencies_current(dependencies: list[dict]) -> bool:
+    try:
+        for dependency in dependencies:
+            path = Path(str(dependency["path"])).expanduser().resolve(strict=False)
+            expected = dependency.get("sha256")
+            if expected is None:
+                if path.exists():
+                    return False
+            elif not path.is_file() or sha256_file(path) != expected:
+                return False
+        return True
+    except (KeyError, OSError, TypeError, ValueError):
+        return False
+
+
+def review_identity(run: dict) -> dict | None:
+    """Validate the live run and derive opaque snapshot/record IDs.
+
+    Source paths stay in worker memory. Only SHA-256 IDs are sent to clients
+    or written to the review database.
+    """
+    records = run.get("records")
+    paths = run.get("image_paths")
+    source_hashes = run.get("_source_sha256")
+    if not isinstance(records, list) or not isinstance(paths, list) or not isinstance(source_hashes, list):
+        return None
+    if not records or len(records) != len(paths) or len(records) != len(source_hashes):
+        return None
+    record_dependencies = run.get("_cleanlab_record_dependencies", [[] for _ in records])
+    source_dependencies = run.get("_cleanlab_source_dependencies", [])
+    if not isinstance(record_dependencies, list) or len(record_dependencies) != len(records):
+        return None
+    if run.get("unit") == "object" and any(not dependencies for dependencies in record_dependencies):
+        return None
+    if run.get("mode") == "detector" and any(not dependencies for dependencies in record_dependencies):
+        return None
+    if not dependencies_current(source_dependencies):
+        return None
+
+    class_names = [str(value) for value in run.get("class_names", [])]
+    unit = str(run.get("unit") or "image")
+    record_ids: dict[str, int] = {}
+    identities: list[dict] = []
+    for index, (record, raw_path, expected_sha) in enumerate(zip(records, paths, source_hashes, strict=True)):
+        try:
+            path = Path(raw_path).expanduser().resolve(strict=True)
+            if not path.is_file() or sha256_file(path) != expected_sha:
+                return None
+            bbox = record.get("bbox")
+            if unit == "object":
+                if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+                    return None
+                bbox = [float(value) for value in bbox]
+                if not all(map(lambda value: value == value and abs(value) != float("inf"), bbox)):
+                    return None
+            else:
+                bbox = None
+            per_dependencies = sorted(
+                ({"path": str(Path(entry["path"]).expanduser().resolve(strict=False)), "sha256": entry.get("sha256")}
+                 for entry in record_dependencies[index]),
+                key=lambda entry: entry["path"],
+            )
+            if not dependencies_current(per_dependencies):
+                return None
+            identity = {
+                "version": 1,
+                "unit": unit,
+                "path": str(path),
+                "image_sha256": str(expected_sha),
+                "label": str(record.get("label") or ""),
+                "split": str(record.get("split") or ""),
+                "class_id": record.get("class_id"),
+                "object_index": record.get("obj_index") if unit == "object" else None,
+                "bbox": bbox,
+                "class_names": class_names,
+                "annotations": per_dependencies,
+            }
+            record_id = hashlib.sha256(_json(identity).encode("utf-8")).hexdigest()
+            if record_id in record_ids:
+                return None
+            record_ids[record_id] = index
+            identities.append({"record_id": record_id, "identity": identity})
+        except (OSError, TypeError, ValueError, KeyError):
+            return None
+
+    snapshot = {
+        "version": 1,
+        "unit": unit,
+        "class_names": class_names,
+        "sources": sorted(
+            ({"path": str(Path(entry["path"]).expanduser().resolve(strict=False)), "sha256": entry.get("sha256")}
+             for entry in source_dependencies),
+            key=lambda entry: entry["path"],
+        ),
+        "records": sorted(identities, key=lambda entry: entry["record_id"]),
+    }
+    snapshot_id = hashlib.sha256(_json(snapshot).encode("utf-8")).hexdigest()
+    return {"snapshot_id": snapshot_id, "record_ids": record_ids}
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class CleanLabStoreConflict(RuntimeError):
+    def __init__(self, message: str, current: dict | None = None):
+        super().__init__(message)
+        self.current = current
+
+
+class CleanLabReviewStore:
+    def __init__(self, path: str | Path | None = None):
+        self.path = Path(path or cleanlab_database_path()).expanduser().resolve()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        with self._connect() as connection:
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS reviews (
+                    snapshot_id TEXT NOT NULL,
+                    record_id TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    original_label TEXT NOT NULL,
+                    suggested_label TEXT NOT NULL,
+                    resolved_label TEXT,
+                    model_id TEXT NOT NULL,
+                    k INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    PRIMARY KEY (snapshot_id, record_id)
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS operations (
+                    operation_id TEXT PRIMARY KEY,
+                    request_hash TEXT NOT NULL,
+                    snapshot_id TEXT NOT NULL,
+                    record_id TEXT NOT NULL,
+                    result_revision INTEGER NOT NULL
+                )
+            """)
+
+    def _open(self):
+        connection = sqlite3.connect(self.path, timeout=15, isolation_level=None)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout = 15000")
+        return connection
+
+    @contextmanager
+    def _connect(self):
+        connection = self._open()
+        try:
+            yield connection
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _public(row) -> dict | None:
+        if row is None:
+            return None
+        return {key: row[key] for key in (
+            "snapshot_id", "record_id", "decision", "original_label", "suggested_label",
+            "resolved_label", "model_id", "k", "updated_at", "revision",
+        )}
+
+    def list_snapshot(self, snapshot_id: str) -> dict[str, dict]:
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM reviews WHERE snapshot_id = ?", (snapshot_id,),
+            ).fetchall()
+        return {row["record_id"]: self._public(row) for row in rows}
+
+    def get(self, snapshot_id: str, record_id: str) -> dict | None:
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM reviews WHERE snapshot_id = ? AND record_id = ?",
+                (snapshot_id, record_id),
+            ).fetchone()
+        return self._public(row)
+
+    def save(
+        self,
+        *,
+        snapshot_id: str,
+        record_id: str,
+        expected_revision: int,
+        operation_id: str,
+        decision: str,
+        original_label: str,
+        suggested_label: str,
+        resolved_label: str | None,
+        model_id: str,
+        k: int,
+    ) -> dict:
+        payload = {
+            "snapshot_id": snapshot_id,
+            "record_id": record_id,
+            "expected_revision": expected_revision,
+            "decision": decision,
+            "original_label": original_label,
+            "suggested_label": suggested_label,
+            "resolved_label": resolved_label,
+            "model_id": model_id,
+            "k": int(k),
+        }
+        request_hash = hashlib.sha256(_json(payload).encode("utf-8")).hexdigest()
+        with self._lock:
+            connection = self._open()
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                operation = connection.execute(
+                    "SELECT * FROM operations WHERE operation_id = ?", (operation_id,),
+                ).fetchone()
+                current = connection.execute(
+                    "SELECT * FROM reviews WHERE snapshot_id = ? AND record_id = ?",
+                    (snapshot_id, record_id),
+                ).fetchone()
+                current_public = self._public(current)
+                if operation is not None:
+                    if operation["request_hash"] != request_hash:
+                        raise CleanLabStoreConflict("This operation ID was already used for a different decision.", current_public)
+                    if current is None or int(current["revision"]) != int(operation["result_revision"]):
+                        raise CleanLabStoreConflict("A newer review exists; reload it before saving.", current_public)
+                    connection.execute("COMMIT")
+                    return current_public
+                actual_revision = int(current["revision"]) if current is not None else 0
+                if actual_revision != expected_revision:
+                    raise CleanLabStoreConflict("The review changed in another window; reload it before saving.", current_public)
+                revision = actual_revision + 1
+                updated_at = _utc_now()
+                connection.execute("""
+                    INSERT INTO reviews (
+                        snapshot_id, record_id, decision, original_label, suggested_label,
+                        resolved_label, model_id, k, updated_at, revision
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(snapshot_id, record_id) DO UPDATE SET
+                        decision = excluded.decision,
+                        original_label = excluded.original_label,
+                        suggested_label = excluded.suggested_label,
+                        resolved_label = excluded.resolved_label,
+                        model_id = excluded.model_id,
+                        k = excluded.k,
+                        updated_at = excluded.updated_at,
+                        revision = excluded.revision
+                """, (
+                    snapshot_id, record_id, decision, original_label, suggested_label,
+                    resolved_label, model_id, int(k), updated_at, revision,
+                ))
+                connection.execute(
+                    "INSERT INTO operations VALUES (?, ?, ?, ?, ?)",
+                    (operation_id, request_hash, snapshot_id, record_id, revision),
+                )
+                saved = connection.execute(
+                    "SELECT * FROM reviews WHERE snapshot_id = ? AND record_id = ?",
+                    (snapshot_id, record_id),
+                ).fetchone()
+                connection.execute("COMMIT")
+                return self._public(saved)
+            except Exception:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+            finally:
+                connection.close()

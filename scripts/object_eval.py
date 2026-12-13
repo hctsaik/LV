@@ -356,6 +356,12 @@ def run_autotune(image_paths, class_names, *, model="dinov2_vits14",
         meta = [meta[i] for i in idx]
     labels = [m["class_id"] for m in meta]
     rows = []
+    if model_loader is None or model_loader is load_model:
+        extractor_cache = {}
+
+        def model_loader(name, **kwargs):
+            return load_model(name, extractor_cache=extractor_cache, **kwargs)
+
     for ci, pol in enumerate(candidates):
         cache = (Path(cache_dir) / f"autotune_{policy_tag(pol)}_{model}.npz"
                  if cache_dir else None)

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useUiLanguage } from "./UiLanguage";
 import {
   api,
@@ -6,15 +6,17 @@ import {
   type RunRecord,
   type VisualizeUnit,
 } from "./api";
+import CleanLabWorkspace from "./CleanLabWorkspace";
 
 type Props = {
   runId: string;
   modelId: string;
   unit: VisualizeUnit;
   records: RunRecord[];
+  embedded?: boolean;
   onReturn: () => void;
   onOpenRecord: (index: number) => void;
-  onAddSelection: (indices: number[]) => void;
+  onReplaceSelection: (indices: number[]) => void;
 };
 
 // Plotly Blues, the same locked 0–100 scale used by the Streamlit heatmap.
@@ -43,18 +45,24 @@ export default function LabelQualityWorkspace({
   modelId,
   unit,
   records,
+  embedded = false,
   onReturn,
   onOpenRecord,
-  onAddSelection,
+  onReplaceSelection,
 }: Props) {
   const { t } = useUiLanguage();
-  const [k, setK] = useState(10);
+  const [activeView, setActiveView] = useState<"confusion" | "suspected">("confusion");
   const [result, setResult] = useState<LabelQualityResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+  const [cleanlabSession, setCleanlabSession] = useState<{ offset: number; firstUnreviewed: boolean } | null>(null);
+  const cleanlabTrigger = useRef<HTMLButtonElement | null>(null);
+  const initialCalculation = useRef(false);
   const classesPresent = new Set(records.map((record) => record.label).filter(Boolean));
   const ready = records.length >= 3 && classesPresent.size >= 2;
+  const Root = embedded ? "section" : "main";
+  const titleId = embedded ? "label-quality-embedded-title" : "label-quality-title";
 
   const separation = useMemo(() => {
     if (!result) return [];
@@ -94,7 +102,7 @@ export default function LabelQualityWorkspace({
     setError("");
     setMessage("");
     try {
-      setResult(await api.createLabelQualityResult(runId, { model_id: modelId, k }));
+      setResult(await api.createLabelQualityResult(runId, { model_id: modelId, k: 10 }));
     } catch (reason) {
       setResult(null);
       setError(t(reason instanceof Error ? reason.message : "Label-quality analysis failed.", "標註品質分析失敗。請確認原始資料與目前分析相符後重試。"));
@@ -103,36 +111,44 @@ export default function LabelQualityWorkspace({
     }
   }
 
+  useEffect(() => {
+    if (!ready || initialCalculation.current) return;
+    initialCalculation.current = true;
+    void calculate();
+  }, [ready]);
+
   function selectSuspected() {
     if (!result?.candidates.length) return;
     const indices = result.candidates.map((item) => item.index);
-    onAddSelection(indices);
-    setMessage(t(`Added ${indices.length} suspected ${unit === "object" ? "object(s)" : "record(s)"} to Visualize selection.`,
-      `已將 ${indices.length} ${unit === "object" ? "個疑似標錯物件" : "筆疑似標錯紀錄"}加到資料探索的選取項目。`));
+    onReplaceSelection(indices);
+    setMessage(t(`Selected ${indices.length} suspected ${unit === "object" ? "object(s)" : "record(s)"} in Visualize.`,
+      `已用 ${indices.length} ${unit === "object" ? "個疑似標錯物件" : "筆疑似標錯紀錄"}取代資料探索的目前選取。`));
   }
 
   return (
-    <main className="label-quality-workspace" data-testid="label-quality-workspace" aria-labelledby="label-quality-title">
+    <Root className="label-quality-workspace" data-testid="label-quality-workspace" aria-labelledby={cleanlabSession ? "cleanlab-title" : titleId}>
+      {cleanlabSession ? <CleanLabWorkspace
+        runId={runId}
+        modelId={modelId}
+        initialOffset={cleanlabSession.offset}
+        startAtFirstUnreviewed={cleanlabSession.firstUnreviewed}
+        onReturnToList={() => {
+          setCleanlabSession(null);
+          window.requestAnimationFrame(() => cleanlabTrigger.current?.focus());
+        }}
+      /> : <>
       <header className="label-quality-header">
         <div>
           <div className="eyebrow">{t("VISUALIZE · LABEL REVIEW", "資料探索 · 標註覆核")}</div>
-          <h1 id="label-quality-title">類別混淆與疑似標錯</h1>
+          {embedded ? <h2 id={titleId}>類別混淆與疑似標錯</h2> : <h1 id={titleId}>類別混淆與疑似標錯</h1>}
           <p>以這次分析的原始高維特徵找出近鄰。可優先覆核近鄰多數標籤與目前標籤不同的紀錄。</p>
         </div>
-        <button type="button" className="secondary-action" onClick={onReturn}>{t("Return to Visualize", "返回資料探索")}</button>
+        {!embedded && <button type="button" className="secondary-action" onClick={onReturn}>{t("Return to Visualize", "返回資料探索")}</button>}
       </header>
 
-      <section className="label-quality-controls" aria-label={t("Label quality settings", "標註品質設定")}>
-        <label><span>{t("Model", "模型")}</span><input aria-label={t("Label quality model", "標註品質模型")} value={modelId} readOnly /></label>
-        <label><span>{t("Record type", "分析單位")}</span><input aria-label={t("Label quality record type", "標註品質分析單位")} value={unit === "object" ? t("Objects", "物件") : t("Images", "影像")} readOnly /></label>
-        <label><span>{t("Neighbors per record", "每筆近鄰數")}</span><input aria-label={t("Label quality K", "標註品質近鄰數 K")} type="number" min={1} max={20} value={k} onChange={(event) => setK(Math.max(1, Math.min(20, Number(event.target.value) || 1)))} disabled={loading} /></label>
-        <button type="button" className="primary-action" onClick={() => void calculate()} disabled={!ready || loading} data-testid="label-quality-calculate">
-          {loading ? t("Calculating…", "計算中…") : result ? t("Recalculate", "重新計算") : t("Calculate label quality", "計算類別混淆")}
-        </button>
-      </section>
-
       {!ready && <p className="label-quality-notice" data-testid="label-quality-insufficient">{t("At least three records from two classes are required.", "至少需要三筆資料，且涵蓋兩個類別。")}</p>}
-      {error && <div className="label-quality-error" role="alert">{error}</div>}
+      {loading && <p className="label-quality-notice" role="status">{t("Calculating label quality…", "正在計算標註品質…")}</p>}
+      {error && <div className="label-quality-error" role="alert">{error}<button type="button" onClick={() => void calculate()} disabled={loading}>{t("Retry", "重試")}</button></div>}
       {message && <div className="label-quality-notice" role="status">{message}</div>}
 
       {result && <>
@@ -140,9 +156,19 @@ export default function LabelQualityWorkspace({
           <span><strong>{result.record_count}</strong> {t("records", "筆紀錄")}</span>
           <span><strong>{result.classes.length}</strong> {t("classes", "個類別")}</span>
           <span><strong>{result.mismatch_count}</strong> {t("suspected label issue(s)", "筆疑似標錯")}</span>
-          <span>{result.model_id} · K={result.k} · {result.unit === "object" ? t("object", "物件") : t("image", "影像")}</span>
+          <span>{result.model_id} · {result.unit === "object" ? t("object", "物件") : t("image", "影像")}</span>
         </section>
 
+        <div className="label-quality-tabs" role="group" aria-label={t("Label quality views", "標註品質檢視")}>
+          <button type="button" data-testid="label-quality-tab-confusion" aria-pressed={activeView === "confusion"} onClick={() => setActiveView("confusion")}>
+            🔀 {t("Class confusion / separation", "類別混淆／分離度")}
+          </button>
+          <button type="button" data-testid="label-quality-tab-suspected" aria-pressed={activeView === "suspected"} onClick={() => setActiveView("suspected")}>
+            🩹 {t("Suspected mislabeled", "疑似標錯")}
+          </button>
+        </div>
+
+        <div hidden={activeView !== "confusion"}>
         <div className="label-quality-results-grid">
           <section className="label-quality-matrix-panel" aria-labelledby="label-quality-matrix-title">
             <div className="label-quality-panel-heading">
@@ -189,30 +215,44 @@ export default function LabelQualityWorkspace({
             </ol>
           </section>
         </div>
+        </div>
 
-        <section className="label-quality-candidates" aria-labelledby="label-quality-candidates-title">
+        <section className="label-quality-candidates" aria-labelledby="label-quality-candidates-title" hidden={activeView !== "suspected"}>
           <div className="label-quality-panel-heading">
             <div><div className="eyebrow">{t("HUMAN REVIEW CANDIDATES", "人工覆核候選")}</div><h2 id="label-quality-candidates-title">疑似標錯</h2></div>
             <span>{t(`Showing up to ${result.candidates.length} of ${result.mismatch_count} records where neighbor-majority differs from the current label.`,
               `近鄰多數標籤與目前標籤不同的紀錄共 ${result.mismatch_count} 筆，顯示前 ${result.candidates.length} 筆。`)}</span>
           </div>
           {result.candidates.length ? <>
+            <button type="button" className="primary-action cleanlab-entry-button" data-testid="cleanlab-start"
+              ref={cleanlabTrigger} onClick={(event) => {
+                cleanlabTrigger.current = event.currentTarget;
+                setCleanlabSession({ offset: 0, firstUnreviewed: true });
+              }}>{t("Start CleanLab review", "開始 CleanLab 覆核")}</button>
             <button type="button" className="primary-action" onClick={selectSuspected} data-testid="label-quality-select-candidates">
               {t(`Add top ${result.candidates.length} suspected ${unit === "object" ? "objects" : "records"} to Visualize selection`,
                 `將前 ${result.candidates.length} 筆疑似標錯加到資料探索`)}
             </button>
             <div className="label-quality-candidate-grid" data-testid="label-quality-candidate-grid">
-              {result.candidates.map((item) => <article className="label-quality-candidate" data-testid="label-quality-candidate" key={`${item.index}-${item.own}-${item.suggested}`}>
+              {result.candidates.map((item, candidateOffset) => <article className="label-quality-candidate" data-testid="label-quality-candidate"
+                data-index={item.index} data-candidate-offset={candidateOffset} key={`${item.index}-${item.own}-${item.suggested}`}>
                 <img src={`/api/v1/runs/${encodeURIComponent(runId)}/images/${item.index}/thumbnail`} alt={item.filename} loading="lazy" />
                 <div><strong>{item.own} → {item.suggested}</strong><span>{item.filename}</span><small>{t(
                   `Suggested class in ${(item.suggested_frac * 100).toFixed(0)}% of neighbors · current class ${(item.own_frac * 100).toFixed(0)}%`,
                   `建議類別占近鄰 ${(item.suggested_frac * 100).toFixed(0)}% · 目前類別占 ${(item.own_frac * 100).toFixed(0)}%`)}</small></div>
-                <button type="button" className="secondary-action" onClick={() => onOpenRecord(item.index)}>{t("Open in Visualize", "在資料探索檢視")}</button>
+                <div className="label-quality-candidate-actions">
+                  <button type="button" className="secondary-action" onClick={(event) => {
+                    cleanlabTrigger.current = event.currentTarget;
+                    setCleanlabSession({ offset: candidateOffset, firstUnreviewed: false });
+                  }} data-testid="cleanlab-review-candidate">{t("Review this", "覆核此筆")}</button>
+                  <button type="button" className="secondary-action" onClick={() => onOpenRecord(item.index)}>{t("Open in Visualize", "在資料探索檢視")}</button>
+                </div>
               </article>)}
             </div>
           </> : <p className="label-quality-notice" data-testid="label-quality-no-candidates">{t("No record currently has a different neighbor-majority class.", "目前沒有近鄰多數標籤與原標籤不同的紀錄。")}</p>}
         </section>
       </>}
-    </main>
+      </>}
+    </Root>
   );
 }

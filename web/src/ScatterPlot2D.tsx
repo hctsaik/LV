@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import createPlotlyComponent from "react-plotly.js/factory";
 import Plotly from "plotly.js-dist-min";
 import type { Data, Layout, PlotMouseEvent, PlotSelectionEvent } from "plotly.js";
@@ -11,6 +11,7 @@ import { useUiLanguage } from "./UiLanguage";
 
 const Plot = createPlotlyComponent(Plotly);
 const labelColors = ["#4976d0", "#e08144", "#38a27c", "#9a6cc3", "#c95567", "#718096"];
+type ScatterDragMode = false | "pan" | "zoom" | "select" | "lasso";
 
 function colorMap(points: EmbeddingPoint[], palette: string[]) {
   const labels = [...new Set(points.map((point) => point.label))].sort();
@@ -53,7 +54,13 @@ export default function ScatterPlot2D({
   visualizeDisagreement?: LabelDisagreementView;
 }) {
   const { language, t } = useUiLanguage();
-  const [selectionMode, setSelectionMode] = useState<false | "select" | "lasso">(coveragePresentation ? "select" : false);
+  const [dragMode, setDragMode] = useState<ScatterDragMode>(
+    coveragePresentation ? "select" : visualizeMain ? "pan" : false,
+  );
+  const graphRef = useRef<HTMLElement | null>(null);
+  const hasSelection = selectedIndices.length > 0;
+  const hadSelection = useRef(false);
+  const selectingArea = dragMode === "select" || dragMode === "lasso";
   const colors = coveragePresentation?.colors ?? classColors ?? colorMap(points, labelColors);
   const scores = visualizeDisagreement ? points.map((point) => visualizeDisagreement.scores[point.index]) : colorValues;
   const numericColor = scores !== undefined && scores.length === points.length;
@@ -68,6 +75,16 @@ export default function ScatterPlot2D({
   const selectedCandidatePositions = selectedCandidateIndices
     .map((index) => candidatePoints.findIndex((point) => point.index === index))
     .filter((position) => position >= 0);
+
+  useEffect(() => {
+    const graph = graphRef.current;
+    if (visualizeMain && graph && hadSelection.current && !hasSelection) {
+      const resetLayout: Partial<Layout> & { selections: [] } = { selections: [] };
+      void Plotly.update(graph, { selectedpoints: [null] }, resetLayout, [0]);
+    }
+    hadSelection.current = hasSelection;
+  }, [hasSelection, visualizeMain]);
+
   const data: Data[] = [{
     type: traceType,
     mode: "markers",
@@ -149,7 +166,7 @@ export default function ScatterPlot2D({
     paper_bgcolor: "#ffffff",
     plot_bgcolor: "#ffffff",
     showlegend: false,
-    dragmode: selectionMode,
+    dragmode: dragMode,
     uirevision: viewKey,
     xaxis: { title: { text: axisTitles[0] }, gridcolor: "#e5eaf1", zerolinecolor: "#d7dde7" },
     yaxis: { title: { text: axisTitles[1] }, gridcolor: "#e5eaf1", zerolinecolor: "#d7dde7" },
@@ -165,7 +182,7 @@ export default function ScatterPlot2D({
     if (typeof custom !== "number") return;
     if (point.curveNumber === 1) onToggleCandidateSelection?.(custom);
     else if (onPointerSelect) {
-      if (!selectionMode) onPointerSelect(custom, event.event?.shiftKey ?? false);
+      if (!selectingArea) onPointerSelect(custom, event.event?.shiftKey ?? false);
     } else onToggleSelection(custom);
   }
 
@@ -184,19 +201,21 @@ export default function ScatterPlot2D({
   }
 
   return (
-    <div className="plot-frame plot-frame-2d" data-testid={testIdPrefix === "embedding" ? "embedding-plot" : `${testIdPrefix}-plot`}>
+    <div className={`plot-frame plot-frame-2d${visualizeMain ? " visualize-plot-frame" : ""}`} data-testid={testIdPrefix === "embedding" ? "embedding-plot" : `${testIdPrefix}-plot`}>
       <div className="selection-mode" role="group" aria-label={t("2D selection mode", "2D 選取方式")}>
+        {visualizeMain && <button type="button" aria-pressed={dragMode === "pan"}
+          onClick={() => setDragMode("pan")}>{t("Pan", "平移")}</button>}
         <button
           type="button"
           data-testid={`${testIdPrefix}-selection-mode-box`}
-          aria-pressed={selectionMode === "select"}
-          onClick={() => setSelectionMode("select")}
+          aria-pressed={dragMode === "select"}
+          onClick={() => setDragMode("select")}
         >{t("Box select", "框選")}</button>
         <button
           type="button"
           data-testid={`${testIdPrefix}-selection-mode-lasso`}
-          aria-pressed={selectionMode === "lasso"}
-          onClick={() => setSelectionMode("lasso")}
+          aria-pressed={dragMode === "lasso"}
+          onClick={() => setDragMode("lasso")}
         >{t("Lasso", "套索")}</button>
       </div>
       <Plot
@@ -204,12 +223,18 @@ export default function ScatterPlot2D({
         layout={layout}
         config={{
           ...plotlyToolbar[language], scrollZoom: true, displayModeBar: true,
-          ...(coveragePresentation || testIdPrefix === "block" ? { modeBarButtonsToRemove: ["select2d", "lasso2d"] } : {}),
+          ...(coveragePresentation || visualizeMain || testIdPrefix === "block" ? { modeBarButtonsToRemove: ["select2d", "lasso2d"] } : {}),
         }}
         useResizeHandler
         style={{ width: "100%", height: chartHeight }}
+        onInitialized={(_, graph) => { graphRef.current = graph; }}
         onClick={selectPoint}
         onSelected={selectPoints}
+        onRelayout={visualizeMain ? ({ dragmode }) => {
+          if (dragmode === "pan" || dragmode === "zoom" || dragmode === "select" || dragmode === "lasso") {
+            setDragMode(dragmode);
+          }
+        } : undefined}
       />
       {coveragePresentation || visualizeMain ? (
         <ChartPointControls points={points} selectedIndices={selectedIndices} onToggleSelection={onToggleSelection} testIdPrefix={testIdPrefix}

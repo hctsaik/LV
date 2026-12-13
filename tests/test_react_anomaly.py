@@ -520,6 +520,12 @@ def test_anomaly_score_rank_confirm_reapply_and_heatmap(monkeypatch, tmp_path: P
         heatmap = client.get(f"/api/v1/anomaly/runs/{run_id}/objects/0/heatmap.png")
         assert heatmap.status_code == 200
         assert heatmap.headers["content-type"] == "image/png"
+        with Image.open(BytesIO(heatmap.content)) as heatmap_image:
+            assert heatmap_image.size[0] > 0 and heatmap_image.size[1] > 0
+        heatmap_metadata = client.get(f"/api/v1/anomaly/runs/{run_id}/objects/0/heatmap.json")
+        assert heatmap_metadata.status_code == 200
+        assert heatmap_metadata.json()["grid"] == [1, 2]
+        assert heatmap_metadata.json()["model_id"] == "dinov2_vits14"
         explanation = client.post(f"/api/v1/anomaly/runs/{run_id}/objects/0/explanation", json={
             "expected_revision": 1, "method": "attention", "attention_method": "single_head", "head_index": 1, "grid": True,
         })
@@ -536,6 +542,12 @@ def test_anomaly_score_rank_confirm_reapply_and_heatmap(monkeypatch, tmp_path: P
         output = anomaly_prediction_directory(predicted["prediction_folder"].split(":", 1)[1])
         assert (output / "classes.txt").read_text() == "defect\n"
         assert all(len(line.split()) == 6 for line in (output / "labels" / "target.txt").read_text().splitlines())
+        prediction_id = predicted["prediction_folder"].split(":", 1)[1]
+        prediction_zip = client.get(f"/api/v1/anomaly/predictions/{prediction_id}/export.zip")
+        assert prediction_zip.status_code == 200
+        with ZipFile(BytesIO(prediction_zip.content)) as archive:
+            assert archive.read("classes.txt").decode() == "defect\n"
+            assert archive.read("labels/target.txt") == (output / "labels" / "target.txt").read_bytes()
         visual_run = {"mode": "detector", "records": [{}], "image_paths": [str(image_path)]}
         client.app.state.runs["fixture-detector"] = visual_run
         mining = client.post("/api/v1/runs/fixture-detector/prediction-mining", json={"prediction_folder": predicted["prediction_folder"]})
@@ -555,17 +567,19 @@ def test_anomaly_score_rank_confirm_reapply_and_heatmap(monkeypatch, tmp_path: P
         assert curated.json()["items"][0]["score"] == 0.9
         assert curated.json()["items"][0]["sha256"] == original_sha256
         assert str(image_path) not in curated.text
-        rejected_good = client.post(f"/api/v1/anomaly/runs/{run_id}/curation/items", json={
+        curated_good = client.post(f"/api/v1/anomaly/runs/{run_id}/curation/items", json={
             "expected_revision": 1,
             "indices": [1],
         })
-        assert rejected_good.status_code == 422
-        assert "異常候選" in rejected_good.json()["message"]
+        assert curated_good.status_code == 201, curated_good.text
+        assert (curated_good.json()["added"], curated_good.json()["total"]) == (1, 2)
+        assert curated_good.json()["items"][1]["score"] == 0.1
         archive_response = client.get("/api/v1/curation.zip")
         assert archive_response.status_code == 200
         with ZipFile(BytesIO(archive_response.content)) as archive:
             exported_images = [name for name in archive.namelist() if name.lower().endswith(".png")]
-            assert len(exported_images) == 1
+            assert len(exported_images) == 2
+            assert archive.read(exported_images[0]) == archive.read(exported_images[1])
             exported_bytes = archive.read(exported_images[0])
         assert hashlib.sha256(exported_bytes).hexdigest() == original_sha256
         with Image.open(BytesIO(exported_bytes)) as exported_image:
@@ -617,7 +631,7 @@ def test_anomaly_score_rank_confirm_reapply_and_heatmap(monkeypatch, tmp_path: P
         assert [row["index"] for row in near.json()["items"]] == [1]
         selection = {"expected_revision": 2, "indices": [0, 1], "strategy": "pure"}
         sample_cart = client.post(f"{sampling_api}/curation", json=selection)
-        assert sample_cart.json() == {"added": 1, "skipped": 1, "total": 2}
+        assert sample_cart.json() == {"added": 0, "skipped": 2, "total": 2}
         sent = client.post(f"{sampling_api}/labeling", json=selection)
         assert sent.status_code == 201, sent.text
         assert sent.json()["sent"] == 1 and str(tmp_path) not in sent.text

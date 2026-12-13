@@ -1,6 +1,7 @@
 """Browser checks of task navigation, sample analysis and worker recovery."""
 
 import re
+from io import BytesIO
 from pathlib import Path
 
 import pytest
@@ -364,7 +365,25 @@ def test_previous_result_survives_failed_run_and_source_image_can_be_inspected(b
         perspective.focus()
         page.keyboard.press("Enter")
         expect(camera.get_by_role("status")).to_have_text("Perspective shown")
-        page.wait_for_function("selector => document.querySelector(selector)?.layout.scene.camera.eye.z === 1.42", arg=plot_query)
+        page.wait_for_function("selector => document.querySelector(selector)?.layout.scene.camera.eye.z === 1.85", arg=plot_query)
+
+        plot = page.locator(plot_query)
+        plot.scroll_into_view_if_needed()
+        bounds = plot.bounding_box()
+        assert bounds is not None
+        page.mouse.move(bounds["x"] + bounds["width"] / 2, bounds["y"] + bounds["height"] / 2)
+        page.mouse.down()
+        page.mouse.move(bounds["x"] + bounds["width"] / 2 + 45, bounds["y"] + bounds["height"] / 2 + 20, steps=10)
+        page.mouse.up()
+        page.wait_for_function("selector => Math.abs(document.querySelector(selector)._fullLayout.scene.camera.eye.x - 1.85) > 0.01", arg=plot_query)
+        rotated = plot.evaluate("element => JSON.stringify(element._fullLayout.scene.camera)")
+        initial_width = plot.evaluate("element => element._fullLayout.width")
+        chart.evaluate("element => { element.style.width = '70%'; }")
+        page.wait_for_function("([selector, width]) => document.querySelector(selector)._fullLayout.width < width * 0.9", arg=[plot_query, initial_width])
+        assert plot.evaluate("element => JSON.stringify(element._fullLayout.scene.camera)") == rotated
+        chart.evaluate("element => { element.style.width = ''; }")
+        page.wait_for_function("([selector, width]) => document.querySelector(selector)._fullLayout.width >= width - 1", arg=[plot_query, initial_width])
+        assert plot.evaluate("element => JSON.stringify(element._fullLayout.scene.camera)") == rotated
 
         page.get_by_label("Interface language").select_option("zh-Hant")
         expect(chart.get_by_role("button", name="環繞旋轉", exact=True)).to_have_count(1)
@@ -380,6 +399,33 @@ def test_previous_result_survives_failed_run_and_source_image_can_be_inspected(b
         localized_marker = page.locator("svg.visualize-scatter").get_by_test_id("embedding-point").first
         expect(localized_marker).to_have_accessible_name("選取 part-0.png，類別 surface，資料分割 train")
         expect(localized_marker.locator("title")).to_contain_text("資料分割：train")
+        expect(page.locator("svg.visualize-scatter").locator(".visualize-axis-title")).to_have_text(["投影分量 1", "投影分量 2"])
+
+        page.get_by_role("button", name="清除選取", exact=True).click()
+        ranked_index = 0
+        ranked_thumbnail = page.locator(f'[data-testid="default-ranking-thumbnail"][data-index="{ranked_index}"]')
+        ranked_thumbnail.click()
+        page.get_by_test_id("dimension-3d").click()
+        page.wait_for_function("""([selector, index]) => document.querySelector(selector)?.data
+            ?.some(trace => trace.marker?.symbol === 'circle-open' && trace.customdata?.[0]?.[0] === index)""",
+            arg=[plot_query, ranked_index])
+        expect(page.get_by_test_id("selection-count")).to_have_text("已選 0 筆")
+
+        unavailable_index = 2  # Its thumbnail was visible, but its full image has not been opened.
+        page.route(f"**/images/{unavailable_index}", lambda route: route.fulfill(status=404))
+        chart_plot = page.locator(plot_query)
+        chart_plot.evaluate("""(plot, index) => plot.emit('plotly_click', {
+            points: [{ curveNumber: 0, customdata: [index] }], event: { shiftKey: false }
+        })""", unavailable_index)
+        expect(page.get_by_test_id("selection-count")).to_have_text("已選 1 筆")
+        expect(page.get_by_test_id("selected-image-name")).to_have_text(f"part-{unavailable_index}.png")
+        expect(page.get_by_role("alert").filter(has_text="無法載入這張影像")).to_be_visible()
+        expect(page.get_by_test_id("selected-image")).to_be_hidden()
+        chart_plot.evaluate("""(plot, index) => plot.emit('plotly_click', {
+            points: [{ curveNumber: 0, customdata: [index] }], event: { shiftKey: false }
+        })""", ranked_index)
+        expect(page.get_by_test_id("selected-image")).to_have_js_property("naturalWidth", 80)
+        expect(page.get_by_role("alert").filter(has_text="無法載入這張影像")).to_have_count(0)
         browser.close()
 
 
@@ -435,6 +481,7 @@ def test_visualize_svg_viewport_zoom_pan_reset_and_box_selection(base_url, tmp_p
         target = max(initial, key=lambda index: (initial[index][0] - origin_x) ** 2 + (initial[index][1] - origin_y) ** 2)
         plot.locator(f'[data-index="{original}"]').click()
         expect(thumbnail).to_have_attribute("data-index", original)
+        expect(page.get_by_test_id("selected-image")).to_have_attribute("src", re.compile(f"/images/{original}$"))
 
         chart.get_by_role("button", name="Zoom to area", exact=True).click()
         plot.scroll_into_view_if_needed()
@@ -457,6 +504,7 @@ def test_visualize_svg_viewport_zoom_pan_reset_and_box_selection(base_url, tmp_p
         drag_around(positions()[target], 12)
         expect(thumbnail).to_have_attribute("data-index", target)
         expect(selection).to_have_text("1 selected")
+        expect(page.get_by_test_id("selected-image")).to_have_count(0)
 
         reset.press("Enter")
         expect(plot.get_by_test_id("embedding-point")).to_have_count(6)
@@ -484,15 +532,21 @@ def test_visualize_svg_viewport_zoom_pan_reset_and_box_selection(base_url, tmp_p
 
 
 def test_visualize_uses_webgl_above_legacy_point_threshold(base_url):
-    """Stable data IDs and keyboard selection survive switching between renderers."""
+    """WebGL point clicks immediately inspect the selected crop and keep stable data IDs."""
     records = [
-        {"index": index, "filename": f"image-{index}.png", "label": "one" if index % 2 else "two", "split": "train"}
+        {
+            "index": index, "filename": f"image-{index}.png",
+            "label": "one" if index % 2 else "two", "split": "train",
+            "class_id": index % 2, "obj_index": 0, "bbox": [0.5, 0.5, 0.25, 0.25],
+            "score": None, "short_px": 16,
+        }
         for index in range(2001)
     ]
     points = [dict(record, x=index % 37, y=index // 37, z=0) for index, record in enumerate(records)]
     model, run_id = "fixture-model", "large-run"
     run = {
-        "mode": "classifier", "unit": "image", "object_policy": None, "class_names": [],
+        "mode": "detector", "unit": "object", "object_policy": {"pad": 0.12, "target_res": 224, "head": "cls"},
+        "class_names": ["two", "one"],
         "model_id": model, "models": [model], "method": "pca", "methods": ["pca"],
         "records": records, "points": points, "views": [{"model_id": model, "method": "pca", "points": points}],
         "embedding_shapes": {model: [len(records), 3]}, "embedding_shape": [len(records), 3],
@@ -501,13 +555,20 @@ def test_visualize_uses_webgl_above_legacy_point_threshold(base_url):
     }
     job = {"job_id": "large-job", "state": "completed", "done": len(records), "total": len(records),
            "phase": "completed", "percent": 100, "message": "Completed", "run_id": run_id, "error": None, "can_cancel": False}
+    crop = BytesIO()
+    Image.new("RGB", (16, 16), (68, 126, 201)).save(crop, "JPEG")
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
         page = browser.new_page(viewport={"width": 1440, "height": 900})
         page.route("**/api/v1/visualize/jobs", lambda route: route.fulfill(status=202, json={"job_id": "large-job"}))
         page.route("**/api/v1/jobs/large-job", lambda route: route.fulfill(json=job))
         page.route("**/api/v1/runs/large-run", lambda route: route.fulfill(json=run))
+        page.route("**/api/v1/runs/large-run/images/*/crop", lambda route: route.fulfill(
+            body=crop.getvalue(), content_type="image/jpeg",
+        ))
         page.goto(base_url)
+        page.get_by_test_id("analysis-mode").select_option("detector")
+        page.get_by_test_id("detector-unit").select_option("object")
         page.get_by_test_id("projection-sumap").uncheck()
         page.get_by_test_id("projection-pca").check()
         folder = page.get_by_role("textbox", name="Image folder", exact=True)
@@ -517,21 +578,42 @@ def test_visualize_uses_webgl_above_legacy_point_threshold(base_url):
         expect(page.get_by_text("WebGL acceleration is active.", exact=False)).to_be_visible()
         page.wait_for_function("document.querySelector('.js-plotly-plot')?.data?.[0]?.type === 'scattergl'")
         plot = page.get_by_test_id("embedding-plot")
+
+        def expect_crop(index: int) -> None:
+            expect(page.get_by_test_id("selected-image-name")).to_have_text(f"image-{index}.png")
+            expect(page.get_by_test_id("selected-image")).to_have_attribute(
+                "src", f"/api/v1/runs/large-run/images/{index}/crop",
+            )
+            page.wait_for_function("""index => {
+                const preview = document.querySelector('[data-testid="selected-image"]');
+                return preview?.src.endsWith(`/images/${index}/crop`) && preview.naturalWidth === 16;
+            }""", arg=index)
+
         plot.get_by_test_id("embedding-point").first.press("Enter")
         expect(page.get_by_test_id("selection-count")).to_have_text("1 selected")
-        expect(page.get_by_test_id("selected-image-name")).to_have_text("image-0.png")
+        expect_crop(0)
         surface = plot.locator(".js-plotly-plot")
         surface.scroll_into_view_if_needed()
 
-        def click_point(index: int, *, shift: bool = False) -> None:
+        def wait_for_drag_mode(mode: str) -> None:
+            page.wait_for_function(
+                """mode => document.querySelector('[data-testid="embedding-plot"] .js-plotly-plot')
+                                ?._fullLayout?.dragmode === mode""",
+                arg=mode,
+            )
+
+        def point_position(index: int):
             surface.scroll_into_view_if_needed()
-            x, y = surface.evaluate("""(chart, index) => {
+            return surface.evaluate("""(chart, index) => {
                 const box = chart.getBoundingClientRect();
                 const { xaxis, yaxis } = chart._fullLayout;
                 const [series] = chart.data;
                 return [box.left + xaxis._offset + xaxis.l2p(series.x[index]),
                         box.top + yaxis._offset + yaxis.l2p(series.y[index])];
             }""", index)
+
+        def click_point(index: int, *, shift: bool = False) -> None:
+            x, y = point_position(index)
             page.mouse.move(x, y)
             expect(surface.locator(".hoverlayer")).to_contain_text(f"image-{index}.png")
             if shift:
@@ -540,22 +622,77 @@ def test_visualize_uses_webgl_above_legacy_point_threshold(base_url):
             if shift:
                 page.keyboard.up("Shift")
 
+        def select_area(first: int, columns: int, rows: int, *, lasso: bool = False) -> None:
+            wait_for_drag_mode("lasso" if lasso else "select")
+            expected = {first + column + 37 * row for row in range(rows) for column in range(columns)}
+            top_left = point_position(first)
+            bottom_right = point_position(max(expected))
+            next_column = point_position(first + 1)
+            next_row = point_position(first + 37)
+            gap_x = abs(next_column[0] - top_left[0]) / 3
+            gap_y = abs(next_row[1] - top_left[1]) / 3
+            left = min(top_left[0], bottom_right[0]) - gap_x
+            right = max(top_left[0], bottom_right[0]) + gap_x
+            top = min(top_left[1], bottom_right[1]) - gap_y
+            bottom = max(top_left[1], bottom_right[1]) + gap_y
+            page.mouse.move(left, top)
+            page.mouse.down()
+            if lasso:
+                for x, y in ((right, top), (right, bottom), (left, bottom), (left, top)):
+                    page.mouse.move(x, y, steps=5)
+            else:
+                page.mouse.move(right, bottom, steps=8)
+            page.mouse.up()
+            gallery = page.locator(".detail-card").get_by_test_id("selection-gallery").get_by_test_id("selection-thumbnail")
+            expect(gallery).to_have_count(len(expected))
+            assert set(gallery.evaluate_all("items => items.map(item => Number(item.dataset.index))")) == expected
+            expect(page.get_by_test_id("selected-image")).to_have_count(0)
+
         click_point(784)
         expect(page.get_by_test_id("selection-count")).to_have_text("1 selected")
-        expect(page.get_by_test_id("selected-image-name")).to_have_count(0)
-        page.locator('[data-testid="selection-thumbnail"][data-index="784"]').click()
-        expect(page.get_by_test_id("selected-image-name")).to_have_text("image-784.png")
+        expect_crop(784)
+        page.get_by_role("button", name="Close image inspection", exact=True).click()
+        expect(page.get_by_test_id("selected-image")).to_have_count(0)
         click_point(784)
-        expect(page.get_by_test_id("selected-image-name")).to_have_text("image-784.png")
+        expect(page.get_by_test_id("selection-count")).to_have_text("1 selected")
+        expect_crop(784)
         click_point(1011, shift=True)
         expect(page.get_by_test_id("selection-count")).to_have_text("2 selected")
-        expect(page.get_by_test_id("selected-image-name")).to_have_count(0)
-        page.locator('[data-testid="selection-thumbnail"][data-index="1011"]').click()
-        expect(page.get_by_test_id("selected-image-name")).to_have_text("image-1011.png")
+        expect_crop(1011)
         click_point(1011, shift=True)
         expect(page.get_by_test_id("selection-count")).to_have_text("1 selected")
-        expect(page.get_by_test_id("selected-image-name")).to_have_count(0)
+        expect_crop(784)
+
+        plot.get_by_test_id("embedding-selection-mode-box").click()
+        select_area(784, 3, 6)
+        clear_selection = page.get_by_role("button", name="Clear selection", exact=True)
+        clear_selection.click()
+        expect(page.get_by_test_id("selection-count")).to_have_text("0 selected")
+        expect(surface.locator(".selectionlayer path")).to_have_count(0)
+        assert not surface.evaluate("plot => plot.layout.selections?.length")
+        plot.get_by_role("group", name="2D selection mode").get_by_role("button", name="Pan", exact=True).click()
+        wait_for_drag_mode("pan")
+        click_point(784)
+        expect_crop(784)
+
+        lasso = plot.get_by_test_id("embedding-selection-mode-lasso")
+        lasso.click()
+        select_area(1011, 3, 6, lasso=True)
+        surface.locator('[data-attr="dragmode"][data-val="zoom"]').click()
+        expect(lasso).to_have_attribute("aria-pressed", "false")
+        wait_for_drag_mode("zoom")
+        click_point(784)
+        expect_crop(784)
+
+        page.get_by_label("Interface language").select_option("zh-Hant")
+        expect(surface.locator(".xtitle")).to_have_text("投影分量 1")
+        expect(surface.locator(".ytitle")).to_have_text("投影分量 2")
+        page.get_by_label("介面語言").select_option("en")
         page.get_by_label("Filter by class").select_option("two")
         expect(plot.locator("svg.visualize-scatter")).to_be_visible()
         expect(page.get_by_test_id("selection-count")).to_have_text("1 selected")
+        expect_crop(784)
+        clear_selection.click()
+        expect(page.get_by_test_id("selection-count")).to_have_text("0 selected")
+        expect(page.get_by_test_id("selected-image")).to_have_count(0)
         browser.close()

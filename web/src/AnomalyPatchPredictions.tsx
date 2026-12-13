@@ -39,6 +39,25 @@ export default function AnomalyPatchPredictions({ run, disabled, onOpen }: {
     }
   }
 
+  async function downloadPredictions() {
+    if (!result) return;
+    setBusy(true);
+    setError("");
+    try {
+      const blob = await api.anomalyPatchPredictionsDownload(result.prediction_folder);
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = "anomaly_yolo_predictions.zip";
+      anchor.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : t("Could not download the predictions.", "無法下載 YOLO 預標。"));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return <details className="anomaly-card" data-testid="anomaly-patch-predictions">
     <summary>{t("Generate YOLO predictions from patch heatmaps", "由異常熱圖產生 YOLO 預標")}</summary>
     {run.score_mode === "patch" ? <div className="anomaly-sampling-content">
@@ -50,6 +69,7 @@ export default function AnomalyPatchPredictions({ run, disabled, onOpen }: {
         {result && onOpen && <button type="button" className="secondary-action" data-testid="anomaly-patch-to-visualize" disabled={disabled || busy} onClick={() => onOpen(result.prediction_folder)}>{t("Use predictions in Visualize", "到 Visualize 挖錯")}</button>}
       </div>
       {result && <p role="status">{t(`${result.n_boxes} predicted boxes across ${result.n_images} images.`, `已從 ${result.n_images} 張影像產生 ${result.n_boxes} 個預標框。`)}</p>}
+      {result && <button type="button" className="secondary-action" disabled={disabled || busy} onClick={() => void downloadPredictions()}>{t("Download YOLO predictions ZIP", "下載 YOLO 預標 ZIP")}</button>}
       {status && <p role="status">{status}</p>}
       {error && <p role="alert">{error}</p>}
     </div> : <p>{t("Choose Patch scoring when building the Normal Bank to produce YOLO predictions.", "建模時選擇「局部區塊分數」，即可從異常熱圖產生 YOLO 預標。")}</p>}
