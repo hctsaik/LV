@@ -21,7 +21,7 @@
 
 - [x] 4.1 API 驗收案例通過：`python -m pytest -q tests/test_react_label_quality.py tests/test_cleanlab_review_store.py`，7 passed。
 - [x] 4.2 Playwright React 案例通過：固定向量、實際 YOLO 標註與物件框流程在完整命令下 2 passed；真實 DINOv2 parity 測試因缺少模型權重略過。Playwright 使用 Annotation workspace 已安裝的套件路徑。
-- [ ] 4.3 NativeApp 驗收未驗證：可用的 NativeApp Evaluation 顯示舊來源 commit `6b5d15677485e13928b1f43a5033230a76201c54`，與 LV 工作分支 `aac1b699becc94919efcceebe034077a041ecefe` 不同；記住的本機資料夾授權也已失效，分析按鈕停用，因此無法用它驗收此工作樹版本。
+- [ ] 4.3 NativeApp 實際操作驗收未驗證：NativeApp Evaluation 可開啟，但目前 LV host `127.0.0.1:61537` 執行 `/Users/heather/Library/Application Support/NativeApp LV Runtime/releases/lv-align-6b5d156/integration/adapter/lv_http_entry.py`（來源 commit `6b5d15677485e13928b1f43a5033230a76201c54`），不是實作提交 `7251eac8867d13e5342355354cc2923c0c3ceab4`。該 App 記住的資料夾授權已失效，分析按鈕停用。管理中心只接受完整 `.napkg.zip` 更新包；此工作區沒有 NativeApp 套件建置器或符合實作提交的更新包，因此無法在不替換已安裝版本的情況下安全載入本次程式。
 - [x] 4.4 記錄最終結果：OpenSpec strict 驗證有效、React build 成功、API／SQLite 7 passed、Playwright 2 passed／1 skipped；NativeApp 與真實 DINOv2 parity 分別因舊 App build／缺少權重而未驗證。
 
 ### API 驗收案例
