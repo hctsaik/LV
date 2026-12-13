@@ -21,8 +21,8 @@
 
 - [x] 4.1 API 驗收案例通過：`python -m pytest -q tests/test_react_label_quality.py tests/test_cleanlab_review_store.py`，7 passed。
 - [x] 4.2 Playwright React 案例通過：固定向量、實際 YOLO 標註與物件框流程在完整命令下 2 passed；真實 DINOv2 parity 測試因缺少模型權重略過。Playwright 使用 Annotation workspace 已安裝的套件路徑。
-- [ ] 4.3 NativeApp 實際操作驗收未驗證：NativeApp Evaluation 可開啟，但目前 LV host `127.0.0.1:61537` 執行 `/Users/heather/Library/Application Support/NativeApp LV Runtime/releases/lv-align-6b5d156/integration/adapter/lv_http_entry.py`（來源 commit `6b5d15677485e13928b1f43a5033230a76201c54`），不是實作提交 `7251eac8867d13e5342355354cc2923c0c3ceab4`。該 App 記住的資料夾授權已失效，分析按鈕停用。管理中心只接受完整 `.napkg.zip` 更新包；此工作區沒有 NativeApp 套件建置器或符合實作提交的更新包，因此無法在不替換已安裝版本的情況下安全載入本次程式。
-- [x] 4.4 記錄最終結果：OpenSpec strict 驗證有效、React build 成功、API／SQLite 7 passed、Playwright 2 passed／1 skipped；NativeApp 與真實 DINOv2 parity 分別因舊 App build／缺少權重而未驗證。
+- [ ] 4.3 NativeApp 部分實際操作驗收：已匯入並啟動 VisualLatent 0.2.3；視窗顯示 build `261213_1006`、來源 commit `7251eac8`，`127.0.0.1:54301` 回報本機已連線。先前 `WORKER_START_FAILED` 來自舊整合 adapter 對 `nativeapp_stream_proxy` 的匯入錯誤；改用 runtime release `lv-align-6ee603a` 的公開 `nativeapp_sdk.local_web_host.serve_local_web` adapter 後啟動成功。NativeApp 內 8 張影像範例完成分析，CleanLab 顯示 8 筆候選，已查看原圖並成功保存四種決定各一筆。物件級 YOLO NativeApp 驗收仍未完成：NativeApp 資料夾選擇器未返回可用授權；手動加入的暫存 YOLO 資料夾因此不能分析，未驗證實際框線顯示與物件級覆核。此限制不影響瀏覽器端 B2 的固定向量 YOLO 框線驗收。
+- [x] 4.4 記錄最終結果：OpenSpec strict 驗證有效、React build 成功、API／SQLite 7 passed、Playwright 2 passed／1 skipped。NativeApp 啟動及影像級 CleanLab 操作通過；NativeApp 物件級 YOLO 尚未驗證；真實 DINOv2 parity 測試因缺少模型權重略過。
 
 ### API 驗收案例
 
