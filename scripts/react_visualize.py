@@ -14,6 +14,7 @@ from sklearn.decomposition import PCA
 
 from _utils import extract_embeddings, load_model, yaml_class_names
 from interaction import compute_label_disagreement_with_pairs, compute_outlier_scores
+from cleanlab_export import capture_inventory
 from cleanlab_review_store import capture_review_dependencies, dependencies_current
 from manifest import (
     manifest_path_for,
@@ -432,6 +433,7 @@ def run_image_visualization(
         raise VisualizationInputError("NO_IMAGES", "No images were found in the selected folders.")
 
     readable, unreadable = partition_readable([record["path"] for record in records])
+    inventory = capture_inventory(resolved_folders, records, mode == "detector", unreadable, check_cancelled)
     readable_keys = {str(path.resolve()) for path in readable}
     records = [record for record in records if str(Path(record["path"]).resolve()) in readable_keys]
     if not records:
@@ -719,6 +721,7 @@ def run_image_visualization(
         },
         "image_paths": [Path(record["path"]).resolve() for record in records],
         "_yolo_label_paths": [label_paths.get(record["path"]) for record in records] if mode == "detector" else [],
+        "_cleanlab_inventory": inventory,
         "_cleanlab_record_dependencies": cleanlab_record_dependencies or [[] for _ in records],
         "_cleanlab_source_dependencies": cleanlab_source_dependencies,
         # Keep the content identity aligned with the manifest keys used by

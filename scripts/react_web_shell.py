@@ -62,6 +62,7 @@ from interaction import (
 from curation_store import CurationStore, CurationStoreError, curation_item_id
 from react_visualize_setup import VisualizeSetup, VisualizeSetupStore
 from fp_case_store import FalsePositiveCaseStore, public_case, utc_now as fp_case_utc_now
+from cleanlab_export_api import register_exports
 from cleanlab_review_store import (
     CleanLabReviewStore,
     CleanLabStoreConflict,
@@ -4274,6 +4275,8 @@ def create_app(
             ranking_scores = result.pop("_ranking_scores", {})
             run = {key: value for key, value in result.items() if key != "image_paths"}
             run["image_paths"] = result["image_paths"]
+            run["_cleanlab_grants"] = list(job.request.folder_grant_ids)
+            run["_cleanlab_folders"] = list(job.request.folders)
             with app.state.lock:
                 # Retain high-dimensional vectors only for the active visual run;
                 # old run summaries stay readable without pinning model arrays.
@@ -4452,7 +4455,6 @@ def create_app(
     def create_visualization_job(request: CreateVisualizationJob) -> dict:
         return queue_visualization(request.model_copy(update={
             "folders": _resolve_request_folders(request),
-            "folder_grant_ids": [],
         }))
 
     @app.post("/api/v1/visualize/demo", status_code=202)
@@ -8947,6 +8949,8 @@ def create_app(
                 store = CleanLabReviewStore(cleanlab_database_path())
                 app.state.cleanlab_review_store = store
             return store
+
+    register_exports(app, cleanlab_review_store, _resolve_nativeapp_folder_list)
 
     def cleanlab_current_candidates(run_id: str, model_id: str):
         try:
