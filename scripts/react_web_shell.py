@@ -270,7 +270,7 @@ class CreateLabelQualityRequest(BaseModel):
     k: int = Field(default=10, ge=1, le=20)
 
 
-class CleanLabReviewSaveRequest(BaseModel):
+class CleanLabReviewSaveRequest(BaseModel, extra="forbid"):
     model_id: str = Field(min_length=1, max_length=128)
     snapshot_id: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
     expected_revision: int = Field(ge=0)
@@ -278,27 +278,27 @@ class CleanLabReviewSaveRequest(BaseModel):
     decision: Literal["accept_suggestion", "keep_original", "relabel", "defer", "exclude"]
     suggested_label: str = Field(min_length=1, max_length=256)
     label: str | None = Field(default=None, max_length=256)
-    ranking_source: Literal["knn", "oof"] = "knn"
+    ranking_source: Literal["knn"] = "knn"
     ranking_id: str | None = Field(default=None, min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
 
 
-class CleanLabRestoreRequest(BaseModel):
+class CleanLabRestoreRequest(BaseModel, extra="forbid"):
     snapshot_id: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
     expected_revision: int = Field(ge=0)
     target_revision: int = Field(ge=0)
     operation_id: str = Field(min_length=1, max_length=128)
 
 
-class CleanLabBatchItemRequest(BaseModel):
+class CleanLabBatchItemRequest(BaseModel, extra="forbid"):
     record_id: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
     expected_revision: int = Field(ge=0)
     suggested_label: str = Field(min_length=1, max_length=256)
 
 
-class CleanLabBatchPreviewRequest(BaseModel):
+class CleanLabBatchPreviewRequest(BaseModel, extra="forbid"):
     snapshot_id: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
     model_id: str = Field(min_length=1, max_length=128)
-    ranking_source: Literal["knn", "oof"] = "knn"
+    ranking_source: Literal["knn"] = "knn"
     ranking_id: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
     decision: Literal["accept_suggestion", "keep_original", "relabel", "defer", "exclude"]
     label: str | None = Field(default=None, max_length=256)
@@ -8779,15 +8779,22 @@ def create_app(
         if not paths or len(paths) != len(expected_hashes):
             return False
         try:
-            return all(
-                Path(path).is_file() and _sha256_file(Path(path)) == expected
-                for path, expected in zip(paths, expected_hashes)
-            )
+            digests = {}
+            for path, expected in zip(paths, expected_hashes, strict=True):
+                resolved = Path(path).resolve(strict=True)
+                if resolved not in digests:
+                    digests[resolved] = _sha256_file(resolved)
+                if digests[resolved] != expected:
+                    return False
+            return True
         except OSError:
             return False
 
     @app.post("/api/v1/runs/{run_id}/label-quality")
     def create_label_quality_result(run_id: str, request: CreateLabelQualityRequest) -> dict:
+        return label_quality_result(run_id, request, validate_images=True)
+
+    def label_quality_result(run_id: str, request: CreateLabelQualityRequest, *, validate_images: bool) -> dict:
         with app.state.lock:
             run = app.state.runs.get(run_id)
             if run is None:
@@ -8833,7 +8840,7 @@ def create_app(
                 "message": "The run's original high-dimensional features are incomplete or invalid.",
                 "request_id": uuid.uuid4().hex,
             })
-        if not diagnostic_run_sources_current(run_snapshot):
+        if validate_images and not diagnostic_run_sources_current(run_snapshot):
             raise HTTPException(status_code=409, detail={
                 "code": "STALE_LABEL_QUALITY_SOURCE",
                 "message": "A source image changed after this Visualize run. Run Visualize again before label review.",
@@ -8869,7 +8876,7 @@ def create_app(
 
         with app.state.lock:
             still_current = app.state.current_run_id == run_id
-        if not still_current or not diagnostic_run_sources_current(run_snapshot):
+        if not still_current or (validate_images and not diagnostic_run_sources_current(run_snapshot)):
             raise HTTPException(status_code=409, detail={
                 "code": "STALE_LABEL_QUALITY_SOURCE",
                 "message": "Visualize changed or a source image changed during label review. Run Visualize again.",
@@ -8920,6 +8927,9 @@ def create_app(
                 and int(current.get("_cleanlab_label_version", 0)) == label_version
             )
             if still_current:
+                # Concurrent misses must publish one matching summary/ranking pair.
+                if cache_key in app.state.label_quality_results:
+                    return app.state.label_quality_results[cache_key]
                 app.state.label_quality_results[cache_key] = response
                 app.state.label_quality_full_candidates[cache_key] = full_candidates
         if not still_current:
@@ -8940,8 +8950,10 @@ def create_app(
 
     def cleanlab_current_candidates(run_id: str, model_id: str):
         try:
-            quality = create_label_quality_result(
-                run_id, CreateLabelQualityRequest(model_id=model_id, k=10),
+            # review_identity checks images and annotations together before any
+            # CleanLab result is returned. Keep the public summary checks separate.
+            quality = label_quality_result(
+                run_id, CreateLabelQualityRequest(model_id=model_id, k=10), validate_images=False,
             )
         except HTTPException as exc:
             detail = exc.detail if isinstance(exc.detail, dict) else {}
@@ -8962,6 +8974,9 @@ def create_app(
                 })
             run_snapshot = copy.deepcopy(run)
             label_version = int(run_snapshot.get("_cleanlab_label_version", 0))
+            if app.state.label_quality_results.get((run_id, model_id, 10, label_version)) is not quality:
+                raise HTTPException(status_code=409, detail="The label ranking changed. Reload the list.")
+            features = app.state.raw_embeddings[run_id][model_id]
             full_candidates = copy.deepcopy(app.state.label_quality_full_candidates.get(
                 (run_id, model_id, 10, label_version),
             ))
@@ -8978,17 +8993,33 @@ def create_app(
                 "message": "An image, annotation, or class mapping changed after this Visualize run. Run the analysis again.",
                 "request_id": uuid.uuid4().hex,
             })
+        ranking = {
+            "version": 1, "snapshot_id": identity["snapshot_id"], "model_id": model_id,
+            "ranking_source": "knn", "k": quality["k"],
+            "features": hashlib.sha256(np.ascontiguousarray(features, dtype=np.float32)).hexdigest(),
+            "candidates": full_candidates,
+        }
+        identity["ranking_id"] = hashlib.sha256(json.dumps(
+            ranking, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+        ).encode()).hexdigest()
         return quality, run_snapshot, full_candidates, identity
 
     def cleanlab_valid_labels(run_snapshot: dict, quality: dict) -> list[str]:
         source_labels = [str(value) for value in run_snapshot.get("class_names", [])]
         if not source_labels:
             return [str(value) for value in quality.get("classes", [])]
-        if len(source_labels) != len(set(source_labels)):
+        allowed = set(source_labels)
+        if len(allowed) != len(source_labels) or any(not name.strip() for name in allowed):
             return []
-        observed = {str(record.get("label") or "") for record in run_snapshot.get("records", [])}
-        if not observed.issubset(set(source_labels)):
-            return []
+        for record in run_snapshot.get("records", []):
+            label = str(record.get("label") or "")
+            if label not in allowed:
+                return []
+            class_id = record.get("class_id")
+            if run_snapshot.get("unit") == "object" and class_id is not None:
+                if (type(class_id) is not int or not 0 <= class_id < len(source_labels)
+                        or source_labels[class_id] != label):
+                    return []
         return source_labels
 
     @app.get("/api/v1/runs/{run_id}/cleanlab/candidates")
@@ -9008,8 +9039,7 @@ def create_app(
         quality, run_snapshot, full_candidates, identity = cleanlab_current_candidates(run_id, model_id)
         store = cleanlab_review_store()
         try:
-            saved = store.list_snapshot(identity["snapshot_id"])
-            revisions = store.list_revisions(identity["snapshot_id"])
+            saved, revisions = store.snapshot_state(identity["snapshot_id"])
         except (sqlite3.Error, OSError) as exc:
             logger.exception("LV CleanLab review store could not be read")
             raise HTTPException(status_code=500, detail={
@@ -9021,14 +9051,7 @@ def create_app(
         if status is not None and status not in valid_statuses:
             raise HTTPException(status_code=422, detail="Unknown CleanLab review status.")
         record_ids = {index: record_id for record_id, index in identity["record_ids"].items()}
-        ranking_payload = {
-            "version": 1, "snapshot_id": identity["snapshot_id"], "model_id": model_id,
-            "ranking_source": ranking_source, "k": int(quality["k"]),
-            "candidates": [[record_ids.get(int(item["index"])), item["suggested"]] for item in full_candidates],
-        }
-        ranking_current = hashlib.sha256(json.dumps(
-            ranking_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
-        ).encode("utf-8")).hexdigest()
+        ranking_current = identity["ranking_id"]
         if ranking_id is not None and ranking_id != ranking_current:
             raise HTTPException(status_code=409, detail={
                 "code": "CLEANLAB_STALE_RANKING", "message": "This CleanLab ranking has changed. Reload the candidate list.",
@@ -9112,10 +9135,7 @@ def create_app(
         quality, run_snapshot, full_candidates, identity = cleanlab_current_candidates(run_id, model_id)
         if snapshot_id != identity["snapshot_id"]:
             raise HTTPException(status_code=409, detail={"code": "CLEANLAB_STALE_SOURCE", "message": "The source snapshot changed."})
-        ranking_page = cleanlab_candidates(
-            run_id, model_id, 0, 1, None, None, None, None, None, ranking_source, None,
-        )
-        if ranking_page["ranking_id"] != ranking_id:
+        if identity["ranking_id"] != ranking_id:
             raise HTTPException(status_code=409, detail={"code": "CLEANLAB_STALE_RANKING", "message": "The CleanLab ranking changed."})
         index = identity["record_ids"].get(record_id)
         candidate = next((item for item in full_candidates if int(item["index"]) == index), None)
@@ -9149,6 +9169,7 @@ def create_app(
                 "record_id": index_record_ids[item_index], "index": item_index,
                 "filename": str(record.get("filename") or paths[item_index].name),
                 "obj_index": record.get("obj_index"), "label": labels[item_index],
+                "bbox": record.get("bbox") if run_snapshot.get("unit") == "object" else None,
                 "cosine": float(similarities[item_index]), "in_vote": in_vote,
                 "same_image": paths[item_index] == paths[index],
             }
@@ -9163,11 +9184,11 @@ def create_app(
 
         voters = [example(item_index, True) for item_index in neighbors]
         store = cleanlab_review_store()
-        saved = store.get(snapshot_id, record_id)
+        saved, revisions = store.snapshot_state(snapshot_id, record_id)
         return {
             "snapshot_id": snapshot_id, "ranking_id": ranking_id,
-            "record_id": record_id, "record_revision": store.record_revision(snapshot_id, record_id),
-            "review": saved, "effective_k": len(neighbors), "vote_counts": vote_counts,
+            "record_id": record_id, "record_revision": revisions.get(record_id, 0),
+            "review": saved.get(record_id), "effective_k": len(neighbors), "vote_counts": vote_counts,
             "consensus": consensus, "voters": voters,
             "own_examples": closest(str(candidate["own"])),
             "suggested_examples": closest(str(candidate["suggested"])),
@@ -9188,11 +9209,7 @@ def create_app(
                 "message": "The source snapshot changed. Run Visualize again before saving this review.",
                 "request_id": uuid.uuid4().hex,
             })
-        ranking_page = cleanlab_candidates(
-            run_id, request.model_id, 0, 1, None, None, None, None, None,
-            request.ranking_source, None,
-        )
-        current_ranking_id = ranking_page["ranking_id"]
+        current_ranking_id = identity["ranking_id"]
         if request.ranking_id is not None and request.ranking_id != current_ranking_id:
             raise HTTPException(status_code=409, detail={
                 "code": "CLEANLAB_STALE_RANKING", "message": "This CleanLab ranking has changed. Reload the candidate before saving.",
@@ -9271,7 +9288,7 @@ def create_app(
                     model_id=request.model_id,
                     k=int(quality["k"]),
                     ranking_source=request.ranking_source,
-                    ranking_id=current_ranking_id,
+                    ranking_id=request.ranking_id,
                 )
             except CleanLabStoreConflict as exc:
                 raise HTTPException(status_code=409, detail={
@@ -9329,14 +9346,14 @@ def create_app(
             raise HTTPException(status_code=404, detail="CleanLab record not found")
         store = cleanlab_review_store()
         try:
-            current_revision = store.record_revision(snapshot_id, record_id)
             history = store.history(snapshot_id, record_id)
+            current_revision = history[0]["revision"] if history else 0
         except (sqlite3.Error, OSError) as exc:
             raise HTTPException(status_code=500, detail={"code": "CLEANLAB_STORE_UNAVAILABLE", "message": "The local review history could not be read."}) from exc
         for item in history:
             item["can_restore"] = item["revision"] < current_revision and item["restorable"]
-        if current_revision > 0:
-            history.append({"revision": 0, "action": "initial_unreviewed", "decision": None,
+        if history and history[-1]["revision"] == 1:
+            history.append({"record_id": record_id, "revision": 0, "action": "initial_unreviewed", "decision": None,
                             "original_label": str(run_snapshot["records"][index].get("label") or ""),
                             "suggested_label": "", "resolved_label": None, "model_id": "", "k": 10,
                             "updated_at": None, "ranking_source": "knn", "batch_id": None,
@@ -9362,11 +9379,16 @@ def create_app(
             raise HTTPException(status_code=404, detail="CleanLab record not found")
         record = run_snapshot["records"][index]
         try:
-            review, revision = cleanlab_review_store().restore(
-                snapshot_id=request.snapshot_id, record_id=record_id,
-                expected_revision=request.expected_revision, target_revision=request.target_revision,
-                operation_id=request.operation_id, original_label=str(record.get("label") or ""),
-            )
+            with app.state.lock:
+                current = app.state.runs.get(run_id)
+                verified = review_identity(current) if current and app.state.current_run_id == run_id else None
+                if not verified or verified["snapshot_id"] != request.snapshot_id:
+                    raise HTTPException(status_code=409, detail="The source snapshot changed before saving.")
+                review, revision = cleanlab_review_store().restore(
+                    snapshot_id=request.snapshot_id, record_id=record_id,
+                    expected_revision=request.expected_revision, target_revision=request.target_revision,
+                    operation_id=request.operation_id, original_label=str(record.get("label") or ""),
+                )
         except CleanLabStoreConflict as exc:
             raise HTTPException(status_code=409, detail={"code": "CLEANLAB_REVIEW_CONFLICT", "message": str(exc),
                                                           "current": exc.current}) from exc
@@ -9380,13 +9402,11 @@ def create_app(
         quality, run_snapshot, full_candidates, identity = cleanlab_current_candidates(run_id, request.model_id)
         if request.snapshot_id != identity["snapshot_id"]:
             raise HTTPException(status_code=409, detail={"code": "CLEANLAB_STALE_SOURCE", "message": "The source snapshot changed."})
-        current_page = cleanlab_candidates(
-            run_id, request.model_id, 0, 1, None, None, None, None, None,
-            request.ranking_source, request.ranking_id,
-        )
+        if identity["ranking_id"] != request.ranking_id:
+            raise HTTPException(status_code=409, detail={"code": "CLEANLAB_STALE_RANKING", "message": "Reload the candidate list."})
         if request.decision == "relabel" and not request.label:
             raise HTTPException(status_code=422, detail="A shared target class is required for batch relabel.")
-        if request.decision != "relabel" and request.label is not None:
+        if request.decision != "relabel" and "label" in request.model_fields_set:
             raise HTTPException(status_code=422, detail="Only batch relabel may include a target class.")
         valid_labels = cleanlab_valid_labels(run_snapshot, quality)
         if request.label is not None and request.label not in valid_labels:
@@ -9401,6 +9421,7 @@ def create_app(
         store = cleanlab_review_store()
         plan_items = []
         commit_items = []
+        reviews, revisions = store.snapshot_state(identity["snapshot_id"])
         for requested in request.items:
             candidate = candidate_by_id.get(requested.record_id)
             if candidate is None:
@@ -9412,8 +9433,8 @@ def create_app(
             if item_index is None:
                 raise HTTPException(status_code=404, detail="A batch record does not belong to the current source.")
             record = run_snapshot["records"][item_index]
-            review = store.get(identity["snapshot_id"], requested.record_id)
-            revision = store.record_revision(identity["snapshot_id"], requested.record_id)
+            review = reviews.get(requested.record_id)
+            revision = revisions.get(requested.record_id, 0)
             path = Path(run_snapshot["image_paths"][item_index])
             try:
                 source_image = safe_open_image(path)
@@ -9473,14 +9494,14 @@ def create_app(
                     "suggested_label": suggested, "resolved_label": resolved,
                     "model_id": request.model_id, "k": int(quality["k"]),
                     "ranking_source": request.ranking_source,
-                    "ranking_id": current_page["ranking_id"],
+                    "ranking_id": identity["ranking_id"],
                 })
         body = request.model_dump(mode="json", exclude_none=True)
         canonical = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         request_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
         return ({
             "snapshot_id": request.snapshot_id, "model_id": request.model_id,
-            "ranking_source": request.ranking_source, "ranking_id": current_page["ranking_id"],
+            "ranking_source": request.ranking_source, "ranking_id": identity["ranking_id"],
             "decision": request.decision, "unit": run_snapshot.get("unit", "image"),
             "items": plan_items,
             "blockers": [{"record_id": item["record_id"], "reason": item["blocker"]}
@@ -9499,7 +9520,7 @@ def create_app(
                 "run_id": run_id, "request": request.model_dump(mode="json", exclude_none=True),
                 "plan": copy.deepcopy(plan), "commit_items": commit_items,
             }
-        return plan
+        return {key: value for key, value in plan.items() if key != "request_hash"}
 
     @app.post("/api/v1/runs/{run_id}/cleanlab/batch/commit")
     def commit_cleanlab_batch(run_id: str, request: CleanLabBatchCommitRequest) -> dict:
@@ -9507,6 +9528,8 @@ def create_app(
             preview = app.state.cleanlab_batch_previews.get(request.preview_id)
         if preview is None or preview["run_id"] != run_id:
             raise HTTPException(status_code=409, detail={"code": "CLEANLAB_BATCH_PREVIEW_EXPIRED", "message": "Create a new batch preview before committing."})
+        if request.decision != "relabel" and "label" in request.model_fields_set:
+            raise HTTPException(status_code=422, detail="Only relabel may include a label.")
         normalized = request.model_dump(mode="json", exclude={"preview_id", "operation_id"}, exclude_none=True)
         if normalized != preview["request"]:
             raise HTTPException(status_code=409, detail={"code": "CLEANLAB_BATCH_PREVIEW_CHANGED", "message": "The batch request differs from its preview."})
@@ -9520,11 +9543,7 @@ def create_app(
             _, _, _, identity = cleanlab_current_candidates(run_id, request.model_id)
             if identity["snapshot_id"] != request.snapshot_id:
                 raise HTTPException(status_code=409, detail={"code": "CLEANLAB_STALE_SOURCE", "message": "The source snapshot changed."})
-            current_ranking = cleanlab_candidates(
-                run_id, request.model_id, 0, 1, None, None, None, None, None,
-                request.ranking_source, request.ranking_id,
-            )
-            if current_ranking["ranking_id"] != request.ranking_id:
+            if identity["ranking_id"] != request.ranking_id:
                 raise HTTPException(status_code=409, detail={"code": "CLEANLAB_STALE_RANKING", "message": "The ranking changed."})
             return replay
         if not preview["plan"]["can_commit"]:
@@ -9534,10 +9553,15 @@ def create_app(
             raise HTTPException(status_code=409, detail={"code": "CLEANLAB_BATCH_STALE", "message": "A record or its source changed after preview."})
         batch_id = uuid.uuid4().hex
         try:
-            result = cleanlab_review_store().save_batch(
-                snapshot_id=request.snapshot_id, batch_id=batch_id, operation_id=request.operation_id,
-                request_hash=preview["plan"]["request_hash"], items=commit_items,
-            )
+            with app.state.lock:
+                current = app.state.runs.get(run_id)
+                verified = review_identity(current) if current and app.state.current_run_id == run_id else None
+                if not verified or verified["snapshot_id"] != request.snapshot_id:
+                    raise HTTPException(status_code=409, detail="The source snapshot changed before saving.")
+                result = cleanlab_review_store().save_batch(
+                    snapshot_id=request.snapshot_id, batch_id=batch_id, operation_id=request.operation_id,
+                    request_hash=preview["plan"]["request_hash"], items=commit_items,
+                )
         except CleanLabStoreConflict as exc:
             raise HTTPException(status_code=409, detail={"code": "CLEANLAB_BATCH_CONFLICT", "message": str(exc)}) from exc
         except (sqlite3.Error, OSError) as exc:

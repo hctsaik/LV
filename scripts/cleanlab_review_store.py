@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 import threading
+from functools import lru_cache
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -151,7 +152,9 @@ def capture_review_dependencies(
     return per_record, all_states
 
 
-def dependencies_current(dependencies: list[dict]) -> bool:
+def dependencies_current(dependencies: list[dict], digests: dict[Path, str] | None = None) -> bool:
+    if digests is None:
+        digests = {}
     try:
         for dependency in dependencies:
             path = Path(str(dependency["path"])).expanduser().resolve(strict=False)
@@ -159,8 +162,11 @@ def dependencies_current(dependencies: list[dict]) -> bool:
             if expected is None:
                 if path.exists():
                     return False
-            elif not path.is_file() or sha256_file(path) != expected:
-                return False
+            else:
+                if path not in digests:
+                    digests[path] = sha256_file(path)
+                if digests[path] != expected:
+                    return False
         return True
     except (KeyError, OSError, TypeError, ValueError):
         return False
@@ -187,7 +193,14 @@ def review_identity(run: dict) -> dict | None:
         return None
     if run.get("mode") == "detector" and any(not dependencies for dependencies in record_dependencies):
         return None
-    if not dependencies_current(source_dependencies):
+    # Local to one validation. Every expected digest must still match, including
+    # per-object entries that disagree about the same underlying file.
+    @lru_cache(maxsize=None)
+    def resolved(raw, strict):
+        return Path(raw).expanduser().resolve(strict=strict)
+
+    digests = {}
+    if not dependencies_current(source_dependencies, digests):
         return None
 
     class_names = [str(value) for value in run.get("class_names", [])]
@@ -196,8 +209,10 @@ def review_identity(run: dict) -> dict | None:
     identities: list[dict] = []
     for index, (record, raw_path, expected_sha) in enumerate(zip(records, paths, source_hashes, strict=True)):
         try:
-            path = Path(raw_path).expanduser().resolve(strict=True)
-            if not path.is_file() or sha256_file(path) != expected_sha:
+            path = resolved(raw_path, True)
+            if path not in digests:
+                digests[path] = sha256_file(path)
+            if digests[path] != expected_sha:
                 return None
             bbox = record.get("bbox")
             if unit == "object":
@@ -209,12 +224,17 @@ def review_identity(run: dict) -> dict | None:
             else:
                 bbox = None
             per_dependencies = sorted(
-                ({"path": str(Path(entry["path"]).expanduser().resolve(strict=False)), "sha256": entry.get("sha256")}
+                ({"path": str(resolved(entry["path"], False)), "sha256": entry.get("sha256")}
                  for entry in record_dependencies[index]),
                 key=lambda entry: entry["path"],
             )
-            if not dependencies_current(per_dependencies):
-                return None
+            for entry in per_dependencies:
+                dependency = resolved(entry["path"], False)
+                if dependency in digests:
+                    if digests[dependency] != entry["sha256"]:
+                        return None
+                elif not dependencies_current([entry], digests):
+                    return None
             identity = {
                 "version": 1,
                 "unit": unit,
@@ -331,6 +351,14 @@ class CleanLabReviewStore:
                     result_json TEXT NOT NULL
                 )
             """)
+            history_columns = {row[1] for row in connection.execute("PRAGMA table_info(review_history)")}
+            if "ranking_id" not in history_columns:
+                connection.execute("ALTER TABLE review_history ADD COLUMN ranking_id TEXT")
+                if any(col[1] == "ranking_id" for col in connection.execute("PRAGMA table_info(reviews)")):
+                    connection.execute("""UPDATE review_history AS h SET ranking_id=(
+                        SELECT r.ranking_id FROM reviews r WHERE r.snapshot_id=h.snapshot_id
+                        AND r.record_id=h.record_id AND r.revision=h.revision)""")
+                connection.execute("UPDATE review_history SET restorable=1 WHERE action IN ('legacy','restore','restore_unreviewed')")
             columns = {row[1] for row in connection.execute("PRAGMA table_info(reviews)")}
             if "ranking_source" not in columns:
                 connection.execute("ALTER TABLE reviews ADD COLUMN ranking_source TEXT NOT NULL DEFAULT 'knn'")
@@ -348,10 +376,10 @@ class CleanLabReviewStore:
                 )
                 SELECT snapshot_id, record_id, revision, 'legacy', decision, original_label,
                     suggested_label, resolved_label, model_id, k, updated_at,
-                    ranking_source, CASE WHEN revision = 1 THEN 1 ELSE 0 END
+                    ranking_source, 1
                 FROM reviews
             """)
-            connection.execute("PRAGMA user_version = 2")
+            connection.execute("PRAGMA user_version = 3")
             connection.execute("COMMIT")
 
     def _open(self):
@@ -377,6 +405,20 @@ class CleanLabReviewStore:
             "resolved_label", "model_id", "k", "updated_at", "revision",
             "ranking_source", "ranking_id",
         )}
+
+    def snapshot_state(self, snapshot_id: str, record_id: str | None = None) -> tuple[dict, dict]:
+        """Read decisions and revision heads at the same SQLite snapshot, including withdrawals."""
+        query = """SELECT h.record_id AS head_id, h.revision AS head_revision, r.*
+                   FROM review_heads h LEFT JOIN reviews r USING(snapshot_id, record_id)
+                   WHERE h.snapshot_id = ?"""
+        params = [snapshot_id]
+        if record_id is not None:
+            query += " AND h.record_id = ?"
+            params.append(record_id)
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(query, params).fetchall()
+        return ({row["head_id"]: self._public(row) for row in rows if row["decision"] is not None},
+                {row["head_id"]: int(row["head_revision"]) for row in rows})
 
     def list_snapshot(self, snapshot_id: str) -> dict[str, dict]:
         with self._lock, self._connect() as connection:
@@ -423,7 +465,7 @@ class CleanLabReviewStore:
             "suggested_label": row["suggested_label"], "resolved_label": row["resolved_label"],
             "model_id": row["model_id"], "k": int(row["k"]),
             "updated_at": row["updated_at"], "ranking_source": row["ranking_source"],
-            "batch_id": row["batch_id"], "restorable": bool(row["restorable"]),
+            "batch_id": row["batch_id"], "ranking_id": row["ranking_id"], "restorable": bool(row["restorable"]),
         } for row in rows]
 
     def list_changed(self, snapshot_id: str, offset: int = 0, limit: int = 30) -> tuple[list[dict], int]:
@@ -501,6 +543,11 @@ class CleanLabReviewStore:
                 if target_revision < 0 or target_revision >= current_revision:
                     raise CleanLabStoreConflict("Choose an earlier known revision to restore.", self._public(current))
                 target = None
+                if target_revision == 0 and not connection.execute(
+                    "SELECT 1 FROM review_history WHERE snapshot_id=? AND record_id=? AND revision=1",
+                    (snapshot_id, record_id),
+                ).fetchone():
+                    raise CleanLabStoreConflict("The initial revision is not available.", self._public(current))
                 if target_revision > 0:
                     target = connection.execute(
                         "SELECT * FROM review_history WHERE snapshot_id = ? AND record_id = ? AND revision = ?",
@@ -525,7 +572,7 @@ class CleanLabReviewStore:
                     saved_model = target["model_id"]
                     saved_k = int(target["k"])
                     ranking_source = target["ranking_source"]
-                    ranking_id = None
+                    ranking_id = target["ranking_id"]
                 if decision is None:
                     connection.execute(
                         "DELETE FROM reviews WHERE snapshot_id = ? AND record_id = ?",
@@ -534,12 +581,17 @@ class CleanLabReviewStore:
                     action = "restore_unreviewed"
                 else:
                     connection.execute("""
-                        UPDATE reviews SET decision=?, original_label=?, suggested_label=?, resolved_label=?,
-                            model_id=?, k=?, updated_at=?, revision=?, ranking_source=?, ranking_id=?
-                        WHERE snapshot_id=? AND record_id=?
+                        INSERT INTO reviews(snapshot_id, record_id, decision, original_label, suggested_label,
+                            resolved_label, model_id, k, updated_at, revision, ranking_source, ranking_id)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(snapshot_id, record_id) DO UPDATE SET
+                            decision=excluded.decision, original_label=excluded.original_label,
+                            suggested_label=excluded.suggested_label, resolved_label=excluded.resolved_label,
+                            model_id=excluded.model_id, k=excluded.k, updated_at=excluded.updated_at,
+                            revision=excluded.revision, ranking_source=excluded.ranking_source, ranking_id=excluded.ranking_id
                     """, (
-                        decision, origin, suggested, resolved_label, saved_model, saved_k,
-                        updated_at, revision, ranking_source, ranking_id, snapshot_id, record_id,
+                        snapshot_id, record_id, decision, origin, suggested, resolved_label, saved_model,
+                        saved_k, updated_at, revision, ranking_source, ranking_id,
                     ))
                     action = "restore"
                 connection.execute(
@@ -550,12 +602,12 @@ class CleanLabReviewStore:
                 connection.execute("""
                     INSERT INTO review_history(
                         snapshot_id, record_id, revision, action, decision, original_label,
-                        suggested_label, resolved_label, model_id, k, updated_at, ranking_source,
+                        suggested_label, resolved_label, model_id, k, updated_at, ranking_source, ranking_id,
                         restorable
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                 """, (
                     snapshot_id, record_id, revision, action, decision, origin, suggested,
-                    resolved_label, saved_model, saved_k, updated_at, ranking_source,
+                    resolved_label, saved_model, saved_k, updated_at, ranking_source, ranking_id,
                 ))
                 connection.execute(
                     "INSERT INTO operations VALUES (?, ?, ?, ?, ?)",
@@ -637,12 +689,12 @@ class CleanLabReviewStore:
                         INSERT INTO review_history(
                             snapshot_id, record_id, revision, action, decision, original_label,
                             suggested_label, resolved_label, model_id, k, updated_at,
-                            ranking_source, batch_id, restorable
-                        ) VALUES (?, ?, ?, 'batch_save', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                            ranking_source, ranking_id, batch_id, restorable
+                        ) VALUES (?, ?, ?, 'batch_save', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                     """, (
                         snapshot_id, item["record_id"], revision, item["decision"],
                         item["original_label"], item["suggested_label"], item.get("resolved_label"),
-                        item["model_id"], int(item["k"]), now, item["ranking_source"], batch_id,
+                        item["model_id"], int(item["k"]), now, item["ranking_source"], item["ranking_id"], batch_id,
                     ))
                     row = connection.execute(
                         "SELECT * FROM reviews WHERE snapshot_id=? AND record_id=?",
@@ -783,11 +835,11 @@ class CleanLabReviewStore:
                     INSERT INTO review_history(
                         snapshot_id, record_id, revision, action, decision, original_label,
                         suggested_label, resolved_label, model_id, k, updated_at,
-                        ranking_source, batch_id, restorable
-                    ) VALUES (?, ?, ?, 'save', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                        ranking_source, ranking_id, batch_id, restorable
+                    ) VALUES (?, ?, ?, 'save', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                 """, (
                     snapshot_id, record_id, revision, decision, original_label, suggested_label,
-                    resolved_label, model_id, int(k), updated_at, ranking_source, batch_id,
+                    resolved_label, model_id, int(k), updated_at, ranking_source, ranking_id, batch_id,
                 ))
                 connection.execute(
                     "INSERT INTO operations VALUES (?, ?, ?, ?, ?)",
