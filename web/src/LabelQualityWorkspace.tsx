@@ -17,7 +17,7 @@ type Props = {
   onReturn: () => void;
   onOpenRecord: (index: number) => void;
   onReplaceSelection: (indices: number[]) => void;
-  onDirtyChange?: (dirty: boolean) => void;
+  onDirtyChange?: (dirty: boolean, saving: boolean) => void;
 };
 
 // Plotly Blues, the same locked 0–100 scale used by the Streamlit heatmap.
@@ -59,7 +59,9 @@ export default function LabelQualityWorkspace({
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [cleanlabSession, setCleanlabSession] = useState<{ offset: number; firstUnreviewed: boolean } | null>(null);
-  const cleanlabTrigger = useRef<HTMLButtonElement | null>(null);
+  const startButton = useRef<HTMLButtonElement>(null);
+  const suspectedTab = useRef<HTMLButtonElement>(null);
+  const cardButtons = useRef(new Map<number, HTMLButtonElement>());
   const initialCalculation = useRef(false);
   const classesPresent = new Set(records.map((record) => record.label).filter(Boolean));
   const ready = records.length >= 3 && classesPresent.size >= 2;
@@ -137,7 +139,11 @@ export default function LabelQualityWorkspace({
         onDirtyChange={onDirtyChange}
         onReturnToList={() => {
           setCleanlabSession(null);
-          window.requestAnimationFrame(() => cleanlabTrigger.current?.focus());
+          const { firstUnreviewed, offset } = cleanlabSession;
+          window.requestAnimationFrame(() => {
+            const trigger = firstUnreviewed ? startButton.current : cardButtons.current.get(offset);
+            (trigger ?? suspectedTab.current)?.focus();
+          });
         }}
       /> : <>
       <header className="label-quality-header">
@@ -166,7 +172,7 @@ export default function LabelQualityWorkspace({
           <button type="button" data-testid="label-quality-tab-confusion" aria-pressed={activeView === "confusion"} onClick={() => setActiveView("confusion")}>
             🔀 {t("Class confusion / separation", "類別混淆／分離度")}
           </button>
-          <button type="button" data-testid="label-quality-tab-suspected" aria-pressed={activeView === "suspected"} onClick={() => setActiveView("suspected")}>
+          <button type="button" ref={suspectedTab} data-testid="label-quality-tab-suspected" aria-pressed={activeView === "suspected"} onClick={() => setActiveView("suspected")}>
             🩹 {t("Suspected mislabeled", "疑似標錯")}
           </button>
         </div>
@@ -228,8 +234,7 @@ export default function LabelQualityWorkspace({
           </div>
           {result.candidates.length ? <>
             <button type="button" className="primary-action cleanlab-entry-button" data-testid="cleanlab-start"
-              ref={cleanlabTrigger} onClick={(event) => {
-                cleanlabTrigger.current = event.currentTarget;
+              ref={startButton} onClick={() => {
                 setCleanlabSession({ offset: 0, firstUnreviewed: true });
               }}>{t("Start CleanLab review", "開始 CleanLab 覆核")}</button>
             <button type="button" className="primary-action" onClick={selectSuspected} data-testid="label-quality-select-candidates">
@@ -244,8 +249,10 @@ export default function LabelQualityWorkspace({
                   `Suggested class in ${(item.suggested_frac * 100).toFixed(0)}% of neighbors · current class ${(item.own_frac * 100).toFixed(0)}%`,
                   `建議類別占近鄰 ${(item.suggested_frac * 100).toFixed(0)}% · 目前類別占 ${(item.own_frac * 100).toFixed(0)}%`)}</small></div>
                 <div className="label-quality-candidate-actions">
-                  <button type="button" className="secondary-action" onClick={(event) => {
-                    cleanlabTrigger.current = event.currentTarget;
+                  <button type="button" className="secondary-action" ref={(button) => {
+                    if (button) cardButtons.current.set(candidateOffset, button);
+                    else cardButtons.current.delete(candidateOffset);
+                  }} onClick={() => {
                     setCleanlabSession({ offset: candidateOffset, firstUnreviewed: false });
                   }} data-testid="cleanlab-review-candidate">{t("Review this", "覆核此筆")}</button>
                   <button type="button" className="secondary-action" onClick={() => onOpenRecord(item.index)}>{t("Open in Visualize", "在資料探索檢視")}</button>

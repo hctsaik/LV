@@ -161,6 +161,11 @@ def test_cleanlab_r1_public_run_hides_private_source_dependencies_and_rejects_st
         saved, body = _save(client, run_id, first, page.json(), "accept_suggestion")
         assert saved.status_code == 200, saved.text
 
+        for response in (public_run, quality, page, saved):
+            assert str(tmp_path) not in response.text
+            assert "_cleanlab_" not in response.text and "private-version-token" not in response.text
+        assert first["filename"] == _image.name and first["bbox"]
+        assert public_run.json()["records"][first["index"]]["bbox"] == first["bbox"]
         annotation.write_text(annotation.read_text(encoding="utf-8") + "\n", encoding="utf-8")
         stale_page = client.get(f"/api/v1/runs/{run_id}/cleanlab/candidates", params={
             "model_id": "fixture-model",
@@ -264,13 +269,17 @@ def test_cleanlab_r2_label_readback_invalidates_all_rankings_and_blocks_late_com
             })
             assert current.status_code == 200
             assert current.json()["total"] == 3
+            assert current.json()["snapshot_id"] != old_pages[model_id]["snapshot_id"]
+            assert [row["index"] for row in current.json()["candidates"]] == [21, 32, 43]
+            assert all(row["review"] is None for row in current.json()["candidates"])
+            assert [row["index"] for row in summary_5.json()["candidates"]] == [21, 32, 43]
             stale_write = client.put(
                 f"/api/v1/runs/{run_id}/cleanlab/reviews/{target['record_id']}",
-                json={**{
-                    "model_id": "fixture-model", "snapshot_id": old_pages["fixture-model"]["snapshot_id"],
+                json={
+                    "model_id": model_id, "snapshot_id": old_pages[model_id]["snapshot_id"],
                     "expected_revision": 0, "operation_id": "r2-stale-write",
                     "decision": "accept_suggestion", "suggested_label": target["suggested"],
-                }},
+                },
             )
             assert stale_write.status_code == 409
 

@@ -145,3 +145,7 @@ git diff --check：通過
 ```
 
 完整 Playwright 初次重跑曾因 R3 測試在 response callback 讀取已關閉頁面的 body 而失敗；改用 `expect_response` 等待並讀取該回應後，R3 單項及完整 6 項回歸均通過。NativeApp 仍為第 4.3/R7 唯一未驗證項目。重跑 R7 需先用本輪 LV 來源建立並匯入 NativeApp `.napkg.zip`，載入確認 build 與 commit，再以 NativeApp 主機資料夾選擇器實測整圖和 YOLO 物件覆核及 worker 重啟讀回。
+
+### 2026-12-19 驗收覆查（基準 aad76fe）
+
+前一輪的 R3、R5 測試未完整涵蓋卡片返回焦點、鍵盤改標及儲存中離開。補測後重現第 30 張返回焦點錯位，另以 macOS headless Chromium 確認下拉選單無法用方向鍵選取，改用可直接鍵選的類別清單。修正後執行 React build 和 `python -m pytest -q --tb=short -m e2e tests/e2e/test_react_label_quality_e2e.py -k 'cleanlab_r or cleanlab_object'`，4 passed、2 deselected。涵蓋第 30→31→30 筆、全數已存回第一筆、兩種入口焦點、390×844 鍵盤改標與前後導覽、改寫留待並核對其他三筆、分析失敗重試、切模型時重開、重新分析取消、延遲儲存禁止離開及 500 原操作重送。R1／R2 子集 2 passed，另核對四份回應及兩模型的快照和剩餘候選。重新分析確認捨棄後的工作次數尚待獨立斷言。另發現相鄰 NativeApp 專案有開發主機與 macOS 附掛環境，將以隔離 Store 續查 R7。

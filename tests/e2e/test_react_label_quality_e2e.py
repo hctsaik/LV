@@ -496,6 +496,23 @@ def test_cleanlab_object_review_decisions_retry_guard_and_bbox_responsive(
             page.get_by_test_id("label-quality-candidate").nth(0).get_by_test_id("cleanlab-review-candidate").click()
             expect(page.get_by_test_id("cleanlab-saved-decision")).to_contain_text("Accepted suggestion")
             expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Result 1 of 4")
+            def decisions():
+                rows = page.request.get(f"{base_url}/api/v1/runs/{application.state.current_run_id}/cleanlab/candidates",
+                                        params={"model_id": "fixture-model"}).json()["candidates"]
+                return [row["review"] for row in rows]
+
+            original = decisions()
+            assert [row["decision"] for row in original] == ["accept_suggestion", "keep_original", "relabel", "defer"]
+            page.get_by_role("button", name="Return to suspected labels").click()
+            page.get_by_test_id("cleanlab-review-candidate").nth(3).click()
+            page.get_by_label("Keep original label").check()
+            page.get_by_test_id("cleanlab-save").click()
+            expect(page.get_by_test_id("cleanlab-review-state")).to_have_text("Kept original label")
+            page.get_by_role("button", name="Return to suspected labels").click()
+            page.get_by_test_id("cleanlab-review-candidate").nth(3).click()
+            expect(page.get_by_label("Keep original label")).to_be_checked()
+            updated = decisions()
+            assert original[:3] == updated[:3] and updated[3]["revision"] == original[3]["revision"] + 1
             browser.close()
     finally:
         if server is not None:
@@ -574,14 +591,23 @@ def test_cleanlab_r3_crosses_candidate_30_and_resumes_first_unreviewed(
 
             page.get_by_test_id("label-quality-tab-suspected").click()
             expect(page.get_by_test_id("label-quality-candidate")).to_have_count(30)
-            page.get_by_test_id("cleanlab-start").click()
+            page.get_by_test_id("cleanlab-review-candidate").nth(29).click()
             expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Result 30 of 31")
             expect(page.get_by_test_id("cleanlab-position")).to_contain_text("image-29-10.png")
             assert "/images/339" in page.locator(".cleanlab-image-art img").get_attribute("src")
             page.get_by_label("Keep original label").check()
             page.get_by_test_id("cleanlab-save").click()
             expect(page.get_by_test_id("cleanlab-saved-decision")).to_contain_text("Kept original label")
+            page.get_by_role("button", name="Next", exact=True).click()
+            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("image-30-10.png")
+            expect(page.get_by_role("button", name="Next", exact=True)).to_be_disabled()
+            last = page.request.get(f"{base_url}/api/v1/runs/{run_id}/cleanlab/candidates",
+                                    params={"model_id": "fixture-model", "offset": 30}).json()["candidates"][0]
+            assert last["record_id"] != first_page["candidates"][29]["record_id"]
+            page.get_by_role("button", name="Previous", exact=True).click()
+            expect(page.get_by_test_id("cleanlab-saved-decision")).to_contain_text("Kept original label")
             page.get_by_role("button", name="Return to suspected labels").click()
+            expect(page.get_by_test_id("cleanlab-review-candidate").nth(29)).to_be_focused()
 
             # The first 30 positions are paged from the complete ranking. Once
             # #30 is final, first-unreviewed lookup opens #31 on page two.
@@ -597,6 +623,22 @@ def test_cleanlab_r3_crosses_candidate_30_and_resumes_first_unreviewed(
             page.get_by_test_id("label-quality-candidate").nth(29).get_by_test_id("cleanlab-review-candidate").click()
             expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Result 30 of 31")
             expect(page.get_by_test_id("cleanlab-saved-decision")).to_contain_text("Kept original label")
+            page.get_by_role("button", name="Return to suspected labels").click()
+            page.get_by_test_id("cleanlab-start").click()
+            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Result 1 of 31")
+            expect(page.get_by_test_id("cleanlab-review-state")).to_have_text("Deferred for review")
+            page.set_viewport_size({"width": 390, "height": 844})
+            expect(page.locator("#cleanlab-title")).to_be_focused()
+            for target, rank in (("Next", 2), ("Previous", 1)):
+                button = page.get_by_role("button", name=target, exact=True)
+                for _ in range(160):
+                    if button.evaluate("b => b === document.activeElement"):
+                        break
+                    page.keyboard.press("Tab")
+                expect(button).to_be_focused()
+                page.keyboard.press("Enter")
+                expect(page.get_by_test_id("cleanlab-position")).to_contain_text(f"Result {rank} of 31")
+                expect(page.locator("#cleanlab-title")).to_be_focused()
             browser.close()
     finally:
         if server is not None:
@@ -670,6 +712,12 @@ def test_cleanlab_r4_requires_confirmation_when_model_suggestion_changes(
             # choice before the candidate workspace is remounted.
             page.get_by_label("Keep original label").check()
             expect(page.get_by_test_id("cleanlab-workspace")).to_have_attribute("data-dirty", "true")
+            page.get_by_role("button", name="Show run setup").click()
+            page.get_by_role("button", name="Run analysis", exact=True).click()
+            guard = page.get_by_role("alertdialog", name="Unsaved decision")
+            guard.get_by_role("button", name="Continue reviewing").click()
+            expect(page.get_by_label("Keep original label")).to_be_checked()
+            page.get_by_role("button", name="Hide run setup").click()
             model_picker.select_option("fixture-model-b")
             guard = page.get_by_role("alertdialog", name="Unsaved decision")
             expect(guard).to_be_visible()
@@ -704,13 +752,33 @@ def test_cleanlab_r4_requires_confirmation_when_model_suggestion_changes(
             expect(page.get_by_test_id("cleanlab-save")).to_be_disabled()
             assert len(saved_bodies) == 1
 
+            page.get_by_role("button", name="Return to suspected labels").click()
+            expect(page.get_by_role("alertdialog")).to_have_count(0)
+            page.get_by_test_id("cleanlab-review-candidate").click()
+            expect(page.get_by_test_id("cleanlab-save")).to_be_disabled()
+            expect(page.get_by_test_id("cleanlab-suggested-label")).to_have_text("C")
+            assert len(saved_bodies) == 1
             page.get_by_label("Accept suggestion").check()
             expect(page.get_by_test_id("cleanlab-save")).to_be_enabled()
+            pending = []
+            page.route("**/cleanlab/reviews/**", lambda route: pending.append(route), times=1)
             page.get_by_test_id("cleanlab-save").click()
+            expect(page.get_by_test_id("cleanlab-save")).to_be_disabled()
+            page.get_by_role("button", name="Compare", exact=True).click()
+            expect(page.get_by_role("alertdialog")).to_have_count(0)
+            expect(page.get_by_test_id("cleanlab-workspace")).to_be_visible()
+            assert len(pending) == 1
+            attempted = pending[0].request.post_data_json
+            pending[0].fulfill(status=500, json={"code": "WRITE_FAILED", "message": "Retry needed", "request_id": "r5"})
+            expect(page.get_by_label("Accept suggestion")).to_be_checked()
+            page.get_by_role("button", name="Retry save").click()
             expect(page.get_by_test_id("cleanlab-saved-decision")).to_contain_text("Accepted suggestion · C")
+            assert saved_bodies[-1] == attempted
             assert len(saved_bodies) == 2
             assert saved_bodies[-1]["suggested_label"] == "C"
             assert saved_bodies[-1]["expected_revision"] == 1
+            assert [body["model_id"] for body in saved_bodies] == ["fixture-model-a", "fixture-model-b"]
+            assert saved_bodies[0]["snapshot_id"] == saved_bodies[1]["snapshot_id"]
             stored = page.request.get(
                 f"{base_url}/api/v1/runs/{application.state.current_run_id}/cleanlab/candidates",
                 params={"model_id": "fixture-model-b"},
@@ -777,6 +845,11 @@ def test_cleanlab_r5_keyboard_review_and_focus_return(tmp_path: Path, monkeypatc
             expect(page.get_by_test_id("job-status")).to_contain_text("Completed", timeout=60000)
             expect(page.get_by_test_id("embedding-point")).to_have_count(23)
 
+            page.set_viewport_size({"width": 390, "height": 844})
+            page.route("**/label-quality", lambda route: route.fulfill(status=500, json={
+                "code": "LABEL_QUALITY_FAILED", "message": "Analysis failed", "request_id": "test",
+            }), times=1)
+
             def tab_until(selector: str, *, reverse: bool = False, limit: int = 100) -> None:
                 for _ in range(limit):
                     if page.evaluate("selector => document.activeElement?.matches(selector) || false", selector):
@@ -788,30 +861,45 @@ def test_cleanlab_r5_keyboard_review_and_focus_return(tmp_path: Path, monkeypatc
             tab_until("details.visualize-label-quality-disclosure > summary")
             page.keyboard.press("Enter")
             expect(page.get_by_test_id("label-quality-workspace")).to_be_visible()
+            expect(page.locator(".label-quality-error")).to_be_visible()
+            expect(page.get_by_test_id("cleanlab-start")).to_have_count(0)
+            tab_until(".label-quality-error button")
+            page.keyboard.press("Enter")
             expect(page.get_by_test_id("label-quality-summary")).to_be_visible()
             expect(page.get_by_test_id("label-quality-tab-suspected")).to_be_visible()
             tab_until("button[data-testid='label-quality-tab-suspected']")
             page.keyboard.press("Enter")
             expect(page.get_by_test_id("cleanlab-start")).to_be_visible()
-            tab_until("button[data-testid='cleanlab-start']")
+            tab_until("button[data-testid='cleanlab-review-candidate']")
             page.keyboard.press("Enter")
             expect(page.get_by_test_id("cleanlab-workspace")).to_be_visible()
             expect(page.get_by_test_id("cleanlab-current-label")).to_be_visible()
             expect(page.get_by_test_id("cleanlab-suggested-label")).to_be_visible()
             page.wait_for_function("() => { const image=document.querySelector('.cleanlab-image-art img'); return Boolean(image && image.complete && image.naturalWidth > 0); }")
 
+            expect(page.locator("#cleanlab-title")).to_be_focused()
+            expect(page.get_by_test_id("cleanlab-target-box")).to_have_count(0)
             tab_until("input[name='cleanlab-decision'][value='accept_suggestion']")
             page.keyboard.press("Space")
+            page.keyboard.press("ArrowDown")
+            page.keyboard.press("ArrowDown")
+            tab_until(".cleanlab-relabel-label select")
+            page.keyboard.press("ArrowDown")
+            expect(page.get_by_label("New class")).to_have_value("banana")
             tab_until("button[data-testid='cleanlab-save']")
             page.keyboard.press("Enter")
-            expect(page.get_by_test_id("cleanlab-saved-decision")).to_contain_text("Accepted suggestion")
+            expect(page.get_by_test_id("cleanlab-saved-decision")).to_contain_text("Relabeled")
 
-            tab_until("header.cleanlab-header button", reverse=True)
+            tab_until("header.cleanlab-header button:last-child", reverse=True)
             page.keyboard.press("Enter")
             expect(page.get_by_test_id("label-quality-candidate-grid")).to_be_visible()
-            expect(page.get_by_test_id("cleanlab-start")).to_be_focused()
+            expect(page.get_by_test_id("cleanlab-review-candidate")).to_be_focused()
+            tab_until("button[data-testid='cleanlab-start']", reverse=True)
             page.keyboard.press("Enter")
-            expect(page.get_by_test_id("cleanlab-saved-decision")).to_contain_text("Accepted suggestion")
+            expect(page.get_by_test_id("cleanlab-saved-decision")).to_contain_text("Relabeled")
+            tab_until("header.cleanlab-header button:last-child")
+            page.keyboard.press("Enter")
+            expect(page.get_by_test_id("cleanlab-start")).to_be_focused()
             browser.close()
     finally:
         if server is not None:

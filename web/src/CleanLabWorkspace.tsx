@@ -19,7 +19,7 @@ type Props = {
   initialOffset?: number;
   startAtFirstUnreviewed?: boolean;
   onReturnToList: () => void;
-  onDirtyChange?: (dirty: boolean) => void;
+  onDirtyChange?: (dirty: boolean, saving: boolean) => void;
 };
 
 type Navigation = "previous" | "next" | "list";
@@ -210,9 +210,9 @@ export default function CleanLabWorkspace({
   ));
 
   useLayoutEffect(() => {
-    onDirtyChange?.(draftDirty || saving);
-    return () => onDirtyChange?.(false);
-  }, [draftDirty, saving, onDirtyChange]);
+    onDirtyChange?.(draftDirty || selectedIds.size > 0, saving || batchBusy);
+    return () => onDirtyChange?.(false, false);
+  }, [draftDirty, saving, selectedIds.size, batchBusy, onDirtyChange]);
 
   function performNavigation(action: Navigation) {
     setPendingNavigation(null);
@@ -239,7 +239,7 @@ export default function CleanLabWorkspace({
   }
 
   async function saveDecision() {
-    if (!candidate || !page || !draftDecision || saving || imageError || !imageLoaded) return false;
+    if (!candidate || !page || !draftDecision || !draftDirty || saving || batchBusy || imageError || !imageLoaded) return false;
     if (draftDecision === "accept_suggestion" && candidate.consensus === "tie") {
       setError(t("A tied neighbor vote cannot be accepted directly.", "近鄰票數平手時不能直接接受建議。"));
       setErrorAction(null);
@@ -783,7 +783,7 @@ export default function CleanLabWorkspace({
             </fieldset>
             {draftDecision === "relabel" && <label className="cleanlab-relabel-label">
               {t("New class", "新類別")}
-              <select aria-label={t("New class", "新類別")} value={draftLabel} disabled={saving || imageError}
+              <select size={Math.max(2, Math.min(5, page.valid_labels.length))} aria-label={t("New class", "新類別")} value={draftLabel} disabled={saving || imageError}
                 onChange={(event) => setDraftLabel(event.target.value)}>
                 <option value="">{t("Choose a class", "選擇類別")}</option>
                 {page.valid_labels.filter((label) => label !== candidate.own).map((label) => <option value={label} key={label}>{label}</option>)}

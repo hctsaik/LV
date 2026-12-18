@@ -1,6 +1,7 @@
 import {
   lazy,
   Suspense,
+  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -756,7 +757,10 @@ export default function App() {
   const [umapReferenceEnabled, setUmapReferenceEnabled] = useState(savedSetup.umapReference);
   const [umapRebuildRequested, setUmapRebuildRequested] = useState(false);
   const [activeModelId, setActiveModelId] = useState("");
-  const [cleanlabDraftDirty, setCleanlabDraftDirty] = useState(false);
+  const cleanlabState = useRef({ dirty: false, saving: false });
+  const updateCleanlabState = useCallback((dirty: boolean, saving: boolean) => {
+    cleanlabState.current = { dirty, saving };
+  }, []);
   const [pendingCleanlabLeave, setPendingCleanlabLeave] = useState<(() => void) | null>(null);
   const [activeMethod, setActiveMethod] = useState<ProjectionMethod>("sumap");
   const [dimension, setDimension] = useState<2 | 3>(2);
@@ -2066,7 +2070,8 @@ export default function App() {
   }
 
   function requestCleanlabLeave(action: () => void) {
-    if (cleanlabDraftDirty) {
+    if (cleanlabState.current.saving) return;
+    if (cleanlabState.current.dirty) {
       setPendingCleanlabLeave(() => action);
       return;
     }
@@ -2078,7 +2083,7 @@ export default function App() {
   }
 
   async function runDemoAnalysis() {
-    await executeVisualization(api.createVisualizeDemo, [], true);
+    requestCleanlabLeave(() => { void executeVisualization(api.createVisualizeDemo, [], true); });
   }
 
   async function executeVisualization(createJob: () => Promise<{ job_id: string }>, submittedFolders: string[], demo = false) {
@@ -2905,7 +2910,7 @@ export default function App() {
             modelId={activeModelId}
             unit={run.unit}
             records={run.records}
-            onDirtyChange={setCleanlabDraftDirty}
+            onDirtyChange={updateCleanlabState}
             onReturn={() => navigateTo("visualize")}
             onOpenRecord={(index) => {
               navigateTo("visualize");
@@ -3534,7 +3539,7 @@ export default function App() {
                   {labelQualityMounted && <Suspense fallback={<WorkspaceLoading title={t("Label quality", "標錯偵測／類別混淆")} />}>
                     <LazyLabelQualityWorkspace embedded key={`${currentRunId}-${activeModelId}-embedded`}
                       runId={currentRunId} modelId={activeModelId} unit={run.unit} records={run.records}
-                      onDirtyChange={setCleanlabDraftDirty}
+                      onDirtyChange={updateCleanlabState}
                       onReturn={() => { if (labelQualityDisclosure.current) labelQualityDisclosure.current.open = false; }}
                       onOpenRecord={(index) => {
                         setRankedViewerContext(null);
@@ -4195,7 +4200,8 @@ export default function App() {
             <button type="button" className="primary-action" onClick={() => {
               const action = pendingCleanlabLeave;
               setPendingCleanlabLeave(null);
-              setCleanlabDraftDirty(false);
+              if (cleanlabState.current.saving) return;
+              updateCleanlabState(false, false);
               action();
             }}>{t("Discard draft", "捨棄草稿")}</button>
           </div>
