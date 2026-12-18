@@ -1,3 +1,4 @@
+import CleanLabExportPanel from "./CleanLabExportPanel";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useUiLanguage } from "./UiLanguage";
 import {
@@ -233,6 +234,7 @@ export default function LabelQualityWorkspace({
             <span>{t(`Showing up to ${result.candidates.length} of ${result.mismatch_count} records where neighbor-majority differs from the current label.`,
               `近鄰多數標籤與目前標籤不同的紀錄共 ${result.mismatch_count} 筆，顯示前 ${result.candidates.length} 筆。`)}</span>
           </div>
+          <CleanLabExportPanel runId={runId} />
           {result.candidates.length ? <>
             <button type="button" className="primary-action cleanlab-entry-button" data-testid="cleanlab-start"
               ref={startButton} onClick={() => {

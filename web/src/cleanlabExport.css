@@ -1,0 +1,44 @@
+dialog.cl-export {
+  width: min(910px, 96vw);
+  max-width: 96vw;
+  max-height: 94dvh;
+  padding: 0;
+  border: 1px solid #d2dfea;
+  border-radius: 15px;
+  color: #20364e;
+  background: #fff;
+  box-shadow: 0 24px 80px #11294f33;
+  margin: auto;
+  font-size: 14px;
+}
+.cl-export::backdrop { background: #0c213b73; }
+.cl-export-shell { display: flex; flex-direction: column; max-height: 93dvh; gap: 12px; padding: clamp(12px, 2vw, 24px); box-sizing: border-box; overflow: auto; }
+.cl-export-shell > * { flex: none; min-width: 0; }
+.cl-export-shell header, .cl-export-bar, .cl-export-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.cl-export-shell header { justify-content: space-between; }
+.cl-export-shell header h2 { margin: 4px 0 0; font-size: 22px; }
+.cl-export-summary { gap: 6px 16px; color: #465e7b; }
+.cl-export-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.cl-export-stats > div { background: #f0f5fb; border-radius: 8px; color: #4b637d; padding: 10px 14px; font-size: 13px; }
+.cl-export-stats strong { display: block; color: #183c60; font-size: 21px; }
+.cl-export .cl-export-bar button[aria-pressed=true] { color: white; background: #285b95; border-color: #285b95; }
+.cl-export-bar span { color: #526984; font-size: 13px; }
+.cl-export-list { flex: 1 1 auto; min-height: 105px; max-height: 43dvh; overflow: auto; border-block: 1px solid #d8e3ef; }
+.cl-export-row { display: grid; grid-template-columns: 1.25fr 1fr 1fr; gap: 8px; padding: 10px 8px; align-items: center; overflow-wrap: anywhere; }
+.cl-export-row + .cl-export-row { border-top: 1px solid #e4eaf2; }
+.cl-export-row small { display: block; color: #596e83; margin-top: 3px; font-size: 12px; }
+.cl-export-row strong[data-action=relabel] { color: #126749; }
+.cl-export-row strong[data-action^=exclude] { color: #9b3b21; }
+.cl-export-note, .cl-export-confirm { padding: 10px 12px; background: #fff5de; border-radius: 8px; color: #744215; overflow-wrap: anywhere; }
+.cl-export-confirm p { margin: 6px 0 10px; }
+.cl-export footer { justify-content: flex-end; }
+.cl-export :focus-visible { outline: 3px solid #357dc6; outline-offset: 2px; }
+@media (max-width: 600px) {
+  .cl-export-shell { gap: 8px; }
+  .cl-export-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cl-export-stats > div { display: flex; align-items: center; justify-content: space-between; padding: 6px 8px; }
+  .cl-export-stats strong { font-size: 16px; }
+  .cl-export-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cl-export-row > div:first-child { grid-column: 1 / -1; }
+  .cl-export-shell button { white-space: normal; }
+}

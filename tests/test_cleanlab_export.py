@@ -390,7 +390,7 @@ def test_rewrite_whole_image_same_name_and_single_box(dataset):
 
 def unpack(client, p, target):
     response = download(client, p, "yolo_zip")
-    assert response.status_code == 200, response.text[:100]
+    assert response.status_code == 200, response.content[:100]
     assert response.headers["content-type"] == "application/zip"
     with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
         assert archive.testzip() is None and len(set(archive.namelist())) == len(archive.namelist())
@@ -570,4 +570,30 @@ def test_safety_client_disconnect_closes_file(tmp_path):
     with pytest.raises((ClientDisconnect, OSError)):
         asyncio.run(response({"type": "http", "asgi": {"spec_version": "2.4"}}, None, disconnect))
     assert stream.closed
+
+
+def test_safety_decision_during_final_validation(f1, monkeypatch):
+    import cleanlab_export as export
+    original = export.validate_dataset
+    checks = []
+
+    def late_change(*args):
+        original(*args)
+        checks.append(True)
+        if len(checks) == 2:
+            decide(f1, {("test/c", 0): ("exclude", None)})
+
+    with TestClient(f1) as client:
+        p = preview(client)
+        monkeypatch.setattr(export, "validate_dataset", late_change)
+        response = download(client, p, "yolo_zip")
+        assert response.status_code == 409
+        assert response.json()["code"] == "CLEANLAB_EXPORT_CHANGED"
+
+
+def test_unsupported_nonfinite_numeric_coordinates():
+    from cleanlab_export import InvalidDataset, parse_boxes
+    for value in (b"nan", b"-inf", b"inf"):
+        with pytest.raises(InvalidDataset):
+            parse_boxes([b"0 " + value + b" 0.5 0.3 0.2"], NAMES)
 

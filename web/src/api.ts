@@ -742,6 +742,24 @@ export type LabelQualityResult = {
 };
 
 export type CleanLabDecision = "accept_suggestion" | "keep_original" | "relabel" | "defer" | "exclude";
+export type CleanLabExportFormat = "csv" | "json" | "yolo_zip";
+export type CleanLabExport = {
+  schema_version: number; snapshot_id: string; export_version: string;
+  zip_available: boolean; zip_blockers: Array<{code: string; message: string}>;
+  counts: {
+    records: number; reviewed: number; unreviewed: number; deferred: number;
+    keep: number; relabel: number; exclude_object: number; exclude_image: number;
+    images_before?: number; images_after?: number; boxes_before?: number; boxes_after?: number;
+  };
+  view: "all" | "changed"; total: number; offset: number; limit: number;
+  rows: Array<{
+    record_id: string; source_key: string; filename: string; split: string; obj_index: number | null;
+    original_label: string; output_label: string | null; suggested_label: string | null;
+    decision: CleanLabDecision | null; action: "keep" | "relabel" | "exclude_image" | "exclude_object";
+    model_id: string | null; record_revision: number;
+  }>;
+};
+
 export type CleanLabStatus = "unreviewed" | CleanLabDecision;
 export type CleanLabCounts = Record<CleanLabStatus, number>;
 
@@ -1979,6 +1997,15 @@ export const api = {
       "/api/v1/runs/" + encodeURIComponent(runId) + "/label-quality",
       { method: "POST", body: JSON.stringify(input) },
     ),
+  cleanlabExportPreview: (runId: string, view: CleanLabExport["view"], offset: number, version: string | undefined, signal: AbortSignal) => {
+    const params = new URLSearchParams({view, offset: String(offset)});
+    if (version) params.set("export_version", version);
+    return request<CleanLabExport>(`/api/v1/runs/${encodeURIComponent(runId)}/cleanlab/exports/preview?${params}`, {signal});
+  },
+  cleanlabDownload: (runId: string, plan: CleanLabExport, format: CleanLabExportFormat, signal: AbortSignal) =>
+    requestBlob(`/api/v1/runs/${encodeURIComponent(runId)}/cleanlab/exports/download`, {
+      snapshot_id: plan.snapshot_id, export_version: plan.export_version, format,
+    }, signal),
   cleanlabCandidates: (runId: string, modelId: string, offset = 0, limit = 30, filters: {
     status?: CleanLabStatus | ""; own?: string; suggested?: string; q?: string;
     after_rank?: number; anchor_rank?: number; ranking_id?: string;
@@ -3308,15 +3335,16 @@ export const api = {
       + "/searches/" + encodeURIComponent(searchId) + "/results/" + encodeURIComponent(resultId) + "/image",
 };
 
-async function requestBlob(path: string, body: unknown): Promise<Blob> {
+async function requestBlob(path: string, body: unknown, signal?: AbortSignal): Promise<Blob> {
   const response = await fetch((window.NATIVEAPP_LOCAL_API || "") + path, {
-    method: "POST",
+    method: "POST", signal,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
   if (!response.ok) {
     const payload = await response.json().catch(() => null);
-    throw localApiError(payload, document.documentElement.lang === "en" ? "Could not export the results." : "無法匯出結果。");
+    const error = localApiError(payload, document.documentElement.lang === "en" ? "Could not export the results." : "無法匯出結果。");
+    throw Object.assign(error, { status: response.status, payload });
   }
   return response.blob();
 }

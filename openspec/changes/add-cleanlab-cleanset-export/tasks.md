@@ -19,7 +19,7 @@
 
 ## 4. 串接與驗收
 
-- [ ] 4.1 在 `api.ts` 與兩個入口串接共用預覽面板，加入中英文字、可存取的狀態與下載處理。執行 B，再新增 `tests/e2e/test_cleanlab_export_e2e.py` 並執行 E。C10 須從實際按鈕取得三種檔案，使用 Playwright 的下載事件讀檔，核對內容與預覽、原檔雜湊、返回焦點與草稿。
+- [x] 4.1 在 `api.ts` 與兩個入口串接共用預覽面板，加入中英文字、可存取的狀態與下載處理。執行 B，再新增 `tests/e2e/test_cleanlab_export_e2e.py` 並執行 E。C10 須從實際按鈕取得三種檔案，使用 Playwright 的下載事件讀檔，核對內容與預覽、原檔雜湊、返回焦點與草稿。
 - [ ] 4.2 同一 E 補測無候選入口、鍵盤、窄版、資料格式不支援、版本過期、失敗重試和防重複送出。重跑 U、R、B、E，記錄各自 passed / failed / skipped 數量。
 - [ ] 4.3 在 NativeApp 執行下方 N，通過 C06、C10 的實機部分。沒有可用授權、只在瀏覽器測過或無法取回下載檔時，本項保持未勾。
 - [ ] 4.4 執行 S，逐項填寫 C01–C10 的命令、結果、證據與未驗證原因。僅通過的項目勾選，未執行、略過或逾時不得算通過。依 [交接指引](../../cleanlab-handoff.md) 回報。
@@ -77,3 +77,5 @@ F1 使用真實解析結果及快照鍵，在測試專用 SQLite 透過儲存介
 - 3.3　U -k roundtrip 原本無 ZIP 序列化，實作後 3 passed。C06 實際由下載附件解壓至新目錄，核對清單全部檔案雜湊、三筆變更與來源未變。重新用 run_image_visualization 取得 5 張原圖及 train 1/1、val 2/0、test 2 共五框，分類順序不變，新快照無舊決定。另測整圖排除與重建缺失或含絕對路徑、下載指令的 YAML。
 
 - 3.4　U -k safety 初測 16 passed、損壞 ZIP 回應缺 JSON 1 failed，統一例外處理後 17 passed。C08 包含決定、撤回、影像、標註、負樣本、類別、檔案新增刪除、切換分析及授權失效。C09 模擬打包中修改、回應前切換、暫存寫入失敗、損壞 ZIP、ASGI 傳送中斷。驗證暫存 handle 已關閉、重試副本內容一致、比對決定版本及原始雜湊。
+
+- 4.1　Playwright 初測找不到 Preview and export。兩個入口共用雙語 dialog，B 成功後 `python -m pytest -q --tb=short -rs -m e2e tests/e2e/test_cleanlab_export_e2e.py` 1 passed。C10 瀏覽器實際操作改標、排除、留待與未存草稿，預覽僅看兩筆差異，真實下載 44 列 CSV/JSON 與 43 框 ZIP，核對版本、檔案雜湊及 fox 類別，返回保留草稿、篩選、#4 和按鈕焦點。

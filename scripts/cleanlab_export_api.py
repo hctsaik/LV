@@ -1,15 +1,14 @@
 """CleanLab export HTTP boundary. Resolve run and grants only on the worker."""
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import uuid
 import zipfile
-import sqlite3
 from pathlib import Path
 from typing import Literal
 
 from fastapi import HTTPException, Query, Request
-
 from pydantic import BaseModel, Field
 from starlette.responses import StreamingResponse
 
@@ -66,10 +65,15 @@ def register_exports(app, get_store, resolve_folders):
             plan = exports.build_plan(view, get_store())
         except exports.ExportConflict as exc:
             raise stale() from exc
+        # Parsing every annotation can take time. Check the revision heads after
+        # that work, under the same guard used by save/restore and run swaps.
+        expected = {row["record_id"]: row["record_revision"] for row in plan.rows if row["record_revision"]}
         with app.state.lock:
             if (app.state.current_run_id != run_id or app.state.runs.get(run_id) is not run
                     or generation != run.get("_cleanlab_label_version", 0)):
                 raise stale()
+            if get_store().list_revisions(plan.snapshot_id) != expected:
+                raise error(409, "CLEANLAB_EXPORT_CHANGED", "Saved reviews changed. Preview again.")
         if snapshot is not None and snapshot != plan.snapshot_id:
             raise stale()
         if version is not None and version != plan.version:
