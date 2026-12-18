@@ -763,7 +763,27 @@ export type CleanLabExport = {
 export type CleanLabStatus = "unreviewed" | CleanLabDecision;
 export type CleanLabCounts = Record<CleanLabStatus, number>;
 
-export type CleanLabSavedReview = {
+type TrainingScope = "train_only" | "confirmed_unsplit";
+export type CleanLabJob = {
+  job_id: string; run_id: string; snapshot_id: string; model_id: string;
+  completed_folds: number; total_folds: number;
+  error: { code: string; message: string } | null;
+} & ({ state: "queued" | "running" | "cancelling" | "cancelled" | "failed" } | {
+  state: "completed"; ranking_id: string; algorithm_version: string; scope: TrainingScope;
+  scored_count: number; candidate_count: number;
+  excluded_by_reason: { non_training: number; cross_split_duplicate: number };
+});
+
+type SavedEvidence = {
+  ranking_source: "knn" | "oof";
+  ranking_id: string | null;
+  k: number | null;
+  label_quality: number | null;
+  suggested_score: number | null;
+  algorithm_version: string | null;
+};
+
+export type CleanLabSavedReview = SavedEvidence & {
   snapshot_id: string;
   record_id: string;
   decision: CleanLabDecision;
@@ -771,20 +791,19 @@ export type CleanLabSavedReview = {
   suggested_label: string;
   resolved_label: string | null;
   model_id: string;
-  k: number;
   updated_at: string;
   revision: number;
-  ranking_source?: "knn" | "oof";
-  ranking_id?: string | null;
 };
 
-export type CleanLabCandidate = LabelQualityResult["candidates"][number] & {
+type NeighborCandidate = LabelQualityResult["candidates"][number];
+export type CleanLabCandidate = {
   record_id: string;
   review: CleanLabSavedReview | null;
   rank: number;
   record_revision: number;
-  consensus: "tie" | "weak" | "majority";
-};
+} & ((NeighborCandidate & {consensus: "tie" | "weak" | "majority"})
+  | (Omit<NeighborCandidate, "suggested_frac" | "own_frac" | "disagreement">
+    & {label_quality: number; suggested_score: number; consensus?: never}));
 
 export type CleanLabCandidatePage = {
   snapshot_id: string;
@@ -830,7 +849,7 @@ export type CleanLabEvidence = {
   suggested_examples: CleanLabEvidenceItem[];
 };
 
-export type CleanLabHistoryItem = {
+export type CleanLabHistoryItem = SavedEvidence & {
   record_id?: string;
   revision: number;
   action: string;
@@ -839,9 +858,7 @@ export type CleanLabHistoryItem = {
   suggested_label: string;
   resolved_label: string | null;
   model_id: string;
-  k: number;
   updated_at: string | null;
-  ranking_source: string;
   batch_id: string | null;
   restorable: boolean;
   can_restore: boolean;
@@ -1907,7 +1924,9 @@ export type FalsePositiveCase = {
 
 export type FalsePositiveCasesResponse = { items: FalsePositiveCase[]; total: number };
 
-const grantErrorZh: Record<string, string> = {
+const localErrorZh: Record<string, string> = {
+  CLEANLAB_STALE_SOURCE: "來源或分析已變更，請重新分析後再覆核。",
+  CLEANLAB_STALE_RANKING: "排名已變更，請返回清單重新載入，若使用本機模型請重新訓練。",
   NATIVEAPP_HOST_UNAVAILABLE: "無法連線到 NativeApp 的資料夾授權服務。請重新開啟 LV 並選取資料夾。",
   FOLDER_GRANT_REJECTED: "NativeApp 無法驗證此資料夾的授權。請用「從裝置選擇資料夾」重新選取。",
   FOLDER_GRANT_REQUIRED: "請使用 NativeApp 的資料夾選擇器，為每個資料夾授權。",
@@ -1924,8 +1943,8 @@ type LocalApiFailure = {
 function localApiError(payload: LocalApiFailure | null, fallback: string): Error {
   const detail = payload?.detail;
   const code = payload?.code ?? (typeof detail === "object" ? detail?.code : undefined);
-  if (document.documentElement.lang !== "en" && typeof code === "string" && grantErrorZh[code]) {
-    return new Error(grantErrorZh[code]);
+  if (document.documentElement.lang !== "en" && typeof code === "string" && localErrorZh[code]) {
+    return new Error(localErrorZh[code]);
   }
   const message = [payload?.message, typeof detail === "string" ? detail : detail?.message, payload?.error]
     .find((value): value is string => typeof value === "string" && Boolean(value.trim()));
@@ -2006,9 +2025,16 @@ export const api = {
     requestBlob(`/api/v1/runs/${encodeURIComponent(runId)}/cleanlab/exports/download`, {
       snapshot_id: plan.snapshot_id, export_version: plan.export_version, format,
     }, signal),
+  startCleanlabTraining: (runId: string, modelId: string, snapshotId: string, scope: TrainingScope) =>
+    request<{job_id: string}>(`/api/v1/runs/${encodeURIComponent(runId)}/cleanlab/model-jobs`, {
+      method: "POST", body: JSON.stringify({ model_id: modelId, snapshot_id: snapshotId, scope }),
+    }),
+  cleanlabTraining: (runId: string, jobId: string, signal: AbortSignal, cancel = false) =>
+    request<CleanLabJob>(`/api/v1/runs/${encodeURIComponent(runId)}/cleanlab/model-jobs/${encodeURIComponent(jobId)}`,
+      { method: cancel ? "DELETE" : "GET", signal }),
   cleanlabCandidates: (runId: string, modelId: string, offset = 0, limit = 30, filters: {
     status?: CleanLabStatus | ""; own?: string; suggested?: string; q?: string;
-    after_rank?: number; anchor_rank?: number; ranking_id?: string;
+    after_rank?: number; anchor_rank?: number; ranking_id?: string; ranking_source?: "knn" | "oof";
   } = {}, signal?: AbortSignal) => {
     const params = new URLSearchParams({ model_id: modelId, offset: String(offset), limit: String(limit) });
     if (filters.status) params.set("status", filters.status);
@@ -2017,15 +2043,16 @@ export const api = {
     if (filters.q) params.set("q", filters.q);
     if (filters.anchor_rank !== undefined) params.set("anchor_rank", String(filters.anchor_rank));
     if (filters.after_rank !== undefined) params.set("after_rank", String(filters.after_rank));
+    if (filters.ranking_source) params.set("ranking_source", filters.ranking_source);
     if (filters.ranking_id) params.set("ranking_id", filters.ranking_id);
     return request<CleanLabCandidatePage>(
       "/api/v1/runs/" + encodeURIComponent(runId) + "/cleanlab/candidates?" + params,
       { signal },
     );
   },
-  cleanlabEvidence: (runId: string, recordId: string, modelId: string, snapshotId: string, rankingId: string, signal?: AbortSignal) =>
+  cleanlabEvidence: (runId: string, recordId: string, modelId: string, snapshotId: string, rankingId: string, signal?: AbortSignal, source = "knn") =>
     request<CleanLabEvidence>("/api/v1/runs/" + encodeURIComponent(runId) + "/cleanlab/evidence/"
-      + encodeURIComponent(recordId) + "?" + new URLSearchParams({ model_id: modelId, snapshot_id: snapshotId, ranking_id: rankingId }), { signal }),
+      + encodeURIComponent(recordId) + "?" + new URLSearchParams({ model_id: modelId, snapshot_id: snapshotId, ranking_id: rankingId, ranking_source: source }), { signal }),
   cleanlabReviews: (runId: string, snapshotId: string, offset = 0, limit = 30, signal?: AbortSignal) =>
     request<{ snapshot_id: string; offset: number; limit: number; total: number; items: CleanLabReviewListItem[] }>(
       "/api/v1/runs/" + encodeURIComponent(runId) + "/cleanlab/reviews?" + new URLSearchParams({ snapshot_id: snapshotId, offset: String(offset), limit: String(limit) }), { signal }),

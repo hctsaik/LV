@@ -747,6 +747,7 @@ export default function App() {
   const [detectorCaseLink, setDetectorCaseLink] = useState(initialCaseLink?.diagnostic ? initialCaseLink : null);
   const [activeTool, setActiveTool] = useState<Workspace>(detectorCaseLink ? "diagnostics" : initialCaseLink ? "false_positive" : "visualize");
   const [feedbackRequest, setFeedbackRequest] = useState(0);
+  const [labelQualityOpen, setLabelQualityOpen] = useState(false);
   const [labelQualityMounted, setLabelQualityMounted] = useState(false);
   const [mountedWorkspaces, setMountedWorkspaces] = useState<Set<Workspace>>(() => new Set());
   const groupDiffScrollPosition = useRef(0);
@@ -2909,6 +2910,7 @@ export default function App() {
             runId={currentRunId}
             modelId={activeModelId}
             unit={run.unit}
+            mode={run.mode}
             records={run.records}
             onDirtyChange={updateCleanlabState}
             onReturn={() => navigateTo("visualize")}
@@ -3533,12 +3535,13 @@ export default function App() {
                 {currentRunId && <details ref={labelQualityDisclosure} className="visualize-label-quality-disclosure" data-testid="visualize-label-quality"
                   onToggle={(event) => {
                     const open = event.currentTarget.open;
+                    setLabelQualityOpen(open);
                     if (open) setLabelQualityMounted(true);
                   }}>
                   <summary>🩹 標錯偵測／類別混淆（全維度特徵）</summary>
                   {labelQualityMounted && <Suspense fallback={<WorkspaceLoading title={t("Label quality", "標錯偵測／類別混淆")} />}>
-                    <LazyLabelQualityWorkspace embedded key={`${currentRunId}-${activeModelId}-embedded`}
-                      runId={currentRunId} modelId={activeModelId} unit={run.unit} records={run.records}
+                    <LazyLabelQualityWorkspace embedded visible={labelQualityOpen} key={`${currentRunId}-${activeModelId}-embedded`}
+                      runId={currentRunId} modelId={activeModelId} unit={run.unit} mode={run.mode} records={run.records}
                       onDirtyChange={updateCleanlabState}
                       onReturn={() => { if (labelQualityDisclosure.current) labelQualityDisclosure.current.open = false; }}
                       onOpenRecord={(index) => {

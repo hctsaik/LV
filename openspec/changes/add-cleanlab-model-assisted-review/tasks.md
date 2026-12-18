@@ -14,8 +14,8 @@
 
 ## 3. 介面與驗收
 
-- [ ] 3.1 在 `web/src/api.ts`、`LabelQualityWorkspace.tsx`、`CleanLabWorkspace.tsx` 接上模式、確認、進度、取消、查詢錯誤及重試。新增 `tests/e2e/test_cleanlab_model_assisted_e2e.py`，執行 B 後執行 E 加 `-k m08`。
-- [ ] 3.2 接上分數、原圖、框、近鄰、歷史、批次限制、匯出及切換草稿提示。執行 B 後執行完整 E，確認 M8、M9 皆有通過案例。英文與繁中各至少跑一次核心操作。
+- [x] 3.1 在 `web/src/api.ts`、`LabelQualityWorkspace.tsx`、`CleanLabWorkspace.tsx` 接上模式、確認、進度、取消、查詢錯誤及重試。新增 `tests/e2e/test_cleanlab_model_assisted_e2e.py`，執行 B 後執行 E 加 `-k m08`。 `B && E -k m08` 初測缺模式選項 4 failed。接上工作狀態後 4 passed、0 skipped。`test_m08_*` 實跑 F1，驗證未分割確認、空近鄰與空評分、取消、查詢重試、連點和舊回應。
+- [x] 3.2 接上分數、原圖、框、近鄰、歷史、批次限制、匯出及切換草稿提示。執行 B 後執行完整 E，確認 M8、M9 皆有通過案例。英文與繁中各至少跑一次核心操作。 `B && E` 通過，8 passed、0 skipped。M9 初測 3 failed，補分數、批次限制與跨模式確認後中英文 F2 皆通過。三類固定影像特徵加實際三折分類器重現近鄰 B、模型 C，復原後 v3 匯出 B。收合後仍輪詢的失敗亦已修正並重測。
 - [ ] 3.3 依 M10 在已載入這一版程式的 NativeApp 操作。紀錄外殼與 LV 版本、影像／物件數、可評分數、候選數、儲存結果、重啟結果和來源雜湊。無可用環境、授權失敗、無法完成任一必要步驟均保留未勾。
 - [ ] 3.4 執行 S、U、R、B、E、L 並重跑前兩階段擴充與第三階段的整合驗收。依案例 M1–M10 回報通過、失敗或未驗證，將略過與逾時分列。原始資料、訓練權重或本機資料庫不得加入 git。
 

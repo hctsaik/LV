@@ -143,3 +143,27 @@
   .cleanlab-review-grid { grid-template-columns: minmax(0, 1fr); }
   .cleanlab-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+.cleanlab-training {
+  display: grid;
+  gap: 12px;
+  margin-block: 14px;
+  padding: 18px;
+  border: 1px solid var(--border, #d9e1ee);
+  border-radius: 12px;
+  overflow-wrap: anywhere;
+}
+.cleanlab-training :is(h3, p) { margin: 0; }
+.cleanlab-training progress { margin-inline-start: 12px; vertical-align: middle; max-width: 45%; }
+.cleanlab-training [role="alert"] { color: #af3a28; }
+.cleanlab-model-scores {
+  display: grid;
+  gap: 5px;
+  padding: 12px;
+  background: #f0f5ff;
+  color: #243e67;
+  border-radius: 9px;
+  overflow-wrap: anywhere;
+}
+.cleanlab-model-scores small { line-height: 1.5; }
+.cleanlab-history-versions small { display: block; }

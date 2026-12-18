@@ -1,3 +1,4 @@
+import CleanLabTraining from "./CleanLabTraining";
 import CleanLabExportPanel from "./CleanLabExportPanel";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useUiLanguage } from "./UiLanguage";
@@ -13,8 +14,10 @@ type Props = {
   runId: string;
   modelId: string;
   unit: VisualizeUnit;
+  mode: "classifier" | "detector";
   records: RunRecord[];
   embedded?: boolean;
+  visible?: boolean;
   onReturn: () => void;
   onOpenRecord: (index: number) => void;
   onReplaceSelection: (indices: number[]) => void;
@@ -46,8 +49,10 @@ export default function LabelQualityWorkspace({
   runId,
   modelId,
   unit,
+  mode,
   records,
   embedded = false,
+  visible = true,
   onReturn,
   onOpenRecord,
   onReplaceSelection,
@@ -59,7 +64,8 @@ export default function LabelQualityWorkspace({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
-  const [cleanlabSession, setCleanlabSession] = useState<{ offset: number; firstUnreviewed: boolean; history?: boolean } | null>(null);
+  const [assisted, setAssisted] = useState(false);
+  const [cleanlabSession, setCleanlabSession] = useState<{ offset: number; firstUnreviewed: boolean; history?: boolean; rankingId?: string } | null>(null);
   const startButton = useRef<HTMLButtonElement>(null);
   const suspectedTab = useRef<HTMLButtonElement>(null);
   const cardButtons = useRef(new Map<number, HTMLButtonElement>());
@@ -135,6 +141,12 @@ export default function LabelQualityWorkspace({
       {cleanlabSession ? <CleanLabWorkspace
         runId={runId}
         modelId={modelId}
+        modelRankingId={cleanlabSession.rankingId}
+        onSwitchMode={() => {
+          setAssisted(!assisted);
+          setCleanlabSession(null);
+          requestAnimationFrame(() => suspectedTab.current?.focus());
+        }}
         initialOffset={cleanlabSession.offset}
         initialHistory={cleanlabSession.history}
         startAtFirstUnreviewed={cleanlabSession.firstUnreviewed}
@@ -231,11 +243,18 @@ export default function LabelQualityWorkspace({
         <section className="label-quality-candidates" aria-labelledby="label-quality-candidates-title" hidden={activeView !== "suspected"}>
           <div className="label-quality-panel-heading">
             <div><div className="eyebrow">{t("HUMAN REVIEW CANDIDATES", "人工覆核候選")}</div><h2 id="label-quality-candidates-title">疑似標錯</h2></div>
-            <span>{t(`Showing up to ${result.candidates.length} of ${result.mismatch_count} records where neighbor-majority differs from the current label.`,
-              `近鄰多數標籤與目前標籤不同的紀錄共 ${result.mismatch_count} 筆，顯示前 ${result.candidates.length} 筆。`)}</span>
+            {!assisted && <span>{t(`Showing up to ${result.candidates.length} of ${result.mismatch_count} records where neighbor-majority differs from the current label.`,
+              `近鄰多數標籤與目前標籤不同的紀錄共 ${result.mismatch_count} 筆，顯示前 ${result.candidates.length} 筆。`)}</span>}
+          </div>
+          <div className="label-quality-tabs" role="group" aria-label={t("Ranking source", "排名來源")}>
+            <button type="button" aria-pressed={!assisted} onClick={() => setAssisted(false)}>{t("Neighbors", "近鄰")}</button>
+            <button type="button" aria-pressed={assisted} onClick={() => setAssisted(true)}>{t("Local model assistance", "本機模型輔助")}</button>
           </div>
           <CleanLabExportPanel runId={runId} />
-          {result.candidates.length ? <>
+          {assisted ? visible && activeView === "suspected" && <CleanLabTraining runId={runId} modelId={modelId}
+            records={records} needsObjects={mode === "detector" && unit !== "object"}
+            onReview={(rankingId) => setCleanlabSession({offset: 0, firstUnreviewed: true, rankingId})} />
+          : result.candidates.length ? <>
             <button type="button" className="primary-action cleanlab-entry-button" data-testid="cleanlab-start"
               ref={startButton} onClick={() => {
                 setCleanlabSession({ offset: 0, firstUnreviewed: true });

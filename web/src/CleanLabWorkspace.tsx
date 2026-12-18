@@ -10,6 +10,7 @@ import {
   type CleanLabEvidence,
   type CleanLabHistoryItem,
   type CleanLabReviewListItem,
+  type CleanLabSavedReview,
   type CleanLabStatus,
 } from "./api";
 import CleanLabEvidencePanel, { consensusText } from "./CleanLabEvidencePanel";
@@ -23,10 +24,12 @@ type Props = {
   startAtFirstUnreviewed?: boolean;
   initialHistory?: boolean;
   onReturnToList: () => void;
+  onSwitchMode: () => void;
+  modelRankingId?: string;
   onDirtyChange?: (dirty: boolean, saving: boolean) => void;
 };
 
-type Navigation = "previous" | "next" | "list" | number;
+type Navigation = "previous" | "next" | "list" | "mode" | number;
 type RestoreRequest = {recordId: string; input: Parameters<typeof api.restoreCleanlabReview>[2]};
 type Filters = { status: CleanLabStatus | ""; own: string; suggested: string; q: string };
 const PAGE_SIZE = 30;
@@ -36,11 +39,21 @@ function operationId() {
   return `${Date.now().toString(16)}-${Math.random().toString(16).slice(2)}-${Math.random().toString(16).slice(2)}`;
 }
 
-function editableDecision(candidate: CleanLabCandidate | null, modelId: string): CleanLabDecision | "" {
+function SavedEvidence({review}: {review: CleanLabSavedReview | CleanLabHistoryItem}) {
+  const {t} = useUiLanguage();
+  return <small>
+    {review.ranking_source === "oof" ? t("Local model assistance", "本機模型輔助") : t("Neighbors", "近鄰")}
+    {review.label_quality != null && review.suggested_score != null &&
+      ` · ${t("Original label quality", "原標籤品質")} ${review.label_quality.toFixed(2)} · ${t("Model score", "模型分數")} ${review.suggested_score.toFixed(2)} · ${review.algorithm_version}`}
+  </small>;
+}
+
+function editableDecision(candidate: CleanLabCandidate | null, modelId: string, page: CleanLabCandidatePage | null): CleanLabDecision | "" {
   const review = candidate?.review;
   if (
     review?.decision === "accept_suggestion"
-    && (review.model_id !== modelId || review.suggested_label !== candidate?.suggested)
+    && (review.model_id !== modelId || review.suggested_label !== candidate?.suggested
+      || review.ranking_source !== page?.ranking_source || review.ranking_id !== page?.ranking_id)
   ) return "";
   return review?.decision || "";
 }
@@ -52,9 +65,12 @@ export default function CleanLabWorkspace({
   startAtFirstUnreviewed = false,
   initialHistory = false,
   onReturnToList,
+  onSwitchMode,
+  modelRankingId,
   onDirtyChange,
 }: Props) {
   const { t } = useUiLanguage();
+  const ranking = modelRankingId ? {ranking_source: "oof" as const, ranking_id: modelRankingId} : {};
   const [page, setPage] = useState<CleanLabCandidatePage | null>(null);
   const [filters, setFilters] = useState<Filters>({ status: "", own: "", suggested: "", q: "" });
   const [candidate, setCandidate] = useState<CleanLabCandidate | null>(null);
@@ -108,7 +124,7 @@ export default function CleanLabWorkspace({
     setPage(nextPage);
     setCandidate(selected);
     setActiveOffset(selected ? absoluteOffset : null);
-    setDraftDecision(editableDecision(selected, modelId));
+    setDraftDecision(editableDecision(selected, modelId, nextPage));
     setDraftLabel(selected?.review?.decision === "relabel" ? selected.review.resolved_label || "" : "");
     setImageLoaded(false);
     const box = selected?.bbox;
@@ -144,7 +160,7 @@ export default function CleanLabWorkspace({
     try {
       const pageOffset = Math.floor(absoluteOffset / PAGE_SIZE) * PAGE_SIZE;
       const result = await api.cleanlabCandidates(runId, modelId, pageOffset, PAGE_SIZE, {
-        ...nextFilters, ranking_id: page?.ranking_id,
+        ...nextFilters, ...ranking, ranking_id: page?.ranking_id ?? modelRankingId,
       });
       if (request !== requestId.current) return;
       if (result.total === 0) {
@@ -175,7 +191,7 @@ export default function CleanLabWorkspace({
     let cancelled = false;
     const request = ++requestId.current;
     setLoading(true);
-    api.cleanlabCandidates(runId, modelId, 0, PAGE_SIZE, filters).then(async (firstPage) => {
+    api.cleanlabCandidates(runId, modelId, 0, PAGE_SIZE, {...filters, ...ranking}).then(async (firstPage) => {
       if (cancelled || request !== requestId.current) return;
       if (!firstPage.total) {
         setPage(firstPage);
@@ -189,7 +205,7 @@ export default function CleanLabWorkspace({
       const pageOffset = Math.floor(preferredOffset / PAGE_SIZE) * PAGE_SIZE;
       const result = pageOffset === 0
         ? firstPage
-        : await api.cleanlabCandidates(runId, modelId, pageOffset, PAGE_SIZE, {...filters, ranking_id: firstPage.ranking_id});
+        : await api.cleanlabCandidates(runId, modelId, pageOffset, PAGE_SIZE, {...filters, ...ranking, ranking_id: firstPage.ranking_id});
       if (!cancelled && request === requestId.current) installPage(result, preferredOffset);
     }).catch((reason) => {
       if (!cancelled && request === requestId.current) {
@@ -203,7 +219,7 @@ export default function CleanLabWorkspace({
       cancelled = true;
       requestId.current += 1;
     };
-  }, [runId, modelId, initialOffset, startAtFirstUnreviewed]);
+  }, [runId, modelId, modelRankingId, initialOffset, startAtFirstUnreviewed]);
 
   useEffect(() => {
     if (!candidate || !page) return;
@@ -211,7 +227,7 @@ export default function CleanLabWorkspace({
     const targetId = candidate.record_id;
     setEvidence(null);
     setEvidenceError("");
-    api.cleanlabEvidence(runId, targetId, modelId, page.snapshot_id, page.ranking_id, controller.signal)
+    api.cleanlabEvidence(runId, targetId, modelId, page.snapshot_id, page.ranking_id, controller.signal, page.ranking_source)
       .then((result) => {
         if (controller.signal.aborted || result.record_id !== targetId ||
             result.snapshot_id !== page.snapshot_id || result.ranking_id !== page.ranking_id) return;
@@ -229,7 +245,7 @@ export default function CleanLabWorkspace({
     return () => controller.abort();
   }, [runId, modelId, candidate?.record_id, page?.snapshot_id, page?.ranking_id, evidenceAttempt]);
 
-  const decisionBeforeEditing = editableDecision(candidate, modelId);
+  const decisionBeforeEditing = editableDecision(candidate, modelId, page);
   const draftDirty = Boolean(candidate && (
     draftDecision !== decisionBeforeEditing
     || (draftDecision === "relabel" && draftLabel !== (candidate.review?.resolved_label || ""))
@@ -242,6 +258,7 @@ export default function CleanLabWorkspace({
 
   function performNavigation(action: Navigation) {
     setPendingNavigation(null);
+    if (action === "mode") return onSwitchMode();
     if (action === "list") {
       onReturnToList();
       return;
@@ -253,13 +270,13 @@ export default function CleanLabWorkspace({
 
   function requestNavigation(action: Navigation) {
     if (saving || batchBusy) return;
-    if (draftDirty || (action === "list" && selectedIds.size)) setPendingNavigation(action);
+    if (draftDirty || ((action === "list" || action === "mode") && selectedIds.size)) setPendingNavigation(action);
     else performNavigation(action);
   }
 
   function discardAndContinue() {
     const action = pendingNavigation;
-    setDraftDecision(editableDecision(candidate, modelId));
+    setDraftDecision(editableDecision(candidate, modelId, page));
     setDraftLabel(candidate?.review?.decision === "relabel" ? candidate.review.resolved_label || "" : "");
     if (action !== null) performNavigation(action);
   }
@@ -333,7 +350,7 @@ export default function CleanLabWorkspace({
     setLoading(true);
     setError("");
     try {
-      const first = await api.cleanlabCandidates(runId, modelId, 0, PAGE_SIZE, filters);
+      const first = await api.cleanlabCandidates(runId, modelId, 0, PAGE_SIZE, {...filters, ...ranking});
       if (!first.total) {
         setPage(first);
         return;
@@ -417,7 +434,7 @@ export default function CleanLabWorkspace({
   async function refreshAfterSave(saved: CleanLabCandidate, advance: boolean) {
     if (!page) return;
     const nextFilters: Filters = advance ? {...filters, status: "unreviewed"} : filters;
-    const query = {...nextFilters, ranking_id: page.ranking_id, after_rank: advance ? saved.rank : undefined,
+    const query = {...nextFilters, ...ranking, ranking_id: page.ranking_id, after_rank: advance ? saved.rank : undefined,
       anchor_rank: saved.rank};
     setError("");
     setNavigationRetry(null);
@@ -545,6 +562,9 @@ export default function CleanLabWorkspace({
           <button type="button" className="secondary-action" onClick={() => requestNavigation("list")} disabled={saving || batchBusy}>
             {t("Return to suspected labels", "返回疑似標錯清單")}
           </button>
+          <button type="button" className="secondary-action" onClick={() => requestNavigation("mode")} disabled={saving || batchBusy}>
+            {modelRankingId ? t("Neighbors", "近鄰") : t("Local model assistance", "本機模型輔助")}
+          </button>
         </div>
       </header>
 
@@ -613,7 +633,8 @@ export default function CleanLabWorkspace({
               <button type="button" disabled={saving || batchBusy || loading} className="cleanlab-candidate-open" aria-current={candidate?.record_id === item.record_id ? "true" : undefined}
                 onClick={() => requestNavigation(page.offset + index)}>
                 <strong>#{item.rank} · {item.filename}{item.obj_index !== null && ` · ${t("object", "物件")} ${item.obj_index + 1}`}</strong><span>{item.own} → {item.suggested}</span>
-                <small>{decisionText(item.review?.decision, t)} · {consensusText(item.consensus, t)}</small>
+                <small>{decisionText(item.review?.decision, t)} · {"label_quality" in item
+                  ? `${t("Quality", "品質")} ${item.label_quality.toFixed(2)}` : consensusText(item.consensus, t)}</small>
               </button>
             </div>)}
           </div>}
@@ -667,6 +688,7 @@ export default function CleanLabWorkspace({
           {reviewHistory.map((item) => <li key={item.revision}>
             <div><strong>v{item.revision} · {item.action} · {decisionText(item.decision, t)}</strong>
               <div>{item.original_label} → {item.resolved_label ?? "—"} · {t("Suggested", "當時建議")} {item.suggested_label || "—"}</div>
+              {item.decision && <SavedEvidence review={item} />}
               <small>{item.model_id} · {item.ranking_source} · {item.updated_at || "—"} {item.batch_id && ` · ${t("Batch", "批次")} ${item.batch_id}`}</small>
             </div>
             {item.can_restore && item.record_id && page && <button type="button" className="workspace-secondary"
@@ -702,7 +724,7 @@ export default function CleanLabWorkspace({
           {!batchPreview && <>
             <label>{t("Decision", "決定")}
               <select autoFocus disabled={batchBusy} value={batchDecision} onChange={(event) => setBatchDecision(event.target.value as CleanLabDecision)}>
-                <option value="accept_suggestion">{t("Accept each suggestion", "接受各筆建議")}</option>
+                {page?.ranking_source === "knn" && <option value="accept_suggestion">{t("Accept each suggestion", "接受各筆建議")}</option>}
                 <option value="keep_original">{t("Keep original label", "保留原標籤")}</option>
                 <option value="relabel">{t("Relabel to one class", "統一改標")}</option>
                 <option value="defer">{t("Defer for review", "留待覆核")}</option>
@@ -790,16 +812,26 @@ export default function CleanLabWorkspace({
               <div><span>{t("Current label", "目前類別")}</span><strong data-testid="cleanlab-current-label">{candidate.own}</strong></div>
               <div><span>{t("Suggested class", "建議類別")}</span><strong data-testid="cleanlab-suggested-label">{candidate.suggested}</strong></div>
             </div>
-            <p className="cleanlab-neighbor-ratio">{t("Neighbor share", "近鄰比例")} · {candidate.suggested} {(candidate.suggested_frac * 100).toFixed(0)}% · {candidate.own} {(candidate.own_frac * 100).toFixed(0)}% · {consensusText(candidate.consensus, t)}</p>
-            {candidate.consensus !== "majority" && <p className="cleanlab-warning">{candidate.consensus === "tie"
-              ? t("Votes are tied. Use Relabel to choose a class.", "近鄰平票，請使用改標明確選擇類別。")
-              : t("No class has a majority. Check the examples before deciding.", "近鄰票數未過半，請比對範例再決定。")}</p>}
+            {"label_quality" in candidate ? <div className="cleanlab-model-scores" data-testid="model-scores">
+              <strong>{t("Original label quality", "原標籤品質")} {candidate.label_quality.toFixed(2)}</strong>
+              <span>{t(`Suggested ${candidate.suggested}, model score ${candidate.suggested_score.toFixed(2)}`,
+                `建議 ${candidate.suggested}，模型分數 ${candidate.suggested_score.toFixed(2)}`)}</span>
+              <small>{t("Lower scores indicate weaker support for the original label. Use this for ranking only. It is not the probability of an error.",
+                "分數越低，模型對原標籤的支持越弱。僅供排序參考，並非標錯機率。")}</small>
+            </div> : <>
+              <p className="cleanlab-neighbor-ratio">{t("Neighbor share", "近鄰比例")} · {candidate.suggested} {(candidate.suggested_frac * 100).toFixed(0)}% · {candidate.own} {(candidate.own_frac * 100).toFixed(0)}% · {consensusText(candidate.consensus, t)}</p>
+              {candidate.consensus !== "majority" && <p className="cleanlab-warning">{candidate.consensus === "tie"
+                ? t("Votes are tied. Use Relabel to choose a class.", "近鄰平票，請使用改標明確選擇類別。")
+                : t("No class has a majority. Check the examples before deciding.", "近鄰票數未過半，請比對範例再決定。")}</p>}
+            </>}
             {!page.valid_labels.length && <p className="cleanlab-warning">{t("Check the source class names and IDs before relabeling.", "類別表或編號不一致，請修正後再改標。")}</p>}
 
             {lastSaved && <p className="cleanlab-saved-decision" data-testid="cleanlab-saved-decision">
               {t("Saved decision", "已儲存決定")}: <strong>{decisionText(lastSaved.decision, t)}</strong>
               {lastSaved.resolved_label ? ` · ${lastSaved.resolved_label}` : ""}
+              <SavedEvidence review={lastSaved} />
               {lastSaved.model_id !== modelId || lastSaved.suggested_label !== candidate.suggested
+                || lastSaved.ranking_source !== page.ranking_source || lastSaved.ranking_id !== page.ranking_id
                 ? <small>{t(`Saved under ${lastSaved.model_id}: ${lastSaved.suggested_label} was suggested`, `儲存時模型 ${lastSaved.model_id} 的建議類別為 ${lastSaved.suggested_label}`)}</small>
                 : null}
             </p>}
@@ -867,7 +899,7 @@ export default function CleanLabWorkspace({
       {pendingNavigation !== null && <div className="cleanlab-guard-backdrop">
         <section className="cleanlab-guard" role="alertdialog" aria-modal="true" aria-labelledby="cleanlab-guard-title">
           <h3 id="cleanlab-guard-title">{t("Unsaved decision", "決定尚未儲存")}</h3>
-          <p>{pendingNavigation === "list" && selectedIds.size
+          <p>{(pendingNavigation === "list" || pendingNavigation === "mode") && selectedIds.size
             ? t("Leaving clears the selection and any unsaved draft.", "離開將清除批次選取與尚未儲存的草稿。")
             : t("Keep reviewing this candidate or discard the draft before leaving.", "你可以繼續覆核，或捨棄草稿後離開。")}</p>
           <div>

@@ -4,6 +4,7 @@ import io
 import json
 import shutil
 import time
+import warnings
 import zipfile
 from collections import Counter
 from threading import Event
@@ -108,6 +109,29 @@ def test_m03_invalid_input(tmp_path, issue, monkeypatch):
     with pytest.raises(model.ModelInputError) as failure:
         prepare((run, x, ids))
     assert str(failure.value).strip()
+
+
+def test_m03_preflight_errors_do_not_launch_training(tmp_path):
+    root = tmp_path / "data"
+    fixture_objects(root)
+    # Leave a single physical image with both labels.
+    for folder in ("images/train", "labels/train"):
+        for path in (root / folder).glob("*"):
+            if path.stem != "pair-00":
+                path.unlink()
+    before = hashes(root)
+    run, vectors = analyze([root], True)
+    app, payload = worker((run, vectors, review_identity(run)))
+    with TestClient(app) as client:
+        for code in ("NEED_GROUPS", "INVALID_FEATURES"):
+            if code == "INVALID_FEATURES":
+                vectors[0] = np.nan
+            result = client.post(JOBS, json=payload)
+            assert result.status_code == 422, result.text
+            assert result.json()["code"] == code and result.json()["message"]
+            assert not app.state.cleanlab_model_jobs and not app.state.cleanlab_model_rankings
+    assert hashes(root) == before
+
 
 def test_m02_m04_real_fits_and_permutation(sample, monkeypatch):
     import cleanlab_model_assisted as model
@@ -274,14 +298,18 @@ def test_m05_failure_no_partial_result_and_retry(tmp_path, monkeypatch, failure)
     def fault(self, x):
         if failure == "exception":
             raise RuntimeError(str(tmp_path))
-        if failure == "convergence":
-            raise model.ConvergenceWarning("did not converge")
         output = original(self, x)
         output[0] = {"nan": [np.nan, .5], "range": [-.1, 1.1], "sum": [.1, .1]}[failure]
         return output
     with TestClient(app) as client:
         with monkeypatch.context() as m:
-            m.setattr(model.LogisticRegression, "predict_proba", fault)
+            if failure == "convergence":
+                def nonconverging_fit(*args, **kwargs):
+                    warnings.warn("did not converge", model.ConvergenceWarning)
+                    pytest.fail("training did not stop on convergence warning")
+                m.setattr(model.LogisticRegression, "fit", nonconverging_fit)
+            else:
+                m.setattr(model.LogisticRegression, "predict_proba", fault)
             failed = wait(client, start(client, payload), "failed")
             assert failed["error"]["request_id"] and str(tmp_path) not in str(failed)
             assert "ranking_id" not in failed and not app.state.cleanlab_model_rankings

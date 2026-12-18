@@ -1,9 +1,9 @@
 import { useState } from "react";
-import { api, type CleanLabEvidence, type CleanLabEvidenceItem, type CleanLabCandidate } from "./api";
+import { api, type CleanLabEvidence, type CleanLabEvidenceItem } from "./api";
 import SourceImagePreview from "./SourceImagePreview";
 import { useUiLanguage } from "./UiLanguage";
 
-export function consensusText(value: CleanLabCandidate["consensus"], t: (en: string, zh: string) => string) {
+export function consensusText(value: CleanLabEvidence["consensus"], t: (en: string, zh: string) => string) {
   return value === "tie" ? t("Tie", "平票") : value === "weak" ? t("No majority", "未過半") : t("Majority", "過半");
 }
 
