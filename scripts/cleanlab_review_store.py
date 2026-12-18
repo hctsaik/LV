@@ -267,6 +267,7 @@ class CleanLabReviewStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS reviews (
                     snapshot_id TEXT NOT NULL,
@@ -279,6 +280,8 @@ class CleanLabReviewStore:
                     k INTEGER NOT NULL,
                     updated_at TEXT NOT NULL,
                     revision INTEGER NOT NULL,
+                    ranking_source TEXT NOT NULL DEFAULT 'knn',
+                    ranking_id TEXT,
                     PRIMARY KEY (snapshot_id, record_id)
                 )
             """)
@@ -291,6 +294,65 @@ class CleanLabReviewStore:
                     result_revision INTEGER NOT NULL
                 )
             """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS review_heads (
+                    snapshot_id TEXT NOT NULL,
+                    record_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (snapshot_id, record_id)
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS review_history (
+                    snapshot_id TEXT NOT NULL,
+                    record_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    action TEXT NOT NULL,
+                    decision TEXT,
+                    original_label TEXT NOT NULL,
+                    suggested_label TEXT NOT NULL,
+                    resolved_label TEXT,
+                    model_id TEXT NOT NULL,
+                    k INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    ranking_source TEXT NOT NULL DEFAULT 'knn',
+                    batch_id TEXT,
+                    restorable INTEGER NOT NULL DEFAULT 1,
+                    PRIMARY KEY (snapshot_id, record_id, revision)
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS batch_operations (
+                    operation_id TEXT PRIMARY KEY,
+                    request_hash TEXT NOT NULL,
+                    snapshot_id TEXT NOT NULL,
+                    batch_id TEXT NOT NULL,
+                    result_json TEXT NOT NULL
+                )
+            """)
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(reviews)")}
+            if "ranking_source" not in columns:
+                connection.execute("ALTER TABLE reviews ADD COLUMN ranking_source TEXT NOT NULL DEFAULT 'knn'")
+            if "ranking_id" not in columns:
+                connection.execute("ALTER TABLE reviews ADD COLUMN ranking_id TEXT")
+            connection.execute("""
+                INSERT OR IGNORE INTO review_heads(snapshot_id, record_id, revision, updated_at)
+                SELECT snapshot_id, record_id, revision, updated_at FROM reviews
+            """)
+            connection.execute("""
+                INSERT OR IGNORE INTO review_history(
+                    snapshot_id, record_id, revision, action, decision, original_label,
+                    suggested_label, resolved_label, model_id, k, updated_at,
+                    ranking_source, restorable
+                )
+                SELECT snapshot_id, record_id, revision, 'legacy', decision, original_label,
+                    suggested_label, resolved_label, model_id, k, updated_at,
+                    ranking_source, CASE WHEN revision = 1 THEN 1 ELSE 0 END
+                FROM reviews
+            """)
+            connection.execute("PRAGMA user_version = 2")
+            connection.execute("COMMIT")
 
     def _open(self):
         connection = sqlite3.connect(self.path, timeout=15, isolation_level=None)
@@ -313,6 +375,7 @@ class CleanLabReviewStore:
         return {key: row[key] for key in (
             "snapshot_id", "record_id", "decision", "original_label", "suggested_label",
             "resolved_label", "model_id", "k", "updated_at", "revision",
+            "ranking_source", "ranking_id",
         )}
 
     def list_snapshot(self, snapshot_id: str) -> dict[str, dict]:
@@ -322,6 +385,14 @@ class CleanLabReviewStore:
             ).fetchall()
         return {row["record_id"]: self._public(row) for row in rows}
 
+    def list_revisions(self, snapshot_id: str) -> dict[str, int]:
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(
+                "SELECT record_id, revision FROM review_heads WHERE snapshot_id = ?",
+                (snapshot_id,),
+            ).fetchall()
+        return {row["record_id"]: int(row["revision"]) for row in rows}
+
     def get(self, snapshot_id: str, record_id: str) -> dict | None:
         with self._lock, self._connect() as connection:
             row = connection.execute(
@@ -329,6 +400,289 @@ class CleanLabReviewStore:
                 (snapshot_id, record_id),
             ).fetchone()
         return self._public(row)
+
+    def record_revision(self, snapshot_id: str, record_id: str) -> int:
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                "SELECT revision FROM review_heads WHERE snapshot_id = ? AND record_id = ?",
+                (snapshot_id, record_id),
+            ).fetchone()
+        return int(row["revision"]) if row is not None else 0
+
+    def history(self, snapshot_id: str, record_id: str) -> list[dict]:
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM review_history WHERE snapshot_id = ? AND record_id = ? "
+                "ORDER BY revision DESC",
+                (snapshot_id, record_id),
+            ).fetchall()
+        return [{
+            "snapshot_id": row["snapshot_id"], "record_id": row["record_id"],
+            "revision": int(row["revision"]), "action": row["action"],
+            "decision": row["decision"], "original_label": row["original_label"],
+            "suggested_label": row["suggested_label"], "resolved_label": row["resolved_label"],
+            "model_id": row["model_id"], "k": int(row["k"]),
+            "updated_at": row["updated_at"], "ranking_source": row["ranking_source"],
+            "batch_id": row["batch_id"], "restorable": bool(row["restorable"]),
+        } for row in rows]
+
+    def list_changed(self, snapshot_id: str, offset: int = 0, limit: int = 30) -> tuple[list[dict], int]:
+        with self._lock, self._connect() as connection:
+            total = int(connection.execute(
+                "SELECT COUNT(*) FROM review_heads WHERE snapshot_id = ?", (snapshot_id,),
+            ).fetchone()[0])
+            rows = connection.execute("""
+                SELECT h.record_id, h.revision AS record_revision, h.updated_at,
+                       r.snapshot_id, r.decision, r.original_label, r.suggested_label,
+                       r.resolved_label, r.model_id, r.k, r.updated_at AS review_updated_at,
+                       r.ranking_source, r.ranking_id
+                FROM review_heads h
+                LEFT JOIN reviews r USING(snapshot_id, record_id)
+                WHERE h.snapshot_id = ?
+                ORDER BY h.updated_at DESC, h.record_id ASC
+                LIMIT ? OFFSET ?
+            """, (snapshot_id, limit, offset)).fetchall()
+        result = []
+        for row in rows:
+            review = None if row["decision"] is None else {
+                "snapshot_id": row["snapshot_id"], "record_id": row["record_id"],
+                "decision": row["decision"], "original_label": row["original_label"],
+                "suggested_label": row["suggested_label"], "resolved_label": row["resolved_label"],
+                "model_id": row["model_id"], "k": row["k"],
+                "updated_at": row["review_updated_at"], "revision": row["record_revision"],
+                "ranking_source": row["ranking_source"], "ranking_id": row["ranking_id"],
+            }
+            result.append({
+                "record_id": row["record_id"], "record_revision": int(row["record_revision"]),
+                "updated_at": row["updated_at"], "review": review,
+            })
+        return result, total
+
+    def restore(
+        self, *, snapshot_id: str, record_id: str, expected_revision: int,
+        target_revision: int, operation_id: str, original_label: str = "",
+        suggested_label: str = "", model_id: str = "", k: int = 10,
+    ) -> tuple[dict | None, int]:
+        payload = {
+            "action": "restore", "snapshot_id": snapshot_id, "record_id": record_id,
+            "expected_revision": int(expected_revision), "target_revision": int(target_revision),
+        }
+        request_hash = hashlib.sha256(_json(payload).encode("utf-8")).hexdigest()
+        with self._lock:
+            connection = self._open()
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                operation = connection.execute(
+                    "SELECT * FROM operations WHERE operation_id = ?", (operation_id,),
+                ).fetchone()
+                batch_operation = connection.execute(
+                    "SELECT 1 FROM batch_operations WHERE operation_id = ?", (operation_id,),
+                ).fetchone()
+                if batch_operation is not None:
+                    raise CleanLabStoreConflict("This operation ID was already used for a batch action.")
+                head = connection.execute(
+                    "SELECT revision FROM review_heads WHERE snapshot_id = ? AND record_id = ?",
+                    (snapshot_id, record_id),
+                ).fetchone()
+                current_revision = int(head["revision"]) if head is not None else 0
+                current = connection.execute(
+                    "SELECT * FROM reviews WHERE snapshot_id = ? AND record_id = ?",
+                    (snapshot_id, record_id),
+                ).fetchone()
+                if operation is not None:
+                    if operation["request_hash"] != request_hash:
+                        raise CleanLabStoreConflict("This operation ID was already used for a different action.", self._public(current))
+                    if int(operation["result_revision"]) != current_revision:
+                        raise CleanLabStoreConflict("A newer review exists; reload it before restoring.", self._public(current))
+                    connection.execute("COMMIT")
+                    return self._public(current), current_revision
+                if current_revision != expected_revision:
+                    raise CleanLabStoreConflict("The review changed in another window; reload it before restoring.", self._public(current))
+                if target_revision < 0 or target_revision >= current_revision:
+                    raise CleanLabStoreConflict("Choose an earlier known revision to restore.", self._public(current))
+                target = None
+                if target_revision > 0:
+                    target = connection.execute(
+                        "SELECT * FROM review_history WHERE snapshot_id = ? AND record_id = ? AND revision = ?",
+                        (snapshot_id, record_id, target_revision),
+                    ).fetchone()
+                    if target is None or not bool(target["restorable"]):
+                        raise CleanLabStoreConflict("That historical revision is not available for restoration.", self._public(current))
+                revision = current_revision + 1
+                updated_at = _utc_now()
+                if target is None:
+                    decision = resolved_label = ranking_id = None
+                    suggested = suggested_label or ""
+                    origin = original_label or ""
+                    saved_model = model_id or ""
+                    saved_k = int(k)
+                    ranking_source = "knn"
+                else:
+                    decision = target["decision"]
+                    origin = target["original_label"]
+                    suggested = target["suggested_label"]
+                    resolved_label = target["resolved_label"]
+                    saved_model = target["model_id"]
+                    saved_k = int(target["k"])
+                    ranking_source = target["ranking_source"]
+                    ranking_id = None
+                if decision is None:
+                    connection.execute(
+                        "DELETE FROM reviews WHERE snapshot_id = ? AND record_id = ?",
+                        (snapshot_id, record_id),
+                    )
+                    action = "restore_unreviewed"
+                else:
+                    connection.execute("""
+                        UPDATE reviews SET decision=?, original_label=?, suggested_label=?, resolved_label=?,
+                            model_id=?, k=?, updated_at=?, revision=?, ranking_source=?, ranking_id=?
+                        WHERE snapshot_id=? AND record_id=?
+                    """, (
+                        decision, origin, suggested, resolved_label, saved_model, saved_k,
+                        updated_at, revision, ranking_source, ranking_id, snapshot_id, record_id,
+                    ))
+                    action = "restore"
+                connection.execute(
+                    "INSERT INTO review_heads(snapshot_id, record_id, revision, updated_at) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(snapshot_id, record_id) DO UPDATE SET revision=excluded.revision, updated_at=excluded.updated_at",
+                    (snapshot_id, record_id, revision, updated_at),
+                )
+                connection.execute("""
+                    INSERT INTO review_history(
+                        snapshot_id, record_id, revision, action, decision, original_label,
+                        suggested_label, resolved_label, model_id, k, updated_at, ranking_source,
+                        restorable
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                """, (
+                    snapshot_id, record_id, revision, action, decision, origin, suggested,
+                    resolved_label, saved_model, saved_k, updated_at, ranking_source,
+                ))
+                connection.execute(
+                    "INSERT INTO operations VALUES (?, ?, ?, ?, ?)",
+                    (operation_id, request_hash, snapshot_id, record_id, revision),
+                )
+                saved = connection.execute(
+                    "SELECT * FROM reviews WHERE snapshot_id = ? AND record_id = ?",
+                    (snapshot_id, record_id),
+                ).fetchone()
+                connection.execute("COMMIT")
+                return self._public(saved), revision
+            except Exception:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+            finally:
+                connection.close()
+
+    def save_batch(self, *, snapshot_id: str, batch_id: str, operation_id: str,
+                   request_hash: str, items: list[dict]) -> dict:
+        """Commit all validated records in one transaction."""
+        with self._lock:
+            connection = self._open()
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                previous = connection.execute(
+                    "SELECT * FROM batch_operations WHERE operation_id = ?", (operation_id,),
+                ).fetchone()
+                if previous is not None:
+                    if previous["request_hash"] != request_hash:
+                        raise CleanLabStoreConflict("This batch operation ID was already used for different content.")
+                    result = json.loads(previous["result_json"])
+                    for committed in result["items"]:
+                        head = connection.execute(
+                            "SELECT revision FROM review_heads WHERE snapshot_id=? AND record_id=?",
+                            (snapshot_id, committed["record_id"]),
+                        ).fetchone()
+                        if head is None or int(head["revision"]) != int(committed["review"]["revision"]):
+                            raise CleanLabStoreConflict("A newer review exists; reload before retrying this batch.")
+                    connection.execute("COMMIT")
+                    return result
+                if connection.execute(
+                    "SELECT 1 FROM operations WHERE operation_id = ?", (operation_id,),
+                ).fetchone() is not None:
+                    raise CleanLabStoreConflict("This operation ID was already used for a single-record action.")
+                for item in items:
+                    if connection.execute(
+                        "SELECT 1 FROM reviews WHERE snapshot_id=? AND record_id=?",
+                        (snapshot_id, item["record_id"]),
+                    ).fetchone() is not None:
+                        raise CleanLabStoreConflict("Batch operations only accept records that are still unreviewed.")
+                    head = connection.execute(
+                        "SELECT revision FROM review_heads WHERE snapshot_id=? AND record_id=?",
+                        (snapshot_id, item["record_id"]),
+                    ).fetchone()
+                    actual = int(head["revision"]) if head else 0
+                    if actual != int(item["expected_revision"]):
+                        raise CleanLabStoreConflict("A record changed after the batch preview.")
+                now = _utc_now()
+                committed_items = []
+                for item in items:
+                    revision = int(item["expected_revision"]) + 1
+                    connection.execute("""
+                        INSERT INTO reviews(
+                            snapshot_id, record_id, decision, original_label, suggested_label,
+                            resolved_label, model_id, k, updated_at, revision, ranking_source, ranking_id
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        snapshot_id, item["record_id"], item["decision"], item["original_label"],
+                        item["suggested_label"], item.get("resolved_label"), item["model_id"],
+                        int(item["k"]), now, revision, item["ranking_source"], item["ranking_id"],
+                    ))
+                    connection.execute(
+                        "INSERT INTO review_heads(snapshot_id, record_id, revision, updated_at) VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(snapshot_id, record_id) DO UPDATE SET revision=excluded.revision, updated_at=excluded.updated_at",
+                        (snapshot_id, item["record_id"], revision, now),
+                    )
+                    connection.execute("""
+                        INSERT INTO review_history(
+                            snapshot_id, record_id, revision, action, decision, original_label,
+                            suggested_label, resolved_label, model_id, k, updated_at,
+                            ranking_source, batch_id, restorable
+                        ) VALUES (?, ?, ?, 'batch_save', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                    """, (
+                        snapshot_id, item["record_id"], revision, item["decision"],
+                        item["original_label"], item["suggested_label"], item.get("resolved_label"),
+                        item["model_id"], int(item["k"]), now, item["ranking_source"], batch_id,
+                    ))
+                    row = connection.execute(
+                        "SELECT * FROM reviews WHERE snapshot_id=? AND record_id=?",
+                        (snapshot_id, item["record_id"]),
+                    ).fetchone()
+                    committed_items.append({"record_id": item["record_id"], "review": self._public(row)})
+                result = {"batch_id": batch_id, "snapshot_id": snapshot_id, "items": committed_items}
+                connection.execute(
+                    "INSERT INTO batch_operations VALUES (?, ?, ?, ?, ?)",
+                    (operation_id, request_hash, snapshot_id, batch_id, _json(result)),
+                )
+                connection.execute("COMMIT")
+                return result
+            except Exception:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+            finally:
+                connection.close()
+
+    def replay_batch(self, operation_id: str, request_hash: str) -> dict | None:
+        with self._lock, self._connect() as connection:
+            previous = connection.execute(
+                "SELECT * FROM batch_operations WHERE operation_id = ?", (operation_id,),
+            ).fetchone()
+            if previous is None:
+                if connection.execute("SELECT 1 FROM operations WHERE operation_id = ?", (operation_id,)).fetchone():
+                    raise CleanLabStoreConflict("This operation ID was already used for a single-record action.")
+                return None
+            if previous["request_hash"] != request_hash:
+                raise CleanLabStoreConflict("This batch operation ID was already used for different content.")
+            result = json.loads(previous["result_json"])
+            for item in result["items"]:
+                head = connection.execute(
+                    "SELECT revision FROM review_heads WHERE snapshot_id=? AND record_id=?",
+                    (previous["snapshot_id"], item["record_id"]),
+                ).fetchone()
+                if head is None or int(head["revision"]) != int(item["review"]["revision"]):
+                    raise CleanLabStoreConflict("A newer review exists; reload before retrying this batch.")
+            return result
 
     def save(
         self,
@@ -343,6 +697,9 @@ class CleanLabReviewStore:
         resolved_label: str | None,
         model_id: str,
         k: int,
+        ranking_source: str = "knn",
+        ranking_id: str | None = None,
+        batch_id: str | None = None,
     ) -> dict:
         payload = {
             "snapshot_id": snapshot_id,
@@ -355,6 +712,11 @@ class CleanLabReviewStore:
             "model_id": model_id,
             "k": int(k),
         }
+        if ranking_source != "knn" or ranking_id is not None:
+            payload["ranking_source"] = ranking_source
+            payload["ranking_id"] = ranking_id
+        if batch_id is not None:
+            payload["batch_id"] = batch_id
         request_hash = hashlib.sha256(_json(payload).encode("utf-8")).hexdigest()
         with self._lock:
             connection = self._open()
@@ -363,19 +725,30 @@ class CleanLabReviewStore:
                 operation = connection.execute(
                     "SELECT * FROM operations WHERE operation_id = ?", (operation_id,),
                 ).fetchone()
+                batch_operation = connection.execute(
+                    "SELECT 1 FROM batch_operations WHERE operation_id = ?", (operation_id,),
+                ).fetchone()
+                if batch_operation is not None:
+                    raise CleanLabStoreConflict("This operation ID was already used for a batch action.")
                 current = connection.execute(
                     "SELECT * FROM reviews WHERE snapshot_id = ? AND record_id = ?",
                     (snapshot_id, record_id),
                 ).fetchone()
                 current_public = self._public(current)
+                head = connection.execute(
+                    "SELECT revision FROM review_heads WHERE snapshot_id = ? AND record_id = ?",
+                    (snapshot_id, record_id),
+                ).fetchone()
+                actual_revision = int(head["revision"]) if head is not None else (
+                    int(current["revision"]) if current is not None else 0
+                )
                 if operation is not None:
                     if operation["request_hash"] != request_hash:
                         raise CleanLabStoreConflict("This operation ID was already used for a different decision.", current_public)
-                    if current is None or int(current["revision"]) != int(operation["result_revision"]):
+                    if actual_revision != int(operation["result_revision"]) or current is None:
                         raise CleanLabStoreConflict("A newer review exists; reload it before saving.", current_public)
                     connection.execute("COMMIT")
                     return current_public
-                actual_revision = int(current["revision"]) if current is not None else 0
                 if actual_revision != expected_revision:
                     raise CleanLabStoreConflict("The review changed in another window; reload it before saving.", current_public)
                 revision = actual_revision + 1
@@ -384,7 +757,8 @@ class CleanLabReviewStore:
                     INSERT INTO reviews (
                         snapshot_id, record_id, decision, original_label, suggested_label,
                         resolved_label, model_id, k, updated_at, revision
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        , ranking_source, ranking_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(snapshot_id, record_id) DO UPDATE SET
                         decision = excluded.decision,
                         original_label = excluded.original_label,
@@ -393,10 +767,27 @@ class CleanLabReviewStore:
                         model_id = excluded.model_id,
                         k = excluded.k,
                         updated_at = excluded.updated_at,
-                        revision = excluded.revision
+                        revision = excluded.revision,
+                        ranking_source = excluded.ranking_source,
+                        ranking_id = excluded.ranking_id
                 """, (
                     snapshot_id, record_id, decision, original_label, suggested_label,
-                    resolved_label, model_id, int(k), updated_at, revision,
+                    resolved_label, model_id, int(k), updated_at, revision, ranking_source, ranking_id,
+                ))
+                connection.execute(
+                    "INSERT INTO review_heads(snapshot_id, record_id, revision, updated_at) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(snapshot_id, record_id) DO UPDATE SET revision=excluded.revision, updated_at=excluded.updated_at",
+                    (snapshot_id, record_id, revision, updated_at),
+                )
+                connection.execute("""
+                    INSERT INTO review_history(
+                        snapshot_id, record_id, revision, action, decision, original_label,
+                        suggested_label, resolved_label, model_id, k, updated_at,
+                        ranking_source, batch_id, restorable
+                    ) VALUES (?, ?, ?, 'save', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                """, (
+                    snapshot_id, record_id, revision, decision, original_label, suggested_label,
+                    resolved_label, model_id, int(k), updated_at, ranking_source, batch_id,
                 ))
                 connection.execute(
                     "INSERT INTO operations VALUES (?, ?, ?, ?, ?)",

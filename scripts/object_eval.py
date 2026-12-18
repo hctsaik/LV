@@ -290,7 +290,7 @@ def score_embeddings(emb: np.ndarray, labels, short_px: np.ndarray, k: int = 5) 
             "purity": float(per.mean()), "k": k, "buckets": buckets}
 
 
-def neighbor_confusion(emb: np.ndarray, labels, k: int = 10) -> dict:
+def neighbor_confusion(emb: np.ndarray, labels, k: int = 10, *, include_neighbors: bool = False) -> dict:
     """kNN class confusion + per-object suggested label — computed in FULL-D
     (not the 2D/3D projection), so it isn't fooled by a crowded scatter.
 
@@ -336,8 +336,11 @@ def neighbor_confusion(emb: np.ndarray, labels, k: int = 10) -> dict:
             "mismatch": classes[sug] != labels[i],
         })
     conf = conf / np.clip(counts[:, None], 1.0, None)
-    return {"classes": classes, "confusion": conf,
-            "counts": counts.astype(int), "per_object": per_object}
+    result = {"classes": classes, "confusion": conf,
+              "counts": counts.astype(int), "per_object": per_object}
+    if include_neighbors:
+        result["neighbor_indices"] = nn
+    return result
 
 
 def run_autotune(image_paths, class_names, *, model="dinov2_vits14",

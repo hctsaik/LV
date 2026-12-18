@@ -38,6 +38,61 @@ def _label_quality_fixture(root: Path) -> Path:
     return train
 
 
+def _cleanlab_cross_page_fixture(root: Path) -> Path:
+    """Create 31 image groups with one planted, uniquely ranked issue each."""
+    train = root / "train"
+    for group in range(31):
+        color_red = 30 + group * 7
+        for member in range(11):
+            label = "dog" if member == 10 else "cat"
+            path = train / label / f"image-{group:02}-{member:02}.png"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            image = Image.new("RGB", (16, 12), (color_red, 40 + member, 80))
+            image.putpixel((15, 11), (color_red, 40 + member, 80 + group % 100))
+            image.save(path)
+    return train
+
+
+def _cross_page_fixture_model(_model_id: str):
+    import numpy as np
+
+    def embed(path: Path) -> np.ndarray:
+        with Image.open(path) as source:
+            red = int(source.convert("RGB").getpixel((0, 0))[0])
+        vector = np.zeros(31, dtype=np.float32)
+        vector[(red - 30) // 7] = 1.0
+        return vector
+
+    return embed
+
+
+def _cleanlab_cross_model_fixture(root: Path) -> Path:
+    train = root / "train"
+    images = [("A", "target.png")] + [("B", f"b-{index:02}.png") for index in range(11)]
+    images += [("C", f"c-{index:02}.png") for index in range(11)]
+    for class_name, filename in images:
+        folder = train / class_name
+        folder.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (24, 20), ((ord(class_name) * 3) % 256, len(filename), ord(filename[0]))).save(folder / filename)
+    return train
+
+
+def _cross_model_fixture_model(model_id: str):
+    import numpy as np
+
+    def embed(path: Path) -> np.ndarray:
+        class_name = path.parent.name
+        if class_name == "A":
+            suggested = "B" if model_id == "fixture-model-a" else "C"
+            class_name = suggested
+        return np.asarray({
+            "B": [1.0, 0.0, 0.0],
+            "C": [0.0, 1.0, 0.0],
+        }[class_name], dtype=np.float32)
+
+    return embed
+
+
 def _cleanlab_yolo_fixture(root: Path) -> Path:
     from PIL import ImageDraw
 
@@ -177,13 +232,13 @@ def test_lv_web_01_lq_01_visible_confusion_and_mislabel_review(
 
             candidate.get_by_test_id("cleanlab-review-candidate").click()
             expect(page.get_by_test_id("cleanlab-workspace")).to_be_visible()
-            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Candidate 1 of 1")
+            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Result 1 of 1")
             expect(page.get_by_test_id("cleanlab-current-label")).to_have_text("apple")
             expect(page.get_by_test_id("cleanlab-suggested-label")).to_have_text("banana")
             page.get_by_label("Accept suggestion").check()
             page.get_by_test_id("cleanlab-save").click()
             expect(page.get_by_test_id("cleanlab-saved-decision")).to_contain_text("Accepted suggestion")
-            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Candidate 1 of 1")
+            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Result 1 of 1")
             page.get_by_role("button", name="Return to suspected labels").click()
             expect(page.get_by_test_id("label-quality-candidate-grid")).to_be_visible()
             page.get_by_test_id("label-quality-candidate").get_by_test_id("cleanlab-review-candidate").click()
@@ -193,7 +248,12 @@ def test_lv_web_01_lq_01_visible_confusion_and_mislabel_review(
 
             empty_response = {
                 "snapshot_id": "e" * 64, "total": 0, "offset": 0, "limit": 30,
-                "first_unreviewed_offset": None, "classes": ["apple", "banana"], "candidates": [],
+                "unit": "image", "ranking_source": "knn", "ranking_id": "f" * 64,
+                "ranking_total": 0,
+                "counts": {"unreviewed": 0, "accept_suggestion": 0, "keep_original": 0,
+                           "relabel": 0, "defer": 0, "exclude": 0},
+                "first_unreviewed_offset": None, "next_unreviewed_offset": None,
+                "classes": ["apple", "banana"], "valid_labels": ["apple", "banana"], "candidates": [],
             }
             page.route("**/cleanlab/candidates**", lambda route: route.fulfill(
                 status=200, content_type="application/json", body=json.dumps(empty_response),
@@ -303,12 +363,12 @@ def test_cleanlab_object_review_decisions_retry_guard_and_bbox_responsive(
             page.get_by_test_id("label-quality-tab-suspected").click()
             expect(page.get_by_test_id("label-quality-candidate")).to_have_count(4)
             page.get_by_test_id("label-quality-candidate").nth(1).get_by_test_id("cleanlab-review-candidate").click()
-            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Candidate 2 of 4")
+            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Result 2 of 4")
             expect(page.locator(".cleanlab-source-panel figcaption")).to_contain_text("scene.png")
             expect(page.get_by_test_id("cleanlab-target-box")).to_have_count(1)
             page.get_by_role("button", name="Return to suspected labels").click()
             page.get_by_test_id("cleanlab-start").click()
-            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Candidate 1 of 4")
+            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Result 1 of 4")
             expect(page.get_by_test_id("cleanlab-current-label")).to_be_visible()
             expect(page.get_by_test_id("cleanlab-suggested-label")).to_be_visible()
             expect(page.get_by_test_id("cleanlab-target-box")).to_have_count(1)
@@ -359,17 +419,17 @@ def test_cleanlab_object_review_decisions_retry_guard_and_bbox_responsive(
             expect(page.get_by_test_id("cleanlab-saved-decision")).to_contain_text("Accepted suggestion")
             assert len(save_bodies) == 2
             assert save_bodies[0]["operation_id"] == save_bodies[1]["operation_id"]
-            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Candidate 1 of 4")
+            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Result 1 of 4")
 
             # Unsaved navigation offers both continue and discard without
             # silently changing the candidate.
-            page.get_by_role("button", name="Next").click()
-            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Candidate 2 of 4")
+            page.get_by_role("button", name="Next", exact=True).click()
+            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Result 2 of 4")
             expect(page.locator(".cleanlab-source-panel figcaption")).to_contain_text("scene.png")
             selected_second = candidate_pages[-1]["candidates"][1]
             assert selected_second["obj_index"] != selected["obj_index"]
             page.get_by_label("Keep original label").check()
-            page.get_by_role("button", name="Next").click()
+            page.get_by_role("button", name="Next", exact=True).click()
             guard = page.get_by_role("alertdialog", name="Unsaved decision")
             expect(guard).to_be_visible()
             guard.get_by_role("button", name="Continue reviewing").click()
@@ -393,22 +453,22 @@ def test_cleanlab_object_review_decisions_retry_guard_and_bbox_responsive(
             page.get_by_role("button", name="Reload current decision").click()
             expect(page.get_by_test_id("cleanlab-saved-decision")).to_contain_text("Kept original label")
             expect(page.get_by_label("Keep original label")).to_be_checked()
-            page.get_by_role("button", name="Next").click()
-            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Candidate 3 of 4")
+            page.get_by_role("button", name="Next", exact=True).click()
+            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Result 3 of 4")
 
             page.get_by_label("Keep original label").check()
-            page.get_by_role("button", name="Next").click()
+            page.get_by_role("button", name="Next", exact=True).click()
             page.get_by_role("alertdialog").get_by_role("button", name="Discard draft").click()
-            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Candidate 4 of 4")
+            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Result 4 of 4")
             page.get_by_role("button", name="Previous").click()
-            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Candidate 3 of 4")
+            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Result 3 of 4")
             page.get_by_role("radio", name="Relabel").check()
             relabel = page.get_by_label("New class")
             other_class = "dog" if page.get_by_test_id("cleanlab-current-label").inner_text() == "cat" else "cat"
             relabel.select_option(label=other_class)
             page.get_by_test_id("cleanlab-save").click()
             expect(page.get_by_test_id("cleanlab-saved-decision")).to_contain_text("Relabeled")
-            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Candidate 3 of 4")
+            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Result 3 of 4")
 
             def fail_source_image(route):
                 route.fulfill(status=404, content_type="application/json", body=json.dumps({
@@ -416,8 +476,8 @@ def test_cleanlab_object_review_decisions_retry_guard_and_bbox_responsive(
                 }))
 
             page.route("**/api/v1/runs/*/images/*", fail_source_image)
-            page.get_by_role("button", name="Next").click()
-            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Candidate 4 of 4")
+            page.get_by_role("button", name="Next", exact=True).click()
+            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Result 4 of 4")
             expect(page.get_by_role("alert")).to_contain_text("source image or target box is unavailable")
             expect(page.get_by_test_id("cleanlab-save")).to_be_disabled()
             page.unroute("**/api/v1/runs/*/images/*", fail_source_image)
@@ -429,13 +489,13 @@ def test_cleanlab_object_review_decisions_retry_guard_and_bbox_responsive(
             page.keyboard.press("Enter")
             expect(page.get_by_test_id("cleanlab-review-state")).to_have_text("Deferred for review")
             expect(page.get_by_test_id("cleanlab-saved-decision")).to_contain_text("Deferred for review")
-            expect(page.get_by_role("button", name="Next")).to_be_disabled()
+            expect(page.get_by_role("button", name="Next", exact=True)).to_be_disabled()
 
             page.get_by_role("button", name="Return to suspected labels").click()
             expect(page.get_by_test_id("label-quality-candidate-grid")).to_be_visible()
             page.get_by_test_id("label-quality-candidate").nth(0).get_by_test_id("cleanlab-review-candidate").click()
             expect(page.get_by_test_id("cleanlab-saved-decision")).to_contain_text("Accepted suggestion")
-            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Candidate 1 of 4")
+            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Result 1 of 4")
             browser.close()
     finally:
         if server is not None:
@@ -444,6 +504,322 @@ def test_cleanlab_object_review_decisions_retry_guard_and_bbox_responsive(
             server_thread.join(timeout=10)
 
     assert _source_hashes(dataset) == before
+
+
+def test_cleanlab_r3_crosses_candidate_30_and_resumes_first_unreviewed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    if not (ROOT / "web" / "dist" / "index.html").is_file():
+        pytest.skip("build the React workspace with npm run build before this E2E")
+
+    train = _cleanlab_cross_page_fixture(tmp_path / "cleanlab-cross-page")
+    before = _source_hashes(train)
+    monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cleanlab-cache"))
+    application = create_app(
+        model_catalog=lambda: ["fixture-model"],
+        model_loader=_cross_page_fixture_model,
+    )
+    server = server_thread = None
+    try:
+        server, server_thread, base_url = _start_api(application)
+        from playwright.sync_api import expect, sync_playwright
+
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 1450, "height": 1050})
+            page.set_default_timeout(30000)
+            page.add_init_script("window.localStorage.setItem('lv.interfaceLanguage.v2', 'en'); window.localStorage.setItem('lv.visualize.setup', JSON.stringify({mode:'classifier',unit:'image'}))")
+            page.goto(base_url, wait_until="networkidle")
+            page.get_by_test_id("model-choice-fixture-model").check()
+            model_picker = page.get_by_test_id("visualize-models")
+            if model_picker.evaluate("element => element.open"):
+                model_picker.locator("summary").click()
+            projections = page.get_by_test_id("visualize-projections")
+            projections.locator("summary").click()
+            page.get_by_test_id("projection-sumap").uncheck()
+            page.get_by_test_id("projection-pca").check()
+            projections.locator("summary").click()
+            page.get_by_label("Image folder").fill(str(train))
+            page.get_by_role("button", name="Add folder").click()
+            page.get_by_role("button", name="Run analysis").click()
+            expect(page.get_by_test_id("job-status")).to_contain_text("Completed", timeout=90000)
+            expect(page.get_by_test_id("embedding-point")).to_have_count(341)
+            with page.expect_response(
+                lambda response: response.url.endswith("/label-quality") and response.ok,
+                timeout=30000,
+            ) as quality_response_info:
+                page.locator("details.visualize-label-quality-disclosure > summary").click()
+            expect(page.get_by_test_id("label-quality-summary")).to_contain_text("31 suspected label issue")
+            quality_result = quality_response_info.value.json()
+            assert quality_result["mismatch_count"] == 31
+            run_id = quality_result["run_id"]
+            initial = page.request.get(
+                f"{base_url}/api/v1/runs/{run_id}/cleanlab/candidates",
+                params={"model_id": "fixture-model", "offset": 0, "limit": 30},
+            )
+            assert initial.ok, initial.text()
+            first_page = initial.json()
+            assert first_page["total"] == 31 and len(first_page["candidates"]) == 30
+            for offset, candidate in enumerate(first_page["candidates"][:29]):
+                decision = "defer" if offset == 0 else ("accept_suggestion" if offset % 2 else "keep_original")
+                saved = page.request.put(
+                    f"{base_url}/api/v1/runs/{run_id}/cleanlab/reviews/{candidate['record_id']}",
+                    data={
+                        "model_id": "fixture-model", "snapshot_id": first_page["snapshot_id"],
+                        "expected_revision": 0, "operation_id": f"r3-prefill-{offset}",
+                        "decision": decision, "suggested_label": candidate["suggested"],
+                    },
+                )
+                assert saved.ok, saved.text()
+
+            page.get_by_test_id("label-quality-tab-suspected").click()
+            expect(page.get_by_test_id("label-quality-candidate")).to_have_count(30)
+            page.get_by_test_id("cleanlab-start").click()
+            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Result 30 of 31")
+            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("image-29-10.png")
+            assert "/images/339" in page.locator(".cleanlab-image-art img").get_attribute("src")
+            page.get_by_label("Keep original label").check()
+            page.get_by_test_id("cleanlab-save").click()
+            expect(page.get_by_test_id("cleanlab-saved-decision")).to_contain_text("Kept original label")
+            page.get_by_role("button", name="Return to suspected labels").click()
+
+            # The first 30 positions are paged from the complete ranking. Once
+            # #30 is final, first-unreviewed lookup opens #31 on page two.
+            page.get_by_test_id("cleanlab-start").click()
+            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Result 31 of 31")
+            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("image-30-10.png")
+            assert "/images/340" in page.locator(".cleanlab-image-art img").get_attribute("src")
+            page.get_by_label("Accept suggestion").check()
+            page.get_by_test_id("cleanlab-save").click()
+            expect(page.get_by_test_id("cleanlab-review-state")).to_contain_text("Accepted suggestion")
+            expect(page.get_by_role("button", name="Next", exact=True)).to_be_disabled()
+            page.get_by_role("button", name="Return to suspected labels").click()
+            page.get_by_test_id("label-quality-candidate").nth(29).get_by_test_id("cleanlab-review-candidate").click()
+            expect(page.get_by_test_id("cleanlab-position")).to_contain_text("Result 30 of 31")
+            expect(page.get_by_test_id("cleanlab-saved-decision")).to_contain_text("Kept original label")
+            browser.close()
+    finally:
+        if server is not None:
+            server.should_exit = True
+        if server_thread is not None:
+            server_thread.join(timeout=10)
+
+    assert _source_hashes(train) == before
+
+
+def test_cleanlab_r4_requires_confirmation_when_model_suggestion_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    if not (ROOT / "web" / "dist" / "index.html").is_file():
+        pytest.skip("build the React workspace with npm run build before this E2E")
+
+    train = _cleanlab_cross_model_fixture(tmp_path / "cleanlab-cross-model")
+    before = _source_hashes(train)
+    monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cleanlab-cache"))
+    application = create_app(
+        model_catalog=lambda: ["fixture-model-a", "fixture-model-b"],
+        model_loader=_cross_model_fixture_model,
+    )
+    server = server_thread = None
+    try:
+        server, server_thread, base_url = _start_api(application)
+        from playwright.sync_api import expect, sync_playwright
+
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 1450, "height": 1050})
+            page.set_default_timeout(30000)
+            page.add_init_script("window.localStorage.setItem('lv.interfaceLanguage.v2', 'en'); window.localStorage.setItem('lv.visualize.setup', JSON.stringify({mode:'classifier',unit:'image'}))")
+            saved_bodies = []
+
+            def record_save(route):
+                saved_bodies.append(json.loads(route.request.post_data or "{}"))
+                route.continue_()
+
+            page.route("**/cleanlab/reviews/**", record_save)
+            page.goto(base_url, wait_until="networkidle")
+            models = page.get_by_test_id("visualize-models")
+            if not models.evaluate("element => element.open"):
+                models.locator("summary").click()
+            page.get_by_test_id("model-choice-fixture-model-a").check()
+            page.get_by_test_id("model-choice-fixture-model-b").check()
+            if models.evaluate("element => element.open"):
+                models.locator("summary").click()
+            projections = page.get_by_test_id("visualize-projections")
+            projections.locator("summary").click()
+            page.get_by_test_id("projection-sumap").uncheck()
+            page.get_by_test_id("projection-pca").check()
+            projections.locator("summary").click()
+            page.get_by_label("Image folder").fill(str(train))
+            page.get_by_role("button", name="Add folder").click()
+            page.get_by_role("button", name="Run analysis").click()
+            expect(page.get_by_test_id("job-status")).to_contain_text("Completed", timeout=60000)
+            expect(page.get_by_test_id("embedding-point")).to_have_count(23)
+
+            model_picker = page.get_by_label("Display model")
+            model_picker.select_option("fixture-model-a")
+            page.locator("details.visualize-label-quality-disclosure > summary").click()
+            expect(page.get_by_test_id("label-quality-summary")).to_contain_text("1 suspected label issue")
+            page.get_by_test_id("label-quality-tab-suspected").click()
+            expect(page.get_by_test_id("label-quality-candidate")).to_have_count(1)
+            page.get_by_test_id("cleanlab-review-candidate").click()
+            expect(page.get_by_test_id("cleanlab-current-label")).to_have_text("A")
+            expect(page.get_by_test_id("cleanlab-suggested-label")).to_have_text("B")
+
+            # A model change must preserve or explicitly discard an unsaved
+            # choice before the candidate workspace is remounted.
+            page.get_by_label("Keep original label").check()
+            expect(page.get_by_test_id("cleanlab-workspace")).to_have_attribute("data-dirty", "true")
+            model_picker.select_option("fixture-model-b")
+            guard = page.get_by_role("alertdialog", name="Unsaved decision")
+            expect(guard).to_be_visible()
+            expect(model_picker).to_have_value("fixture-model-a")
+            guard.get_by_role("button", name="Continue reviewing").click()
+            expect(page.get_by_label("Keep original label")).to_be_checked()
+            model_picker.select_option("fixture-model-b")
+            guard = page.get_by_role("alertdialog", name="Unsaved decision")
+            expect(guard).to_be_visible()
+            guard.get_by_role("button", name="Discard draft").click()
+            expect(model_picker).to_have_value("fixture-model-b")
+            model_picker.select_option("fixture-model-a")
+            expect(page.get_by_test_id("label-quality-summary")).to_contain_text("1 suspected label issue")
+            page.get_by_test_id("label-quality-tab-suspected").click()
+            page.get_by_test_id("cleanlab-review-candidate").click()
+            expect(page.get_by_test_id("cleanlab-suggested-label")).to_have_text("B")
+
+            page.get_by_label("Accept suggestion").check()
+            page.get_by_test_id("cleanlab-save").click()
+            expect(page.get_by_test_id("cleanlab-saved-decision")).to_contain_text("Accepted suggestion · B")
+            assert saved_bodies[-1]["suggested_label"] == "B"
+            page.get_by_role("button", name="Return to suspected labels").click()
+
+            model_picker.select_option("fixture-model-b")
+            expect(page.get_by_test_id("label-quality-summary")).to_contain_text("1 suspected label issue")
+            page.get_by_test_id("label-quality-tab-suspected").click()
+            page.get_by_test_id("cleanlab-review-candidate").click()
+            expect(page.get_by_test_id("cleanlab-suggested-label")).to_have_text("C")
+            expect(page.get_by_test_id("cleanlab-saved-decision")).to_contain_text("Accepted suggestion")
+            expect(page.get_by_test_id("cleanlab-saved-decision")).to_contain_text("fixture-model-a: B was suggested")
+            expect(page.get_by_label("Accept suggestion")).not_to_be_checked()
+            expect(page.get_by_test_id("cleanlab-save")).to_be_disabled()
+            assert len(saved_bodies) == 1
+
+            page.get_by_label("Accept suggestion").check()
+            expect(page.get_by_test_id("cleanlab-save")).to_be_enabled()
+            page.get_by_test_id("cleanlab-save").click()
+            expect(page.get_by_test_id("cleanlab-saved-decision")).to_contain_text("Accepted suggestion · C")
+            assert len(saved_bodies) == 2
+            assert saved_bodies[-1]["suggested_label"] == "C"
+            assert saved_bodies[-1]["expected_revision"] == 1
+            stored = page.request.get(
+                f"{base_url}/api/v1/runs/{application.state.current_run_id}/cleanlab/candidates",
+                params={"model_id": "fixture-model-b"},
+            ).json()["candidates"][0]["review"]
+            assert stored["revision"] == 2 and stored["suggested_label"] == "C"
+
+            page.get_by_label("Keep original label").check()
+            page.get_by_role("button", name="Compare", exact=True).click()
+            dialog = page.get_by_role("alertdialog", name="Unsaved decision")
+            expect(dialog).to_be_visible()
+            assert page.get_by_role("button", name="Visualize", exact=True).get_attribute("aria-current") == "page"
+            dialog.get_by_role("button", name="Continue reviewing").click()
+            expect(dialog).to_have_count(0)
+            expect(page.get_by_label("Keep original label")).to_be_checked()
+            page.get_by_role("button", name="Compare", exact=True).click()
+            dialog = page.get_by_role("alertdialog", name="Unsaved decision")
+            expect(dialog).to_be_visible()
+            dialog.get_by_role("button", name="Discard draft").click()
+            expect(page.get_by_role("button", name="Compare", exact=True)).to_have_attribute("aria-current", "page")
+            browser.close()
+    finally:
+        if server is not None:
+            server.should_exit = True
+        if server_thread is not None:
+            server_thread.join(timeout=10)
+
+    assert _source_hashes(train) == before
+
+
+def test_cleanlab_r5_keyboard_review_and_focus_return(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    if not (ROOT / "web" / "dist" / "index.html").is_file():
+        pytest.skip("build the React workspace with npm run build before this E2E")
+
+    train = _label_quality_fixture(tmp_path / "cleanlab-keyboard")
+    before = _source_hashes(train)
+    monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cleanlab-cache"))
+    application = create_app(
+        model_catalog=lambda: ["fixture-model"],
+        model_loader=_worker_fixture_model,
+    )
+    server = server_thread = None
+    try:
+        server, server_thread, base_url = _start_api(application)
+        from playwright.sync_api import expect, sync_playwright
+
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 1450, "height": 1050})
+            page.set_default_timeout(30000)
+            page.add_init_script("window.localStorage.setItem('lv.interfaceLanguage.v2', 'en'); window.localStorage.setItem('lv.visualize.setup', JSON.stringify({mode:'classifier',unit:'image'}))")
+            page.goto(base_url, wait_until="networkidle")
+            page.get_by_test_id("model-choice-fixture-model").check()
+            models = page.get_by_test_id("visualize-models")
+            if models.evaluate("element => element.open"):
+                models.locator("summary").click()
+            projections = page.get_by_test_id("visualize-projections")
+            projections.locator("summary").click()
+            page.get_by_test_id("projection-sumap").uncheck()
+            page.get_by_test_id("projection-pca").check()
+            projections.locator("summary").click()
+            page.get_by_label("Image folder").fill(str(train))
+            page.get_by_role("button", name="Add folder").click()
+            page.get_by_role("button", name="Run analysis").click()
+            expect(page.get_by_test_id("job-status")).to_contain_text("Completed", timeout=60000)
+            expect(page.get_by_test_id("embedding-point")).to_have_count(23)
+
+            def tab_until(selector: str, *, reverse: bool = False, limit: int = 100) -> None:
+                for _ in range(limit):
+                    if page.evaluate("selector => document.activeElement?.matches(selector) || false", selector):
+                        return
+                    page.keyboard.press("Shift+Tab" if reverse else "Tab")
+                state = page.evaluate("() => ({active: document.activeElement?.outerHTML?.slice(0,240), candidates: Array.from(document.querySelectorAll('button[data-testid]')).filter(element => element.offsetParent !== null).map(element => element.dataset.testid)})")
+                raise AssertionError(f"keyboard focus did not reach {selector}; {state}")
+
+            tab_until("details.visualize-label-quality-disclosure > summary")
+            page.keyboard.press("Enter")
+            expect(page.get_by_test_id("label-quality-workspace")).to_be_visible()
+            expect(page.get_by_test_id("label-quality-summary")).to_be_visible()
+            expect(page.get_by_test_id("label-quality-tab-suspected")).to_be_visible()
+            tab_until("button[data-testid='label-quality-tab-suspected']")
+            page.keyboard.press("Enter")
+            expect(page.get_by_test_id("cleanlab-start")).to_be_visible()
+            tab_until("button[data-testid='cleanlab-start']")
+            page.keyboard.press("Enter")
+            expect(page.get_by_test_id("cleanlab-workspace")).to_be_visible()
+            expect(page.get_by_test_id("cleanlab-current-label")).to_be_visible()
+            expect(page.get_by_test_id("cleanlab-suggested-label")).to_be_visible()
+            page.wait_for_function("() => { const image=document.querySelector('.cleanlab-image-art img'); return Boolean(image && image.complete && image.naturalWidth > 0); }")
+
+            tab_until("input[name='cleanlab-decision'][value='accept_suggestion']")
+            page.keyboard.press("Space")
+            tab_until("button[data-testid='cleanlab-save']")
+            page.keyboard.press("Enter")
+            expect(page.get_by_test_id("cleanlab-saved-decision")).to_contain_text("Accepted suggestion")
+
+            tab_until("header.cleanlab-header button", reverse=True)
+            page.keyboard.press("Enter")
+            expect(page.get_by_test_id("label-quality-candidate-grid")).to_be_visible()
+            expect(page.get_by_test_id("cleanlab-start")).to_be_focused()
+            page.keyboard.press("Enter")
+            expect(page.get_by_test_id("cleanlab-saved-decision")).to_contain_text("Accepted suggestion")
+            browser.close()
+    finally:
+        if server is not None:
+            server.should_exit = True
+        if server_thread is not None:
+            server_thread.join(timeout=10)
+
+    assert _source_hashes(train) == before
 
 
 def test_lv_web_01_lq_01_visible_streamlit_react_real_model_parity(
@@ -506,7 +882,7 @@ def test_lv_web_01_lq_01_visible_streamlit_react_real_model_parity(
                 "Completed", timeout=300000,
             )
             expect(react_page.get_by_test_id("embedding-point")).to_have_count(23)
-            react_page.get_by_test_id("open-label-quality").click()
+            react_page.locator("details.visualize-label-quality-disclosure > summary").click()
             expect(react_page.get_by_test_id("label-quality-confusion-matrix")).to_be_visible()
             assert label_quality_payloads, "React did not request label-quality results"
             react_result = label_quality_payloads[-1]

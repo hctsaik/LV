@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
+from threading import Event
 
 import numpy as np
 import pytest
@@ -133,6 +135,144 @@ def test_record_identity_distinguishes_same_filename_in_different_folders(tmp_pa
     identity = review_identity(run)
     assert identity is not None
     assert len(identity["record_ids"]) == 2
+
+
+def test_cleanlab_r1_public_run_hides_private_source_dependencies_and_rejects_stale_review(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cache"))
+    application = create_app(model_catalog=lambda: ["fixture-model"])
+    run_id, _image, annotation = _seed_object_run(application, tmp_path / "dataset")
+    application.state.runs[run_id]["_cleanlab_source_version"] = "private-version-token"
+    with TestClient(application) as client:
+        public_run = client.get(f"/api/v1/runs/{run_id}")
+        assert public_run.status_code == 200, public_run.text
+        assert not any(key.startswith("_") for key in public_run.json())
+        assert "image_paths" not in public_run.json()
+        assert str(tmp_path) not in public_run.text
+
+        quality = client.post(f"/api/v1/runs/{run_id}/label-quality", json={
+            "model_id": "fixture-model", "k": 5,
+        })
+        assert quality.status_code == 200, quality.text
+        page = client.get(f"/api/v1/runs/{run_id}/cleanlab/candidates", params={
+            "model_id": "fixture-model",
+        })
+        assert page.status_code == 200, page.text
+        first = page.json()["candidates"][0]
+        saved, body = _save(client, run_id, first, page.json(), "accept_suggestion")
+        assert saved.status_code == 200, saved.text
+
+        annotation.write_text(annotation.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        stale_page = client.get(f"/api/v1/runs/{run_id}/cleanlab/candidates", params={
+            "model_id": "fixture-model",
+        })
+        assert stale_page.status_code == 409
+        stale_write = client.put(
+            f"/api/v1/runs/{run_id}/cleanlab/reviews/{first['record_id']}", json=body,
+        )
+        assert stale_write.status_code == 409
+
+
+def test_cleanlab_r2_label_readback_invalidates_all_rankings_and_blocks_late_computation(
+    tmp_path: Path, monkeypatch,
+):
+    monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("LV_OUTPUT_DIR", str(tmp_path / "output"))
+    monkeypatch.setenv("CIM_LOG_DIR", str(tmp_path / "labeling-inbox"))
+    application = create_app(model_catalog=lambda: ["fixture-model", "fixture-model-2"])
+    run_id, paths = _seed_image_run(application, tmp_path / "dataset", groups=4)
+    application.state.raw_embeddings[run_id]["fixture-model-2"] = application.state.raw_embeddings[run_id]["fixture-model"].copy()
+
+    import object_eval
+
+    entered_slow_ranking = Event()
+    release_slow_ranking = Event()
+    original_neighbor_confusion = object_eval.neighbor_confusion
+
+    def delayed_neighbor_confusion(embeddings, labels, *, k=10, include_neighbors=False):
+        if k == 7:
+            entered_slow_ranking.set()
+            if not release_slow_ranking.wait(timeout=5):
+                raise TimeoutError("timed out waiting to release the delayed ranking")
+        return original_neighbor_confusion(embeddings, labels, k=k, include_neighbors=include_neighbors)
+
+    monkeypatch.setattr(object_eval, "neighbor_confusion", delayed_neighbor_confusion)
+    with TestClient(application) as client:
+        old_pages = {}
+        for model_id in ("fixture-model", "fixture-model-2"):
+            for k in (5, 10):
+                summary = client.post(f"/api/v1/runs/{run_id}/label-quality", json={
+                    "model_id": model_id, "k": k,
+                })
+                assert summary.status_code == 200, summary.text
+                assert summary.json()["mismatch_count"] == 4
+                if k == 10:
+                    page = client.get(f"/api/v1/runs/{run_id}/cleanlab/candidates", params={
+                        "model_id": model_id,
+                    })
+                    assert page.status_code == 200, page.text
+                    old_pages[model_id] = page.json()
+        target = old_pages["fixture-model"]["candidates"][0]
+        saved, _old_body = _save(client, run_id, target, old_pages["fixture-model"], "accept_suggestion")
+        assert saved.status_code == 200, saved.text
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            slow_result = executor.submit(
+                client.post,
+                f"/api/v1/runs/{run_id}/label-quality",
+                json={"model_id": "fixture-model", "k": 7},
+            )
+            assert entered_slow_ranking.wait(timeout=3), "slow label-quality calculation never started"
+
+            application.state.curation_store.add([{
+                "path": str(paths[10]), "filename": paths[10].name, "label": "dog",
+                "split": "train", "source": "manual",
+            }])
+            item_id = application.state.curation_store.list_items()[0]["id"]
+            sent = client.post("/api/v1/curation/labeling-handoff/send", json={"item_ids": [item_id]})
+            assert sent.status_code == 201, sent.text
+            handoff_id = sent.json()["handoff_id"]
+            handoff_dir = tmp_path / "labeling-inbox" / "lv_labeling_handoff" / handoff_id
+            spec = json.loads((handoff_dir / "_handoff.json").read_text(encoding="utf-8"))
+            sidecar = handoff_dir / "images" / Path(spec["items"][0]["image"]).with_suffix(".json").name
+            sidecar.write_text(json.dumps({
+                "shapes": [{"label": "cat"}], "annotator": "r2-test",
+            }), encoding="utf-8")
+            readback = client.post(
+                f"/api/v1/labeling/handoffs/{handoff_id}/readback", json={"run_id": run_id},
+            )
+            assert readback.status_code == 200, readback.text
+            assert readback.json()["n_changed"] == 1
+            assert not any(key[0] == run_id for key in application.state.label_quality_results)
+            assert not any(key[0] == run_id for key in application.state.label_quality_full_candidates)
+            release_slow_ranking.set()
+            late = slow_result.result(timeout=8)
+            assert late.status_code == 409
+            assert late.json()["code"] == "STALE_LABEL_QUALITY_SOURCE"
+
+        for model_id in ("fixture-model", "fixture-model-2"):
+            summary_5 = client.post(f"/api/v1/runs/{run_id}/label-quality", json={
+                "model_id": model_id, "k": 5,
+            })
+            summary_10 = client.post(f"/api/v1/runs/{run_id}/label-quality", json={
+                "model_id": model_id, "k": 10,
+            })
+            assert summary_5.status_code == summary_10.status_code == 200
+            assert summary_5.json()["counts"] == summary_10.json()["counts"] == [41, 3]
+            assert summary_5.json()["mismatch_count"] == summary_10.json()["mismatch_count"] == 3
+            current = client.get(f"/api/v1/runs/{run_id}/cleanlab/candidates", params={
+                "model_id": model_id,
+            })
+            assert current.status_code == 200
+            assert current.json()["total"] == 3
+            stale_write = client.put(
+                f"/api/v1/runs/{run_id}/cleanlab/reviews/{target['record_id']}",
+                json={**{
+                    "model_id": "fixture-model", "snapshot_id": old_pages["fixture-model"]["snapshot_id"],
+                    "expected_revision": 0, "operation_id": "r2-stale-write",
+                    "decision": "accept_suggestion", "suggested_label": target["suggested"],
+                }},
+            )
+            assert stale_write.status_code == 409
 
 
 def test_cleanlab_api_preserves_top_30_and_paginates_complete_stable_ranking(tmp_path: Path, monkeypatch):

@@ -17,6 +17,7 @@ type Props = {
   onReturn: () => void;
   onOpenRecord: (index: number) => void;
   onReplaceSelection: (indices: number[]) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 };
 
 // Plotly Blues, the same locked 0–100 scale used by the Streamlit heatmap.
@@ -49,6 +50,7 @@ export default function LabelQualityWorkspace({
   onReturn,
   onOpenRecord,
   onReplaceSelection,
+  onDirtyChange,
 }: Props) {
   const { t } = useUiLanguage();
   const [activeView, setActiveView] = useState<"confusion" | "suspected">("confusion");
@@ -132,6 +134,7 @@ export default function LabelQualityWorkspace({
         modelId={modelId}
         initialOffset={cleanlabSession.offset}
         startAtFirstUnreviewed={cleanlabSession.firstUnreviewed}
+        onDirtyChange={onDirtyChange}
         onReturnToList={() => {
           setCleanlabSession(null);
           window.requestAnimationFrame(() => cleanlabTrigger.current?.focus());

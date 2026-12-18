@@ -10809,9 +10809,8 @@ def _wafer_map_ui() -> None:
 
 
 def main() -> None:
-    # sidebar 400px：layout 評審 R2 拍板（1.5x 原生支援整數寬度）
     st.set_page_config(page_title="Dataset Analysis", layout="wide",
-                       initial_sidebar_state=400)
+                       initial_sidebar_state="expanded")
     # 壓掉 Streamlit 預設頂部留白（block-container ~6rem padding + 預設 header），
     # 把首屏高度還給工作區（嵌在 portal iframe 內時尤其明顯）。
     st.markdown(

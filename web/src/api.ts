@@ -741,7 +741,9 @@ export type LabelQualityResult = {
   }>;
 };
 
-export type CleanLabDecision = "accept_suggestion" | "keep_original" | "relabel" | "defer";
+export type CleanLabDecision = "accept_suggestion" | "keep_original" | "relabel" | "defer" | "exclude";
+export type CleanLabStatus = "unreviewed" | CleanLabDecision;
+export type CleanLabCounts = Record<CleanLabStatus, number>;
 
 export type CleanLabSavedReview = {
   snapshot_id: string;
@@ -754,21 +756,102 @@ export type CleanLabSavedReview = {
   k: number;
   updated_at: string;
   revision: number;
+  ranking_source?: "knn" | "oof";
+  ranking_id?: string | null;
 };
 
 export type CleanLabCandidate = LabelQualityResult["candidates"][number] & {
   record_id: string;
   review: CleanLabSavedReview | null;
+  rank: number;
+  record_revision: number;
+  consensus: "tie" | "weak" | "majority";
 };
 
 export type CleanLabCandidatePage = {
   snapshot_id: string;
+  unit: "image" | "object";
   total: number;
   offset: number;
   limit: number;
   first_unreviewed_offset: number | null;
+  next_unreviewed_offset: number | null;
+  ranking_source: "knn" | "oof";
+  ranking_id: string;
+  ranking_total: number;
+  counts: CleanLabCounts;
   classes: string[];
+  valid_labels: string[];
   candidates: CleanLabCandidate[];
+};
+
+export type CleanLabEvidenceItem = {
+  record_id: string;
+  index: number;
+  filename: string;
+  obj_index: number | null;
+  label: string;
+  cosine: number;
+  in_vote: boolean;
+  same_image: boolean;
+};
+
+export type CleanLabEvidence = {
+  snapshot_id: string;
+  ranking_id: string;
+  record_id: string;
+  record_revision: number;
+  review: CleanLabSavedReview | null;
+  effective_k: number;
+  vote_counts: Record<string, number>;
+  consensus: "tie" | "weak" | "majority";
+  voters: CleanLabEvidenceItem[];
+  own_examples: CleanLabEvidenceItem[];
+  suggested_examples: CleanLabEvidenceItem[];
+};
+
+export type CleanLabHistoryItem = {
+  record_id?: string;
+  revision: number;
+  action: string;
+  decision: CleanLabDecision | null;
+  original_label: string;
+  suggested_label: string;
+  resolved_label: string | null;
+  model_id: string;
+  k: number;
+  updated_at: string | null;
+  ranking_source: string;
+  batch_id: string | null;
+  restorable: boolean;
+  can_restore: boolean;
+};
+
+export type CleanLabReviewListItem = {
+  record_id: string;
+  record_revision: number;
+  updated_at: string;
+  filename: string;
+  index: number;
+  obj_index: number | null;
+  review: CleanLabSavedReview | null;
+};
+
+export type CleanLabBatchPlan = {
+  preview_id: string;
+  snapshot_id: string;
+  model_id: string;
+  ranking_source: "knn" | "oof";
+  ranking_id: string;
+  decision: CleanLabDecision;
+  unit: "image" | "object";
+  items: Array<{
+    record_id: string; index: number; filename: string; obj_index: number | null;
+    before_label: string; suggested_label: string; decision: CleanLabDecision;
+    resolved_label: string | null; expected_revision: number; blocker: string | null;
+  }>;
+  blockers: Array<{ record_id: string; reason: string }>;
+  can_commit: boolean;
 };
 
 export type ClassSimilarityBoxSummary = {
@@ -1894,12 +1977,54 @@ export const api = {
       "/api/v1/runs/" + encodeURIComponent(runId) + "/label-quality",
       { method: "POST", body: JSON.stringify(input) },
     ),
-  cleanlabCandidates: (runId: string, modelId: string, offset = 0, limit = 30, signal?: AbortSignal) =>
-    request<CleanLabCandidatePage>(
-      "/api/v1/runs/" + encodeURIComponent(runId) + "/cleanlab/candidates?model_id="
-        + encodeURIComponent(modelId) + "&offset=" + offset + "&limit=" + limit,
+  cleanlabCandidates: (runId: string, modelId: string, offset = 0, limit = 30, filters: {
+    status?: CleanLabStatus | ""; own?: string; suggested?: string; q?: string;
+    after_rank?: number; ranking_id?: string;
+  } = {}, signal?: AbortSignal) => {
+    const params = new URLSearchParams({ model_id: modelId, offset: String(offset), limit: String(limit) });
+    if (filters.status) params.set("status", filters.status);
+    if (filters.own) params.set("own", filters.own);
+    if (filters.suggested) params.set("suggested", filters.suggested);
+    if (filters.q) params.set("q", filters.q);
+    if (filters.after_rank !== undefined) params.set("after_rank", String(filters.after_rank));
+    if (filters.ranking_id) params.set("ranking_id", filters.ranking_id);
+    return request<CleanLabCandidatePage>(
+      "/api/v1/runs/" + encodeURIComponent(runId) + "/cleanlab/candidates?" + params,
       { signal },
-    ),
+    );
+  },
+  cleanlabEvidence: (runId: string, recordId: string, modelId: string, snapshotId: string, rankingId: string, signal?: AbortSignal) =>
+    request<CleanLabEvidence>("/api/v1/runs/" + encodeURIComponent(runId) + "/cleanlab/evidence/"
+      + encodeURIComponent(recordId) + "?" + new URLSearchParams({ model_id: modelId, snapshot_id: snapshotId, ranking_id: rankingId }), { signal }),
+  cleanlabReviews: (runId: string, snapshotId: string, offset = 0, limit = 30, signal?: AbortSignal) =>
+    request<{ snapshot_id: string; offset: number; limit: number; total: number; items: CleanLabReviewListItem[] }>(
+      "/api/v1/runs/" + encodeURIComponent(runId) + "/cleanlab/reviews?" + new URLSearchParams({ snapshot_id: snapshotId, offset: String(offset), limit: String(limit) }), { signal }),
+  cleanlabBatchPreview: (runId: string, input: {
+    snapshot_id: string; model_id: string; ranking_source: "knn" | "oof"; ranking_id: string;
+    decision: CleanLabDecision; label?: string;
+    items: Array<{ record_id: string; expected_revision: number; suggested_label: string }>;
+  }) => request<CleanLabBatchPlan>(
+    "/api/v1/runs/" + encodeURIComponent(runId) + "/cleanlab/batch/preview",
+    { method: "POST", body: JSON.stringify(input) },
+  ),
+  cleanlabBatchCommit: (runId: string, input: {
+    snapshot_id: string; model_id: string; ranking_source: "knn" | "oof"; ranking_id: string;
+    decision: CleanLabDecision; label?: string; preview_id: string; operation_id: string;
+    items: Array<{ record_id: string; expected_revision: number; suggested_label: string }>;
+  }) => request<{ batch_id: string; snapshot_id: string; items: Array<{ record_id: string; review: CleanLabSavedReview }> }>(
+    "/api/v1/runs/" + encodeURIComponent(runId) + "/cleanlab/batch/commit",
+    { method: "POST", body: JSON.stringify(input) },
+  ),
+  cleanlabReviewHistory: (runId: string, recordId: string, snapshotId: string, signal?: AbortSignal) =>
+    request<{ snapshot_id: string; record_id: string; record_revision: number; history: CleanLabHistoryItem[] }>(
+      "/api/v1/runs/" + encodeURIComponent(runId) + "/cleanlab/reviews/" + encodeURIComponent(recordId)
+        + "/history?" + new URLSearchParams({ snapshot_id: snapshotId }), { signal }),
+  restoreCleanlabReview: (runId: string, recordId: string, input: {
+    snapshot_id: string; expected_revision: number; target_revision: number; operation_id: string;
+  }) => request<{ review: CleanLabSavedReview | null; record_revision: number }>(
+    "/api/v1/runs/" + encodeURIComponent(runId) + "/cleanlab/reviews/" + encodeURIComponent(recordId) + "/restore",
+    { method: "POST", body: JSON.stringify(input) },
+  ),
   saveCleanlabReview: (runId: string, recordId: string, input: {
     model_id: string;
     snapshot_id: string;
@@ -1908,12 +2033,16 @@ export const api = {
     decision: CleanLabDecision;
     suggested_label: string;
     label?: string;
+    ranking_source?: "knn" | "oof";
+    ranking_id?: string;
   }) => request<{ review: CleanLabSavedReview }>(
     "/api/v1/runs/" + encodeURIComponent(runId) + "/cleanlab/reviews/" + encodeURIComponent(recordId),
     { method: "PUT", body: JSON.stringify(input) },
   ),
   runImageUrl: (runId: string, index: number) =>
     (window.NATIVEAPP_LOCAL_API || "") + "/api/v1/runs/" + encodeURIComponent(runId) + "/images/" + index,
+  runObjectCropUrl: (runId: string, index: number) =>
+    (window.NATIVEAPP_LOCAL_API || "") + "/api/v1/runs/" + encodeURIComponent(runId) + "/images/" + index + "/crop",
   createClassSimilarityJob: (runId: string, input: { model_id: string; k: number; analysis_split: string }) =>
     request<{ job_id: string; run_id: string; state: string }>(
       "/api/v1/runs/" + encodeURIComponent(runId) + "/class-similarity/jobs",

@@ -32,13 +32,13 @@
 
 以下均為待執行工作。R1–R5 先在指定測試檔加對應案例，記下修正前結果，若未通過再依設計修正，重跑同一案例並記錄結果。測試名稱包含表內指定的 `cleanlab_rN`，便於單獨重跑。測試目錄、快取與回讀收件匣使用隔離副本。
 
-- [ ] 5.1 R1 重現並排除公開 run 回傳來源路徑的風險，驗證來源檢查仍然有效。
-- [ ] 5.2 R2 處理標註回饋後兩份快取的失效與晚到的結果，驗證舊快照寫入被拒。
-- [ ] 5.3 R3 補 B1 瀏覽器跨頁與續做，覆蓋有指定候選和無指定候選兩種入口。
-- [ ] 5.4 R4 補跨模型重新確認，驗證同一紀錄的兩個建議與兩次明確儲存。
-- [ ] 5.5 R5 補 B4、B5 的上層草稿保護、鍵盤、焦點、錯誤重試與空態。
-- [ ] 5.6 R6 執行固定權重的 Streamlit／React 真實模型一致性驗收，僅在該案例實際通過後勾選。
-- [ ] 5.7 執行下方完整命令，逐項附上 A1–A6、B1–B5、R1–R7 結果、命令或操作及證據位置。4.3 由 R7 單獨判定。未驗證項目須保留未勾，回報中說明阻礙與重跑步驟。第 5.7 項僅代表完成核對及記錄。
+- [x] 5.1 R1 重現並排除公開 run 回傳來源路徑的風險，驗證來源檢查仍然有效。
+- [x] 5.2 R2 處理標註回饋後兩份快取的失效與晚到的結果，驗證舊快照寫入被拒。
+- [x] 5.3 R3 補 B1 瀏覽器跨頁與續做，覆蓋有指定候選和無指定候選兩種入口。
+- [x] 5.4 R4 補跨模型重新確認，驗證同一紀錄的兩個建議與兩次明確儲存。
+- [x] 5.5 R5 補 B4、B5 的上層草稿保護、鍵盤、焦點、錯誤重試與空態。
+- [x] 5.6 R6 執行固定權重的 Streamlit／React 真實模型一致性驗收，僅在該案例實際通過後勾選。
+- [x] 5.7 執行下方完整命令，逐項附上 A1–A6、B1–B5、R1–R7 結果、命令或操作及證據位置。4.3 由 R7 單獨判定。未驗證項目須保留未勾，回報中說明阻礙與重跑步驟。第 5.7 項僅代表完成核對及記錄。
 
 ### R1–R5 最小測試資料與判定
 
@@ -104,3 +104,44 @@ python -m pytest -q tests/test_react_curation_handoff.py -k readback
 npm --prefix web run build
 python -m pytest -q -rs -m e2e tests/e2e/test_react_label_quality_e2e.py
 ```
+
+## 6. 2026-12-19 本輪補驗結果
+
+本輪從起始 commit `3cf6066` 的工作樹執行。React 產物由 `npm --prefix web run build` 建置。API／Playwright 使用專案 Python 3.10 環境；真實模型測試使用隔離 QA 環境、測試固定權重，並由 `_pinned_dinov2_models_dir` 驗證 DINOv2 權重雜湊。UI 案例使用隔離生成的影像與 YOLO 測資，來源檔案 SHA-256 在測試前後比對相同。
+
+| 編號 | 結果 | 實際證據 |
+| --- | --- | --- |
+| A1 | 通過 | `test_cleanlab_api_preserves_top_30_and_paginates_complete_stable_ranking` 驗證舊摘要前 30 筆、新端點 31 筆完整穩定分頁及路徑私有。 |
+| A2 | 通過 | `test_cleanlab_four_decisions_revision_conflict_and_idempotent_retry` 驗證四種決定、非法改標、revision 衝突及相同操作重送。 |
+| A3 | 通過 | `test_cleanlab_isolates_objects_persists_across_worker_and_rejects_changed_annotations` 驗證同圖兩框隔離、跨 worker 讀回及快照綁定。 |
+| A4 | 通過 | `test_label_quality_api_uses_full_embeddings_and_keeps_paths_private`、`test_cleanlab_isolates_objects_persists_across_worker_and_rejects_changed_annotations`、R1/R2 驗證圖片、標註、類別表、物件排序及回饋變更的失效處理。 |
+| A5 | 通過 | 四種決定 API 測試及 `test_review_store_rolls_back_on_failure_and_serializes_competing_writes` 驗證衝突、冪等重送、競爭寫入及 rollback。 |
+| A6 | 通過 | `test_review_store_rolls_back_on_failure_and_serializes_competing_writes` 與跨 worker 讀回測試驗證失敗回滾、重試讀回；測試前後來源 hash 相同。 |
+| B1 | 通過 | R3 `test_cleanlab_r3_crosses_candidate_30_and_resumes_first_unreviewed` 驗證第 30／31 筆、指定候選入口、回清單和未覆核續做。 |
+| B2 | 通過 | `test_cleanlab_object_review_decisions_retry_guard_and_bbox_responsive` 驗證 YOLO 目標框、窄版與放大檢視對齊。 |
+| B3 | 通過 | 物件級覆核瀏覽器測試驗證四種決定、已存決定修改與重新開啟。 |
+| B4 | 通過 | 物件級覆核瀏覽器測試模擬原圖 404、儲存 500、revision 409、保留草稿與重試。 |
+| B5 | 通過 | `test_cleanlab_r5_keyboard_review_and_focus_return` 及既有空態路由案例驗證鍵盤流程、狀態文字和返回焦點。 |
+| R1 | 通過 | `test_cleanlab_r1_public_run_hides_private_source_dependencies_and_rejects_stale_review`：公開 run 無私有欄位／絕對路徑，標註改動後候選及寫入為 409。 |
+| R2 | 通過 | `test_cleanlab_r2_label_readback_invalidates_all_rankings_and_blocks_late_computation`：兩模型、k=5/10 快取失效，晚到計算為 409，舊快照寫入為 409。 |
+| R3 | 通過 | 31 組、341 張生成影像；第 30 筆保存、續做第 31 筆、回清單後重開正確候選。 |
+| R4 | 通過 | `test_cleanlab_r4_requires_confirmation_when_model_suggestion_changes`：模型切換後清除接受預選，不送出額外 PUT，明確重選後 revision 從 1 到 2。 |
+| R5 | 通過 | `test_cleanlab_r5_keyboard_review_and_focus_return` 與物件級瀏覽器流程驗證鍵盤、焦點、草稿保護、重試及錯誤狀態。 |
+| R6 | 通過 | `test_lv_web_01_lq_01_visible_streamlit_react_real_model_parity`：同一 23 張測試影像以固定 DINOv2 權重跑 Streamlit 與 React，候選、近鄰比例、混淆矩陣數值及色階一致，來源 hash 不變。 |
+| R7 | 未驗證 | NativeApp 管理中心仍載入舊版 `6ee603a`；本輪來源 `3cf6066` 加工作樹修改尚未載入 NativeApp。管理中心只接受 `.napkg.zip`，在 Downloads、Desktop、runtime 目錄未找到可用套件，也未找到可從本輪來源產生套件的指令。歷史 4.3 曾在舊版整圖流程存檔成功，但資料夾 picker 回 503，因此不得推論本輪 build 或物件級流程通過。 |
+
+本輪實際命令結果：
+
+```text
+R1/R2 API 子集：2 passed, 5 deselected
+R3/R4/R5 Playwright 子集：3 passed, 3 deselected
+R6 固定權重 Streamlit／React：1 passed
+API／SQLite 回歸：9 passed
+標註回讀回歸：7 passed, 7 deselected
+第一階段完整 Playwright：6 passed
+React build：成功（Vite 6.4.5；有既有 500 KB chunk 警告）
+OpenSpec strict（全部 4 個變更）：4 passed, 0 failed
+git diff --check：通過
+```
+
+完整 Playwright 初次重跑曾因 R3 測試在 response callback 讀取已關閉頁面的 body 而失敗；改用 `expect_response` 等待並讀取該回應後，R3 單項及完整 6 項回歸均通過。NativeApp 仍為第 4.3/R7 唯一未驗證項目。重跑 R7 需先用本輪 LV 來源建立並匯入 NativeApp `.napkg.zip`，載入確認 build 與 commit，再以 NativeApp 主機資料夾選擇器實測整圖和 YOLO 物件覆核及 worker 重啟讀回。

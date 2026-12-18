@@ -756,6 +756,8 @@ export default function App() {
   const [umapReferenceEnabled, setUmapReferenceEnabled] = useState(savedSetup.umapReference);
   const [umapRebuildRequested, setUmapRebuildRequested] = useState(false);
   const [activeModelId, setActiveModelId] = useState("");
+  const [cleanlabDraftDirty, setCleanlabDraftDirty] = useState(false);
+  const [pendingCleanlabLeave, setPendingCleanlabLeave] = useState<(() => void) | null>(null);
   const [activeMethod, setActiveMethod] = useState<ProjectionMethod>("sumap");
   const [dimension, setDimension] = useState<2 | 3>(2);
   const [folders, setFolders] = useState<string[]>(savedSetup.folders);
@@ -2023,7 +2025,7 @@ export default function App() {
     setDimension(2);
   }
 
-  async function runAnalysis() {
+  async function runAnalysisNow() {
     if (rememberedFolderNames.length) {
       setError(t("Choose the remaining folders again or remove them from the saved setup.", "請重新選取其餘資料夾，或從已儲存的設定移除它們。"));
       return;
@@ -2061,6 +2063,18 @@ export default function App() {
       }),
       selectedFolders,
     );
+  }
+
+  function requestCleanlabLeave(action: () => void) {
+    if (cleanlabDraftDirty) {
+      setPendingCleanlabLeave(() => action);
+      return;
+    }
+    action();
+  }
+
+  function runAnalysis() {
+    requestCleanlabLeave(() => { void runAnalysisNow(); });
   }
 
   async function runDemoAnalysis() {
@@ -2290,14 +2304,20 @@ export default function App() {
   }
 
   function selectActiveModel(value: string) {
-    setActiveModelId(value);
-    const available = run?.views.filter((view) => view.model_id === value) || [];
-    if (!available.some((view) => view.method === activeMethod) && available[0]) {
-      setActiveMethod(available[0].method);
-    }
+    requestCleanlabLeave(() => {
+      setActiveModelId(value);
+      const available = run?.views.filter((view) => view.model_id === value) || [];
+      if (!available.some((view) => view.method === activeMethod) && available[0]) {
+        setActiveMethod(available[0].method);
+      }
+    });
   }
 
   function navigateTo(tool: Workspace) {
+    requestCleanlabLeave(() => navigateToNow(tool));
+  }
+
+  function navigateToNow(tool: Workspace) {
     if (activeTool === "groupdiff" && tool !== "groupdiff") groupDiffScrollPosition.current = window.scrollY;
     if (activeTool === "false_positive" && tool !== activeTool) setInitialCaseLink(null);
     if (detectorCaseLink && tool !== "diagnostics") {
@@ -2885,6 +2905,7 @@ export default function App() {
             modelId={activeModelId}
             unit={run.unit}
             records={run.records}
+            onDirtyChange={setCleanlabDraftDirty}
             onReturn={() => navigateTo("visualize")}
             onOpenRecord={(index) => {
               navigateTo("visualize");
@@ -3513,6 +3534,7 @@ export default function App() {
                   {labelQualityMounted && <Suspense fallback={<WorkspaceLoading title={t("Label quality", "標錯偵測／類別混淆")} />}>
                     <LazyLabelQualityWorkspace embedded key={`${currentRunId}-${activeModelId}-embedded`}
                       runId={currentRunId} modelId={activeModelId} unit={run.unit} records={run.records}
+                      onDirtyChange={setCleanlabDraftDirty}
                       onReturn={() => { if (labelQualityDisclosure.current) labelQualityDisclosure.current.open = false; }}
                       onOpenRecord={(index) => {
                         setRankedViewerContext(null);
@@ -4162,6 +4184,23 @@ export default function App() {
         </main>
       </div>
       }
+      {pendingCleanlabLeave && <div className="cleanlab-guard-backdrop">
+        <section className="cleanlab-guard" role="alertdialog" aria-modal="true" aria-labelledby="app-cleanlab-guard-title">
+          <h3 id="app-cleanlab-guard-title">{t("Unsaved decision", "決定尚未儲存")}</h3>
+          <p>{t("Keep reviewing this candidate or discard the draft before leaving.", "你可以繼續覆核，或捨棄草稿後離開。")}</p>
+          <div>
+            <button type="button" className="workspace-secondary" autoFocus onClick={() => setPendingCleanlabLeave(null)}>
+              {t("Continue reviewing", "繼續覆核")}
+            </button>
+            <button type="button" className="primary-action" onClick={() => {
+              const action = pendingCleanlabLeave;
+              setPendingCleanlabLeave(null);
+              setCleanlabDraftDirty(false);
+              action();
+            }}>{t("Discard draft", "捨棄草稿")}</button>
+          </div>
+        </section>
+      </div>}
       </div>
     </div>
   );
