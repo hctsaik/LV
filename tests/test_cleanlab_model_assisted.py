@@ -553,4 +553,3 @@ def test_m07_legacy_migration_and_reopen(tmp_path):
     assert item["revision"] == 4
     assert CleanLabReviewStore(db).list_changed(sk)[0][0]["review"] == item
     assert store.history(sk, rk)[-1]["label_quality"] is None
-

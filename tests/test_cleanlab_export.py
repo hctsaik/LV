@@ -596,4 +596,3 @@ def test_unsupported_nonfinite_numeric_coordinates():
     for value in (b"nan", b"-inf", b"inf"):
         with pytest.raises(InvalidDataset):
             parse_boxes([b"0 " + value + b" 0.5 0.3 0.2"], NAMES)
-
