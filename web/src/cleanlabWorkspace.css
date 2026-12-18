@@ -127,3 +127,19 @@
   .cleanlab-batch-controls > span { width: 100%; }
   .cleanlab-batch-preview-list > div { grid-template-columns: minmax(0, 1fr); }
 }
+
+.cleanlab-counts button { background: #edf3fa; border: 1px solid #d7dfeb; border-radius: 6px; padding: 6px 10px; color: #365a80; font: inherit; cursor: pointer; }
+.cleanlab-counts button[aria-pressed="true"] { background: #285b91; color: white; }
+.cleanlab-filter-total { display: grid; gap: 4px; }
+.cleanlab-crop { display: flex; gap: 12px; align-items: center; font-size: 13px; color: #52637b; }
+.cleanlab-crop img { min-width: 0; max-width: 65%; max-height: 180px; object-fit: contain; }
+.cleanlab-evidence { grid-column: 1 / -1; }
+.cleanlab-evidence-items button.source-preview-open { width: 100%; display: block; padding: 0; }
+.cleanlab-workspace :focus-visible { outline: 3px solid #357dc6; outline-offset: 2px; }
+.cleanlab-warning { margin: 0; color: #90500d; font-size: 13px; }
+.cleanlab-workspace > *, .cleanlab-filters > *, .cleanlab-review-grid > * { min-width: 0; }
+.cleanlab-workspace :is(button, label, p) { overflow-wrap: anywhere; white-space: normal; }
+@container (max-width: 760px) {
+  .cleanlab-review-grid { grid-template-columns: minmax(0, 1fr); }
+  .cleanlab-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

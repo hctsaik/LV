@@ -776,6 +776,7 @@ export type CleanLabCandidatePage = {
   limit: number;
   first_unreviewed_offset: number | null;
   next_unreviewed_offset: number | null;
+  anchor_offset?: number | null;
   ranking_source: "knn" | "oof";
   ranking_id: string;
   ranking_total: number;
@@ -786,6 +787,7 @@ export type CleanLabCandidatePage = {
 };
 
 export type CleanLabEvidenceItem = {
+  bbox: [number, number, number, number] | null;
   record_id: string;
   index: number;
   filename: string;
@@ -1979,13 +1981,14 @@ export const api = {
     ),
   cleanlabCandidates: (runId: string, modelId: string, offset = 0, limit = 30, filters: {
     status?: CleanLabStatus | ""; own?: string; suggested?: string; q?: string;
-    after_rank?: number; ranking_id?: string;
+    after_rank?: number; anchor_rank?: number; ranking_id?: string;
   } = {}, signal?: AbortSignal) => {
     const params = new URLSearchParams({ model_id: modelId, offset: String(offset), limit: String(limit) });
     if (filters.status) params.set("status", filters.status);
     if (filters.own) params.set("own", filters.own);
     if (filters.suggested) params.set("suggested", filters.suggested);
     if (filters.q) params.set("q", filters.q);
+    if (filters.anchor_rank !== undefined) params.set("anchor_rank", String(filters.anchor_rank));
     if (filters.after_rank !== undefined) params.set("after_rank", String(filters.after_rank));
     if (filters.ranking_id) params.set("ranking_id", filters.ranking_id);
     return request<CleanLabCandidatePage>(

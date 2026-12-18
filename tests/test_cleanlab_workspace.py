@@ -615,3 +615,26 @@ def test_w6_prebuilt_ranking_10000_objects(tmp_path, monkeypatch):
         assert _save(client, run_id, page["candidates"][0], page, "exclude")[0].status_code == 200
         print("10k PUT ms/hashes", round((perf_counter()-start)*1000), reads)
         assert reads == {name: 2 for name in size}
+
+
+@pytest.mark.parametrize("broken", ["box", "image"])
+def test_w2_w5_invalid_evidence_blocks_writes(tmp_path, monkeypatch, broken):
+    from test_cleanlab_review_store import _seed_object_run, _sha
+    monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cache"))
+    app = create_app(model_catalog=lambda: ["fixture-model"])
+    run_id, image, _ = _seed_object_run(app, tmp_path / "data")
+    run = app.state.runs[run_id]
+    if broken == "image":
+        image.write_bytes(b"unreadable")
+        run["_source_sha256"] = [_sha(image)] * len(run["records"])
+    else:
+        run["records"][5]["bbox"] = [0.5,0.5,0,0]
+    base = f"/api/v1/runs/{run_id}/cleanlab"
+    with TestClient(app) as client:
+        page = client.get(base + "/candidates", params={"model_id":"fixture-model"}).json()
+        row = next(r for r in page["candidates"] if r["index"] == 5)
+        plan = client.post(base + "/batch/preview", json=_batch(page, page["candidates"], "exclude")).json()
+        assert not plan["can_commit"] and plan["blockers"]
+        rejected, _ = _save(client, run_id, row, page, "exclude")
+        assert rejected.status_code == 422
+        assert not app.state.cleanlab_review_store.list_snapshot(page["snapshot_id"])

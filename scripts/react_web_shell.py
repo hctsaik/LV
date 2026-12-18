@@ -9033,6 +9033,7 @@ def create_app(
         suggested: str | None = Query(default=None, max_length=256),
         q: str | None = Query(default=None, max_length=256),
         after_rank: int | None = Query(default=None, ge=0),
+        anchor_rank: int | None = Query(default=None, ge=1),
         ranking_source: Literal["knn"] = "knn",
         ranking_id: str | None = Query(default=None, min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$"),
     ) -> dict:
@@ -9119,6 +9120,7 @@ def create_app(
             "limit": limit,
             "first_unreviewed_offset": first_unreviewed,
             "next_unreviewed_offset": next_unreviewed,
+            "anchor_offset": None if anchor_rank is None else sum(row["rank"] < anchor_rank for row in filtered),
             "classes": quality["classes"],
             "valid_labels": valid_labels,
             "candidates": candidates,
@@ -9194,6 +9196,23 @@ def create_app(
             "suggested_examples": closest(str(candidate["suggested"])),
         }
 
+    def cleanlab_evidence_blocker(run: dict, index: int) -> str | None:
+        try:
+            source = safe_open_image(Path(run["image_paths"][index]))
+            if source is None:
+                return "source_image_unavailable"
+            source.close()
+        except (OSError, ValueError):
+            return "source_image_unavailable"
+        if run.get("unit") == "object":
+            try:
+                x, y, w, h = map(float, run["records"][index]["bbox"])
+                if not (0 < w and 0 < h and w/2 <= x <= 1-w/2 and h/2 <= y <= 1-h/2):
+                    return "target_box_invalid"
+            except (KeyError, ValueError, TypeError, OverflowError):
+                return "target_box_invalid"
+        return None
+
     @app.put("/api/v1/runs/{run_id}/cleanlab/reviews/{record_id}")
     def save_cleanlab_review(
         run_id: str,
@@ -9219,6 +9238,8 @@ def create_app(
         candidate = next((item for item in full_candidates if int(item["index"]) == index), None)
         if candidate is None or index is None:
             raise HTTPException(status_code=404, detail="CleanLab candidate not found")
+        if cleanlab_evidence_blocker(run_snapshot, index):
+            raise HTTPException(status_code=422, detail="Check the source image and target box before saving.")
         original_label = str(run_snapshot["records"][index].get("label") or "")
         if request.suggested_label != candidate["suggested"]:
             raise HTTPException(status_code=409, detail={
@@ -9436,29 +9457,7 @@ def create_app(
             review = reviews.get(requested.record_id)
             revision = revisions.get(requested.record_id, 0)
             path = Path(run_snapshot["image_paths"][item_index])
-            try:
-                source_image = safe_open_image(path)
-                if source_image is None:
-                    blocker = blocker or "source_image_unavailable"
-                else:
-                    source_image.close()
-            except (OSError, ValueError):
-                blocker = blocker or "source_image_unavailable"
-            bbox = record.get("bbox") if run_snapshot.get("unit") == "object" else None
-            try:
-                valid_bbox = (
-                    isinstance(bbox, (list, tuple)) and len(bbox) == 4
-                    and all(math.isfinite(float(value)) for value in bbox)
-                    and float(bbox[2]) > 0 and float(bbox[3]) > 0
-                    and float(bbox[0]) - float(bbox[2]) / 2 >= 0
-                    and float(bbox[1]) - float(bbox[3]) / 2 >= 0
-                    and float(bbox[0]) + float(bbox[2]) / 2 <= 1
-                    and float(bbox[1]) + float(bbox[3]) / 2 <= 1
-                )
-            except (TypeError, ValueError, OverflowError):
-                valid_bbox = False
-            if run_snapshot.get("unit") == "object" and not valid_bbox:
-                blocker = blocker or "target_box_invalid"
+            blocker = blocker or cleanlab_evidence_blocker(run_snapshot, item_index)
             if review is not None:
                 blocker = blocker or "already_reviewed"
             if revision != requested.expected_revision:

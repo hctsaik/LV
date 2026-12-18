@@ -58,7 +58,7 @@ export default function LabelQualityWorkspace({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
-  const [cleanlabSession, setCleanlabSession] = useState<{ offset: number; firstUnreviewed: boolean } | null>(null);
+  const [cleanlabSession, setCleanlabSession] = useState<{ offset: number; firstUnreviewed: boolean; history?: boolean } | null>(null);
   const startButton = useRef<HTMLButtonElement>(null);
   const suspectedTab = useRef<HTMLButtonElement>(null);
   const cardButtons = useRef(new Map<number, HTMLButtonElement>());
@@ -135,6 +135,7 @@ export default function LabelQualityWorkspace({
         runId={runId}
         modelId={modelId}
         initialOffset={cleanlabSession.offset}
+        initialHistory={cleanlabSession.history}
         startAtFirstUnreviewed={cleanlabSession.firstUnreviewed}
         onDirtyChange={onDirtyChange}
         onReturnToList={() => {
@@ -259,7 +260,12 @@ export default function LabelQualityWorkspace({
                 </div>
               </article>)}
             </div>
-          </> : <p className="label-quality-notice" data-testid="label-quality-no-candidates">{t("No record currently has a different neighbor-majority class.", "目前沒有近鄰多數標籤與原標籤不同的紀錄。")}</p>}
+          </> : <>
+            <button type="button" className="workspace-secondary" ref={startButton}
+              onClick={() => setCleanlabSession({offset: 0, firstUnreviewed: true, history: true})}>
+              {t("Review history", "覆核紀錄")}
+            </button>
+            <p className="label-quality-notice" data-testid="label-quality-no-candidates">{t("No record currently has a different neighbor-majority class.", "目前沒有近鄰多數標籤與原標籤不同的紀錄。")}</p></>}
         </section>
       </>}
       </>}
