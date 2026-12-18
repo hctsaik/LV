@@ -333,6 +333,10 @@ def test_cleanlab_four_decisions_revision_conflict_and_idempotent_retry(tmp_path
             ("relabel", "cat", "cat"),
             ("defer", None, None),
         ]
+        for index, invalid in enumerate(("", "  ", "not-in-taxonomy")):
+            rejected, _ = _save(client, run_id, page["candidates"][0], page, "relabel",
+                                operation=f"invalid-{index}", label=invalid)
+            assert rejected.status_code == 422, rejected.text
         for candidate, (decision, label, resolved) in zip(page["candidates"], actions, strict=True):
             response, body = _save(client, run_id, candidate, page, decision, operation=f"save-{decision}", label=label)
             assert response.status_code == 200, response.text
@@ -345,7 +349,9 @@ def test_cleanlab_four_decisions_revision_conflict_and_idempotent_retry(tmp_path
                 f"/api/v1/runs/{run_id}/cleanlab/reviews/{candidate['record_id']}", json=body,
             )
             assert retry.status_code == 200, retry.text
-            assert retry.json()["review"]["revision"] == 1
+            assert retry.json()["review"] == review
+            if decision == "accept_suggestion":
+                first_request = body
 
         reviewed = client.get(f"/api/v1/runs/{run_id}/cleanlab/candidates", params={"model_id": "fixture-model"}).json()
         assert reviewed["first_unreviewed_offset"] is None
@@ -371,6 +377,13 @@ def test_cleanlab_four_decisions_revision_conflict_and_idempotent_retry(tmp_path
             json={**newer_body, "expected_revision": 0, "operation_id": "save-accept_suggestion"},
         )
         assert stale_replay.status_code == 409
+        late_retry = client.put(
+            f"/api/v1/runs/{run_id}/cleanlab/reviews/{candidate['record_id']}", json=first_request,
+        )
+        assert late_retry.status_code == 409
+        current = client.get(f"/api/v1/runs/{run_id}/cleanlab/candidates",
+                             params={"model_id": "fixture-model"}).json()
+        assert current["candidates"][0]["review"] == newer.json()["review"]
 
 
 def test_cleanlab_isolates_objects_persists_across_worker_and_rejects_changed_annotations(tmp_path: Path, monkeypatch):
@@ -427,6 +440,9 @@ def test_cleanlab_isolates_objects_persists_across_worker_and_rejects_changed_an
         stale_taxonomy = client.get(f"/api/v1/runs/{run_three}/cleanlab/candidates", params={"model_id": "fixture-model"})
         assert stale_taxonomy.status_code == 409
         assert stale_taxonomy.json()["code"] == "CLEANLAB_STALE_SOURCE"
+        blocked, _ = _save(client, run_three, current.json()["candidates"][0], current.json(),
+                           "keep_original", operation="changed-taxonomy")
+        assert blocked.status_code == 409 and blocked.json()["code"] == "CLEANLAB_STALE_SOURCE"
 
     app_four = create_app(model_catalog=lambda: ["fixture-model"])
     run_four, _image_four, _annotation_four = _seed_object_run(app_four, tmp_path / "dataset", run_id="updated-taxonomy-run")

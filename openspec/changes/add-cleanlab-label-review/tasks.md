@@ -25,12 +25,12 @@
 
 - [x] 4.1 API 驗收案例通過：`python -m pytest -q tests/test_react_label_quality.py tests/test_cleanlab_review_store.py`，7 passed。
 - [x] 4.2 Playwright 歷史基線。固定向量搭配分類圖及實際 YOLO 格式標註的 2 個流程通過。完整命令另有 1 項真實 DINOv2 parity 因缺少權重略過，交由 5.6 驗收。Playwright 曾使用 Annotation workspace 已安裝的套件路徑。
-- [ ] 4.3 NativeApp 部分實際操作驗收：已匯入並啟動 VisualLatent 0.2.3；視窗顯示 build `261213_1006`、來源 commit `7251eac8`。附圖中的 NativeApp 外殼 build `261212_2138` 曾回報 `WORKER_START_FAILED`／`Connection refused`；本次先停止再從管理中心重開 VisualLatent，管理中心回報「已開啟 VisualLatent」，`/running` 列出一個 0.2.3 instance，重啟後 `/api/v1/health` 回 200（release commit `6ee603a`）。這證明本次啟動與重啟成功，但附圖中的歷史錯誤根因尚未查明。NativeApp 內 8 張影像範例完成分析，CleanLab 顯示 8 筆候選，已查看原圖並成功保存四種決定各一筆。物件級 YOLO NativeApp 驗收仍未完成：NativeApp 的 `/__nativeapp/host/pick-folder` 回 503（DevTools 記錄三次），沒有取得資料夾授權；手動加入的暫存 YOLO 資料夾因此不能分析，未驗證實際框線顯示與物件級覆核。此限制不影響瀏覽器端 B2 的固定向量 YOLO 框線驗收。
+- [x] 4.3 NativeApp 實機操作驗收已於第 7 節完成。以下保留舊版部分驗收紀錄。已匯入並啟動 VisualLatent 0.2.3；視窗顯示 build `261213_1006`、來源 commit `7251eac8`。附圖中的 NativeApp 外殼 build `261212_2138` 曾回報 `WORKER_START_FAILED`／`Connection refused`；本次先停止再從管理中心重開 VisualLatent，管理中心回報「已開啟 VisualLatent」，`/running` 列出一個 0.2.3 instance，重啟後 `/api/v1/health` 回 200（release commit `6ee603a`）。這證明本次啟動與重啟成功，但附圖中的歷史錯誤根因尚未查明。NativeApp 內 8 張影像範例完成分析，CleanLab 顯示 8 筆候選，已查看原圖並成功保存四種決定各一筆。物件級 YOLO NativeApp 驗收仍未完成：NativeApp 的 `/__nativeapp/host/pick-folder` 回 503（DevTools 記錄三次），沒有取得資料夾授權；手動加入的暫存 YOLO 資料夾因此不能分析，未驗證實際框線顯示與物件級覆核。此限制不影響瀏覽器端 B2 的固定向量 YOLO 框線驗收。
 - [x] 4.4 記錄最終結果：OpenSpec strict 驗證有效、React build 成功、API／SQLite 7 passed、Playwright 2 passed／1 skipped。NativeApp 啟動、重啟及影像級 CleanLab 操作通過；NativeApp 物件級 YOLO 尚未驗證，資料夾授權端點回 503；附圖中的歷史啟動錯誤沒有在本次重啟中重現，但其根因未驗證。真實 DINOv2 parity 測試因缺少模型權重略過。
 
 ## 5. 收尾與補驗
 
-以下均為待執行工作。R1–R5 先在指定測試檔加對應案例，記下修正前結果，若未通過再依設計修正，重跑同一案例並記錄結果。測試名稱包含表內指定的 `cleanlab_rN`，便於單獨重跑。測試目錄、快取與回讀收件匣使用隔離副本。
+以下為收尾操作指引，最新結果見第 7 節。R1–R5 先在指定測試檔加對應案例，記下修正前結果，若未通過再依設計修正，重跑同一案例並記錄結果。測試名稱包含表內指定的 `cleanlab_rN`，便於單獨重跑。測試目錄、快取與回讀收件匣使用隔離副本。
 
 - [x] 5.1 R1 重現並排除公開 run 回傳來源路徑的風險，驗證來源檢查仍然有效。
 - [x] 5.2 R2 處理標註回饋後兩份快取的失效與晚到的結果，驗證舊快照寫入被拒。
@@ -149,3 +149,46 @@ git diff --check：通過
 ### 2026-12-19 驗收覆查（基準 aad76fe）
 
 前一輪的 R3、R5 測試未完整涵蓋卡片返回焦點、鍵盤改標及儲存中離開。補測後重現第 30 張返回焦點錯位，另以 macOS headless Chromium 確認下拉選單無法用方向鍵選取，改用可直接鍵選的類別清單。修正後執行 React build 和 `python -m pytest -q --tb=short -m e2e tests/e2e/test_react_label_quality_e2e.py -k 'cleanlab_r or cleanlab_object'`，4 passed、2 deselected。涵蓋第 30→31→30 筆、全數已存回第一筆、兩種入口焦點、390×844 鍵盤改標與前後導覽、改寫留待並核對其他三筆、分析失敗重試、切模型時重開、重新分析取消、延遲儲存禁止離開及 500 原操作重送。R1／R2 子集 2 passed，另核對四份回應及兩模型的快照和剩餘候選。重新分析確認捨棄後的工作次數尚待獨立斷言。另發現相鄰 NativeApp 專案有開發主機與 macOS 附掛環境，將以隔離 Store 續查 R7。
+
+## 7. 2026-12-19 第一階段收尾與實機補驗
+
+本節更新第 6 節的未驗證項目。實機使用 LV `0222b15`，最終回歸使用同一 commit 的隔離副本加上本節的測試斷言。未載入第二階段尚未提交的工作。原先只有安裝包的判斷已更正，本機開發主機可用隔離 Store 附掛本輪原始碼。
+
+### 4.3 / R7 通過（macOS 開發主機）
+
+- **版本和啟動**　NativeApp Desktop 0.1.0（`28b8d44f`），VisualLatent 0.2.0-dev，獨立 Store、使用者設定與 LV 測試資料。介面顯示 `261219_0334 · aad76fe2*`，為提交成 `0222b15` 前建置。用執行中程序的工作目錄、該目錄 Git HEAD 和實際回傳的 `index-Dj6rh0nh.js` 核對來源。舊 launcher 固定注入 `LV_RELEASE_COMMIT=6ee603a…`，故 health 的 release_commit 不可單獨用作版本證據。前後兩次 health 均為 200，worker 識別前綴由 `96c25447` 變為 `eaa016f0`。
+- **整圖**　同一 Store 的一鍵體驗實跑 8 張圖，8 筆候選。第 1 筆選保留原標籤，唯讀查詢 SQLite 確認 `keep_original / spot / revision 1`。
+- **授權與物件**　回到主視窗 VisualLatent 分頁，從裝置選擇資料夾，透過 macOS 選擇器授權 YOLO 根目錄。首次和重啟後的主機日誌均為 `instance-check-finished 200 active=true`、`grant-response 200 has_grant=true`。實際 DINOv2 ViT-S/14、監督式 UMAP，scene.png 1584×576、4 列 × 11 欄共 44 個物件，取得 4 筆候選。每筆儲存後停在該筆，前兩筆由清單重開分別核對，重啟後四筆再逐筆核對。
+- **框線**　本次對話的 NativeApp 截圖保留 11 號右上角放大檢視，以及 44 號的寬版（2800×1800 像素）、窄版（1324×1800 像素）和窄版放大檢視。第 44 號在三張圖均只有第 4 列第 11 欄被框選，切換各筆均只出現一個目標框。截圖保留在操作紀錄，未將資料集或桌面截圖提交到 Git。
+- **重啟**　管理中心停止後重新開啟，回主視窗按 VisualLatent 連接新 worker，再以「重新選擇 yolo」授權相同目錄、重新分析，未覆核 0、留待 1、已定案 3。管理中心另外開的獨立視窗點選資料夾時沒有跳出系統選擇器，改由主視窗完成授權。既有安裝版 0.2.3 的 503 和歷史啟動失敗根因仍未確認，不把開發主機結果推論至該安裝版。
+
+| scene.png 物件 | 原標 → 建議 | SQLite 決定 / 最終類別 | 重啟回讀 | 僅改標註後 |
+| --- | --- | --- | --- | --- |
+| 11 | dog → cat | accept_suggestion / cat | 接受建議，v1 | 未覆核 |
+| 22 | cat → dog | relabel / fox | 改標，fox 仍選取，v1 | 未覆核 |
+| 33 | dog → cat | keep_original / dog | 保留原標籤，v1 | 未覆核 |
+| 44 | cat → dog | defer / 空值 | 留待覆核，v1 | 未覆核 |
+
+**來源保護**　以唯讀 SQLite 查詢核對同一物件快照前綴 `cbe62c` 的四筆 revision 均為 1。授權前、四次寫入後、重啟並重跑後的 SHA-256 全值逐檔相同。僅在隔離副本的 TXT 末尾加一換行，雜湊前綴變為 `b08e74391700`。同一路徑重新分析後仍為 44 個物件與相同 4 個候選，逐筆均未覆核，舊決定仍在資料庫。還原測試副本後完整雜湊再次相符。下列為原始比對清單。
+
+| 相對路徑 | SHA-256 |
+| --- | --- |
+| classes.txt | `8e76b6a6605f605c34f56edf5c5134eb7ac7a80b591303dedf3df1eff42ebc93` |
+| images/train/scene.png | `1b52902b2eb2f887cd7cd12146eeed7c449e68c85e855f4afd46c7b340e3705e` |
+| labels/train/scene.txt | `b7b4045a2848be56b76ec33bd201930f8469e688b729b3d51d46a639cd1818d7` |
+
+### 5.7 完整回歸
+
+第 6 節逐項案例對照仍適用。A2 增加空字串、全空白及類別表外輸入，均 422。A4 增加類別表變更後的舊 PUT，回 409。A5 增加相同操作的完整回應比對及較新版寫入後再送原請求，回 409 且新版不變。R4 加入兩次 PUT 的 record ID 相等斷言。R5 確認取消重新分析沒有新工作，選擇捨棄才新增恰好一個工作、run ID 改變、沒送 PUT，重開沒有舊草稿。這些補測均通過。
+
+| 實際命令 | 判定 |
+| --- | --- |
+| `npm --prefix web run build` | 通過，Vite 既有大型 chunk 警告 |
+| `python -m pytest -q -rs tests/test_react_label_quality.py tests/test_cleanlab_review_store.py` | A1–A6、R1–R2 通過，9 passed。追加上述 API 斷言後以 `-q --tb=short` 重跑亦 9 passed |
+| `python -m pytest -q -rs tests/test_react_curation_handoff.py -k readback` | 7 passed，7 deselected |
+| `python -m pytest -q -rs -m e2e tests/e2e/test_react_label_quality_e2e.py` | B1–B5、R3–R6 通過，6 passed，0 skipped。包含固定權重及 23 張影像的 Streamlit／React 實跑 |
+| `npm exec --yes -- @fission-ai/openspec@2.4.1 validate add-cleanlab-label-review --type change --strict` | 有效 |
+| `npm exec --yes -- @fission-ai/openspec@2.4.1 validate --all --strict --no-interactive` | 4 個變更規格有效，0 failed |
+| `git diff --check` | 通過 |
+
+第一階段 A1–A6、B1–B5、R1–R7 全部通過。實機驗收範圍限上述開發主機。下一階段由 `enhance-cleanlab-review-workspace` 1.1 核對基線及效能。

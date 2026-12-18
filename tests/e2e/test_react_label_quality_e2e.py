@@ -673,8 +673,13 @@ def test_cleanlab_r4_requires_confirmation_when_model_suggestion_changes(
             page.set_default_timeout(30000)
             page.add_init_script("window.localStorage.setItem('lv.interfaceLanguage.v2', 'en'); window.localStorage.setItem('lv.visualize.setup', JSON.stringify({mode:'classifier',unit:'image'}))")
             saved_bodies = []
+            saved_records = []
+            jobs = []
+            page.on("request", lambda req: jobs.append(req.url)
+                    if req.method == "POST" and req.url.endswith("/api/v1/visualize/jobs") else None)
 
             def record_save(route):
+                saved_records.append(route.request.url.split("/reviews/")[-1].split("?")[0])
                 saved_bodies.append(json.loads(route.request.post_data or "{}"))
                 route.continue_()
 
@@ -717,7 +722,25 @@ def test_cleanlab_r4_requires_confirmation_when_model_suggestion_changes(
             guard = page.get_by_role("alertdialog", name="Unsaved decision")
             guard.get_by_role("button", name="Continue reviewing").click()
             expect(page.get_by_label("Keep original label")).to_be_checked()
-            page.get_by_role("button", name="Hide run setup").click()
+            assert len(jobs) == 1
+            previous_run = application.state.current_run_id
+            page.get_by_role("button", name="Run analysis", exact=True).click()
+            with page.expect_response(lambda res: res.url.endswith("/api/v1/visualize/jobs")
+                                      and res.request.method == "POST") as launched:
+                guard.get_by_role("button", name="Discard draft").click()
+            assert launched.value.ok
+            expect(page.get_by_test_id("job-status")).to_contain_text("Completed", timeout=60000)
+            expect(page.get_by_test_id("embedding-point")).to_have_count(23)
+            assert len(jobs) == 2 and application.state.current_run_id != previous_run
+            assert not saved_bodies
+            model_picker.select_option("fixture-model-a")
+            disclosure = page.locator("details.visualize-label-quality-disclosure")
+            if not disclosure.evaluate("el => el.open"):
+                disclosure.locator("summary").click()
+            page.get_by_test_id("label-quality-tab-suspected").click()
+            page.get_by_test_id("cleanlab-review-candidate").click()
+            expect(page.get_by_label("Keep original label")).not_to_be_checked()
+            page.get_by_label("Keep original label").check()
             model_picker.select_option("fixture-model-b")
             guard = page.get_by_role("alertdialog", name="Unsaved decision")
             expect(guard).to_be_visible()
@@ -779,6 +802,7 @@ def test_cleanlab_r4_requires_confirmation_when_model_suggestion_changes(
             assert saved_bodies[-1]["expected_revision"] == 1
             assert [body["model_id"] for body in saved_bodies] == ["fixture-model-a", "fixture-model-b"]
             assert saved_bodies[0]["snapshot_id"] == saved_bodies[1]["snapshot_id"]
+            assert saved_records[0] and saved_records[0] == saved_records[1]
             stored = page.request.get(
                 f"{base_url}/api/v1/runs/{application.state.current_run_id}/cleanlab/candidates",
                 params={"model_id": "fixture-model-b"},
