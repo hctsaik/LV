@@ -538,10 +538,10 @@ export default function CleanLabWorkspace({
           <p>{t("Review each candidate against its source image and save a decision.", "對照來源原圖逐筆檢查候選並儲存決定。")}</p>
         </div>
         <div className="cleanlab-header-actions">
-          <CleanLabExportPanel runId={runId} draft={draftDirty} disabled={saving || batchBusy} />
           <button type="button" className="workspace-secondary" onClick={() => void loadReviewHistory()} disabled={!page || saving}>
             {t("Review history", "覆核紀錄")}
           </button>
+          <CleanLabExportPanel runId={runId} draft={draftDirty} disabled={saving || batchBusy} />
           <button type="button" className="secondary-action" onClick={() => requestNavigation("list")} disabled={saving || batchBusy}>
             {t("Return to suspected labels", "返回疑似標錯清單")}
           </button>

@@ -20,9 +20,9 @@
 ## 4. 串接與驗收
 
 - [x] 4.1 在 `api.ts` 與兩個入口串接共用預覽面板，加入中英文字、可存取的狀態與下載處理。執行 B，再新增 `tests/e2e/test_cleanlab_export_e2e.py` 並執行 E。C10 須從實際按鈕取得三種檔案，使用 Playwright 的下載事件讀檔，核對內容與預覽、原檔雜湊、返回焦點與草稿。
-- [ ] 4.2 同一 E 補測無候選入口、鍵盤、窄版、資料格式不支援、版本過期、失敗重試和防重複送出。重跑 U、R、B、E，記錄各自 passed / failed / skipped 數量。
-- [ ] 4.3 在 NativeApp 執行下方 N，通過 C06、C10 的實機部分。沒有可用授權、只在瀏覽器測過或無法取回下載檔時，本項保持未勾。
-- [ ] 4.4 執行 S，逐項填寫 C01–C10 的命令、結果、證據與未驗證原因。僅通過的項目勾選，未執行、略過或逾時不得算通過。依 [交接指引](../../cleanlab-handoff.md) 回報。
+- [x] 4.2 同一 E 補測無候選入口、鍵盤、窄版、資料格式不支援、版本過期、失敗重試和防重複送出。重跑 U、R、B、E，記錄各自 passed / failed / skipped 數量。
+- [x] 4.3 在 NativeApp 執行下方 N，通過 C06、C10 的實機部分。沒有可用授權、只在瀏覽器測過或無法取回下載檔時，本項保持未勾。
+- [x] 4.4 執行 S，逐項填寫 C01–C10 的命令、結果、證據與未驗證原因。僅通過的項目勾選，未執行、略過或逾時不得算通過。依 [交接指引](../../cleanlab-handoff.md) 回報。
 
 ## 最小可重現資料
 
@@ -79,3 +79,27 @@ F1 使用真實解析結果及快照鍵，在測試專用 SQLite 透過儲存介
 - 3.4　U -k safety 初測 16 passed、損壞 ZIP 回應缺 JSON 1 failed，統一例外處理後 17 passed。C08 包含決定、撤回、影像、標註、負樣本、類別、檔案新增刪除、切換分析及授權失效。C09 模擬打包中修改、回應前切換、暫存寫入失敗、損壞 ZIP、ASGI 傳送中斷。驗證暫存 handle 已關閉、重試副本內容一致、比對決定版本及原始雜湊。
 
 - 4.1　Playwright 初測找不到 Preview and export。兩個入口共用雙語 dialog，B 成功後 `python -m pytest -q --tb=short -rs -m e2e tests/e2e/test_cleanlab_export_e2e.py` 1 passed。C10 瀏覽器實際操作改標、排除、留待與未存草稿，預覽僅看兩筆差異，真實下載 44 列 CSV/JSON 與 43 框 ZIP，核對版本、檔案雜湊及 fox 類別，返回保留草稿、篩選、#4 和按鈕焦點。
+
+- 4.3　N 實機通過。NativeApp Desktop 0.1.0 開發主機（`28b8d44f`）、隔離 Store，VisualLatent 0.2.0-dev `261219_0420 · dbbe67e9*`，health 200、release commit `dbbe67e9`。兩次由主視窗使用 macOS 選擇器，均 `grant-response 200 has_grant=true`。實機使用第一階段第 7 節三檔相同 SHA-256 測資。下列為本次操作，未使用 API 取代主機下載。
+  1. DINOv2 ViT-S/14、監督式 UMAP，1 圖、44 個 train 物件、4 候選。第 11 框 dog 改 fox，排除第 22 框 cat，第 33 框 dog 留待，44 未審。SQLite 三筆 revision 1。預覽版本前綴 `01b0cc6d35ed`，已定案 2、留待 1、未審 41，保留 42、改標 1、排除物件 1、排除影像 0。僅看改動為 22 與 11，當時建議 dog 與 cat。確認視窗列出 1 → 1 圖、44 → 43 框。
+  2. 從介面分別儲存 CSV（16310 B）、JSON（33120 B）、ZIP（8622 B）至來源外，關閉預覽後焦點回到入口。逐欄比對 44 筆 CSV 和 JSON，檢查 ZIP CRC、版本、兩筆變更、所有檔案雜湊、classes.txt 及圖片逐位元未變。原始 TXT 僅改第一個目標類別並移除第二個目標列，逐位元一致。副本 TXT SHA-256 為 `02c882929d19f83a619cd1843a5ae630a8ffba0593a8fe760335e91a03bc1ca4`，新產生的相對路徑 data.yaml 依序為 cat、dog、fox。
+  3. 解壓至全新目錄，改選副本重新授權、重跑物件級分析。畫面 43 個物件，11 為 fox。由疑似標錯頁再下載新 JSON（版本前綴 `1a0f3381cdda`）。逐列對照原報表排除後的輸出類別、順序、bbox 及 train 分割，43 筆均相符，皆未覆核 v0。快照由 `60b805` 變為 `a8005a`。來源在下載前後與副本重跑後完整清單和 SHA-256 相同。
+- 4.2 初次整合回歸　U 67、R 含工作區 35、回讀 7（7 deselected）、E 9 通過。第二階段 E 的中英文 Tab 檢查 2 failed、10 passed，新增入口搶走覆核紀錄的第一個 Tab 位置，已將按鈕移到覆核紀錄之後，另行重跑。N 上述實測版本為調整按鈕順序前，匯出行為相同。
+
+- 4.2、4.4　首次預覽 500 的重試按鈕被當成版本更新，改後繁中窄版單測 1 passed。調整 Tab 順序後 B 成功（既有 Vite chunk 警告），第二階段 E -k responsive 2 passed，再完整 E 工作區 12 passed、匯出與第一階段 E 9 passed，包含固定 DINOv2 權重。連同同版後端 U 67、R 9、工作區 26、標註回讀 7（另 7 deselected），共 130 passed、0 failed、0 skipped。S、四個變更 strict 和 git diff --check 均通過。
+### C01–C10 驗收索引
+
+U 為 `tests/test_cleanlab_export.py`，E 匯出案例為 `tests/e2e/test_cleanlab_export_e2e.py`，N 為上方原生操作紀錄。測試產物、資料集與資料庫均未加入 Git。
+
+| 案例 | 狀態 | 命令或操作與證據 |
+| --- | --- | --- |
+| C01 | 通過 | U -k 'plan or preview'、E -k no_candidates。模型 B 零候選仍看得到第 31 筆，341 筆各一次，撤回保留 v2。 |
+| C02 | 通過 | U -k 'plan or preview'、N。F1 6 筆狀態 4/1/1，動作 3/2/1/0，差異 3 筆。 |
+| C03 | 通過 | U -k report、N。依相同 record_id 比對 CSV/JSON 欄位，含 null、中文、分隔字元與公式防護。 |
+| C04 | 通過 | U -k 'rewrite or roundtrip'、N。原始列編號、座標精度、空行、負樣本及改後空標註正確。 |
+| C05 | 通過 | U -k 'rewrite or roundtrip'。略過 train/a 整組、保留 val/a，單框可改、多框阻擋。 |
+| C06 | 通過 | U -k roundtrip、N。實際解壓重跑，比對分割、逐框類別、影像雜湊與新快照版本。 |
+| C07 | 通過 | U -k unsupported、E -k no_candidates。ZIP 阻擋與後端拒絕，分類報表可用。 |
+| C08 | 通過 | U -k safety、E -k narrow。舊頁與過期附件不交付，授權失效 403、變更 409。追加在最後核對 TXT 時寫入，初測 200，改在鎖內再次查詢版本後 409。 |
+| C09 | 通過 | U -k safety、E -k narrow。寫入、損壞、斷線均關閉暫存，重試一致。 |
+| C10 | 通過 | E 三案及 N。兩入口、雙語、390×844、鍵盤、過期、重試、防連點、草稿與三個實際附件。 |
