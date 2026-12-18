@@ -89,7 +89,7 @@ def register_exports(app, get_store, resolve_folders):
             raise error(422, "INVALID_REQUEST", "Use an export version for subsequent pages.")
         plan = current(run_id, export_version)
         rows = plan.rows if view == "all" else [r for r in plan.rows if r["action"] != "keep"]
-        return dict(schema_version=1, snapshot_id=plan.snapshot_id, export_version=plan.version,
+        return dict(schema_version=exports.SCHEMA, snapshot_id=plan.snapshot_id, export_version=plan.version,
                     counts=plan.counts, zip_available=not plan.blockers, zip_blockers=plan.blockers,
                     view=view, total=len(rows), offset=offset, limit=limit, rows=rows[offset:offset + limit])
 

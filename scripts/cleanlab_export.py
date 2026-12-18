@@ -20,6 +20,9 @@ from cleanlab_review_store import review_identity, sha256_file
 from yolo_layout import IMAGE_SUFFIXES
 
 
+SCHEMA = 2
+
+
 def inventory_files(root: Path, detector: bool, check_cancelled=None) -> dict[str, str]:
     """Include also files ignored by object expansion (empty, unmatched or unreadable)."""
     files = {}
@@ -128,14 +131,16 @@ def build_plan(run, store) -> ExportPlan:
         counts[action] += 1
         counts["unreviewed" if decision is None else "deferred" if decision == "defer" else "reviewed"] += 1
         path = Path(run["image_paths"][index])
-        rows.append(dict(schema_version=1, snapshot_id=snapshot, record_id=rid,
+        rows.append(dict(schema_version=SCHEMA, snapshot_id=snapshot, record_id=rid,
             source_key=digest([snapshot, str(path)]), filename=path.name, split=record["split"],
             unit=run["unit"], obj_index=record.get("obj_index"), bbox=record.get("bbox"),
             original_label=label, decision=decision, suggested_label=review.get("suggested_label"),
             resolved_label=resolved, action=action, output_label=output, model_id=review.get("model_id"),
             k=review.get("k"), updated_at=review.get("updated_at"), record_revision=heads.get(rid, 0),
-            ranking_source=review.get("ranking_source"), ranking_id=review.get("ranking_id")))
-    version = digest([1, snapshot, rows, inventory["files"] if inventory else []])
+            ranking_source=review.get("ranking_source"), ranking_id=review.get("ranking_id"),
+            label_quality=review.get("label_quality"), suggested_score=review.get("suggested_score"),
+            algorithm_version=review.get("algorithm_version")))
+    version = digest([SCHEMA, snapshot, rows, inventory["files"] if inventory else []])
     for row in rows:
         row["export_version"] = version
     plan = ExportPlan(snapshot, rows, counts, version, inventory["roots"] if inventory else [])
@@ -153,7 +158,7 @@ def build_plan(run, store) -> ExportPlan:
 COLUMNS = ("schema_version", "export_version", "snapshot_id", "record_id", "source_key", "filename",
            "split", "unit", "obj_index", "bbox", "original_label", "decision", "suggested_label",
            "resolved_label", "action", "output_label", "model_id", "k", "updated_at", "record_revision",
-           "ranking_source", "ranking_id")
+           "ranking_source", "ranking_id", "label_quality", "suggested_score", "algorithm_version")
 
 
 def csv_cell(value):
@@ -169,7 +174,7 @@ def write_report(plan, fmt, stream):
     output = io.TextIOWrapper(stream, encoding="utf-8", newline="")
     try:
         if fmt == "json":
-            json.dump(dict(schema_version=1, export_version=plan.version, snapshot_id=plan.snapshot_id,
+            json.dump(dict(schema_version=SCHEMA, export_version=plan.version, snapshot_id=plan.snapshot_id,
                            counts=plan.counts, rows=plan.rows), output, ensure_ascii=False, allow_nan=False)
         else:
             writer = csv.writer(output)
@@ -403,7 +408,7 @@ def write_archive(plan, stream):
                 copy_image(archive, plan.roots[0], pair)
                 files[pair.image] = pair.sha
                 put(pair.label, content)
-        manifest = dict(schema_version=1, snapshot_id=plan.snapshot_id, export_version=plan.version,
+        manifest = dict(schema_version=SCHEMA, snapshot_id=plan.snapshot_id, export_version=plan.version,
                         generated_at=datetime.now(timezone.utc).isoformat(), counts=plan.counts,
                         changes=changes, sidecar_adjustments=plan.adjustments, files=files)
         archive.writestr("cleanlab-manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))

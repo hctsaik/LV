@@ -281,6 +281,13 @@ class CleanLabStoreConflict(RuntimeError):
         self.current = current
 
 
+SCORE_FIELDS = ("label_quality", "suggested_score", "algorithm_version")
+
+
+def _score_fields(row):
+    return {**{key: row[key] for key in SCORE_FIELDS}, "k": None if row["ranking_source"] == "oof" else row["k"]}
+
+
 class CleanLabReviewStore:
     def __init__(self, path: str | Path | None = None):
         self.path = Path(path or cleanlab_database_path()).expanduser().resolve()
@@ -379,7 +386,13 @@ class CleanLabReviewStore:
                     ranking_source, 1
                 FROM reviews
             """)
-            connection.execute("PRAGMA user_version = 3")
+            for table in ("reviews", "review_history"):
+                existing = {col[1] for col in connection.execute(f"PRAGMA table_info({table})")}
+                for name in SCORE_FIELDS:
+                    if name not in existing:
+                        kind = "TEXT" if name == "algorithm_version" else "REAL"
+                        connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+            connection.execute("PRAGMA user_version = 4")
             connection.execute("COMMIT")
 
     def _open(self):
@@ -404,7 +417,7 @@ class CleanLabReviewStore:
             "snapshot_id", "record_id", "decision", "original_label", "suggested_label",
             "resolved_label", "model_id", "k", "updated_at", "revision",
             "ranking_source", "ranking_id",
-        )}
+        )} | _score_fields(row)
 
     def snapshot_state(self, snapshot_id: str, record_id: str | None = None) -> tuple[dict, dict]:
         """Read decisions and revision heads at the same SQLite snapshot, including withdrawals."""
@@ -463,7 +476,7 @@ class CleanLabReviewStore:
             "revision": int(row["revision"]), "action": row["action"],
             "decision": row["decision"], "original_label": row["original_label"],
             "suggested_label": row["suggested_label"], "resolved_label": row["resolved_label"],
-            "model_id": row["model_id"], "k": int(row["k"]),
+            "model_id": row["model_id"], **_score_fields(row),
             "updated_at": row["updated_at"], "ranking_source": row["ranking_source"],
             "batch_id": row["batch_id"], "ranking_id": row["ranking_id"], "restorable": bool(row["restorable"]),
         } for row in rows]
@@ -477,7 +490,7 @@ class CleanLabReviewStore:
                 SELECT h.record_id, h.revision AS record_revision, h.updated_at,
                        r.snapshot_id, r.decision, r.original_label, r.suggested_label,
                        r.resolved_label, r.model_id, r.k, r.updated_at AS review_updated_at,
-                       r.ranking_source, r.ranking_id
+                       r.ranking_source, r.ranking_id, r.label_quality, r.suggested_score, r.algorithm_version
                 FROM review_heads h
                 LEFT JOIN reviews r USING(snapshot_id, record_id)
                 WHERE h.snapshot_id = ?
@@ -490,7 +503,7 @@ class CleanLabReviewStore:
                 "snapshot_id": row["snapshot_id"], "record_id": row["record_id"],
                 "decision": row["decision"], "original_label": row["original_label"],
                 "suggested_label": row["suggested_label"], "resolved_label": row["resolved_label"],
-                "model_id": row["model_id"], "k": row["k"],
+                "model_id": row["model_id"], **_score_fields(row),
                 "updated_at": row["review_updated_at"], "revision": row["record_revision"],
                 "ranking_source": row["ranking_source"], "ranking_id": row["ranking_id"],
             }
@@ -573,6 +586,7 @@ class CleanLabReviewStore:
                     saved_k = int(target["k"])
                     ranking_source = target["ranking_source"]
                     ranking_id = target["ranking_id"]
+                scores = tuple(target[key] for key in SCORE_FIELDS) if target else (None, None, None)
                 if decision is None:
                     connection.execute(
                         "DELETE FROM reviews WHERE snapshot_id = ? AND record_id = ?",
@@ -582,16 +596,19 @@ class CleanLabReviewStore:
                 else:
                     connection.execute("""
                         INSERT INTO reviews(snapshot_id, record_id, decision, original_label, suggested_label,
-                            resolved_label, model_id, k, updated_at, revision, ranking_source, ranking_id)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            resolved_label, model_id, k, updated_at, revision, ranking_source, ranking_id,
+                            label_quality, suggested_score, algorithm_version)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(snapshot_id, record_id) DO UPDATE SET
                             decision=excluded.decision, original_label=excluded.original_label,
                             suggested_label=excluded.suggested_label, resolved_label=excluded.resolved_label,
                             model_id=excluded.model_id, k=excluded.k, updated_at=excluded.updated_at,
-                            revision=excluded.revision, ranking_source=excluded.ranking_source, ranking_id=excluded.ranking_id
+                            revision=excluded.revision, ranking_source=excluded.ranking_source, ranking_id=excluded.ranking_id,
+                            label_quality=excluded.label_quality, suggested_score=excluded.suggested_score,
+                            algorithm_version=excluded.algorithm_version
                     """, (
                         snapshot_id, record_id, decision, origin, suggested, resolved_label, saved_model,
-                        saved_k, updated_at, revision, ranking_source, ranking_id,
+                        saved_k, updated_at, revision, ranking_source, ranking_id, *scores,
                     ))
                     action = "restore"
                 connection.execute(
@@ -603,11 +620,11 @@ class CleanLabReviewStore:
                     INSERT INTO review_history(
                         snapshot_id, record_id, revision, action, decision, original_label,
                         suggested_label, resolved_label, model_id, k, updated_at, ranking_source, ranking_id,
-                        restorable
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                        label_quality, suggested_score, algorithm_version, restorable
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                 """, (
                     snapshot_id, record_id, revision, action, decision, origin, suggested,
-                    resolved_label, saved_model, saved_k, updated_at, ranking_source, ranking_id,
+                    resolved_label, saved_model, saved_k, updated_at, ranking_source, ranking_id, *scores,
                 ))
                 connection.execute(
                     "INSERT INTO operations VALUES (?, ?, ?, ?, ?)",
@@ -670,15 +687,17 @@ class CleanLabReviewStore:
                 committed_items = []
                 for item in items:
                     revision = int(item["expected_revision"]) + 1
+                    scores = tuple(item.get(key) for key in SCORE_FIELDS)
                     connection.execute("""
                         INSERT INTO reviews(
                             snapshot_id, record_id, decision, original_label, suggested_label,
-                            resolved_label, model_id, k, updated_at, revision, ranking_source, ranking_id
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            resolved_label, model_id, k, updated_at, revision, ranking_source, ranking_id,
+                            label_quality, suggested_score, algorithm_version
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, (
                         snapshot_id, item["record_id"], item["decision"], item["original_label"],
                         item["suggested_label"], item.get("resolved_label"), item["model_id"],
-                        int(item["k"]), now, revision, item["ranking_source"], item["ranking_id"],
+                        int(item["k"]), now, revision, item["ranking_source"], item["ranking_id"], *scores,
                     ))
                     connection.execute(
                         "INSERT INTO review_heads(snapshot_id, record_id, revision, updated_at) VALUES (?, ?, ?, ?) "
@@ -689,12 +708,12 @@ class CleanLabReviewStore:
                         INSERT INTO review_history(
                             snapshot_id, record_id, revision, action, decision, original_label,
                             suggested_label, resolved_label, model_id, k, updated_at,
-                            ranking_source, ranking_id, batch_id, restorable
-                        ) VALUES (?, ?, ?, 'batch_save', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                            ranking_source, ranking_id, batch_id, label_quality, suggested_score, algorithm_version, restorable
+                        ) VALUES (?, ?, ?, 'batch_save', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                     """, (
                         snapshot_id, item["record_id"], revision, item["decision"],
                         item["original_label"], item["suggested_label"], item.get("resolved_label"),
-                        item["model_id"], int(item["k"]), now, item["ranking_source"], item["ranking_id"], batch_id,
+                        item["model_id"], int(item["k"]), now, item["ranking_source"], item["ranking_id"], batch_id, *scores,
                     ))
                     row = connection.execute(
                         "SELECT * FROM reviews WHERE snapshot_id=? AND record_id=?",
@@ -752,7 +771,11 @@ class CleanLabReviewStore:
         ranking_source: str = "knn",
         ranking_id: str | None = None,
         batch_id: str | None = None,
+        label_quality: float | None = None,
+        suggested_score: float | None = None,
+        algorithm_version: str | None = None,
     ) -> dict:
+        scores = (label_quality, suggested_score, algorithm_version)
         payload = {
             "snapshot_id": snapshot_id,
             "record_id": record_id,
@@ -809,8 +832,8 @@ class CleanLabReviewStore:
                     INSERT INTO reviews (
                         snapshot_id, record_id, decision, original_label, suggested_label,
                         resolved_label, model_id, k, updated_at, revision
-                        , ranking_source, ranking_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        , ranking_source, ranking_id, label_quality, suggested_score, algorithm_version
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(snapshot_id, record_id) DO UPDATE SET
                         decision = excluded.decision,
                         original_label = excluded.original_label,
@@ -821,10 +844,13 @@ class CleanLabReviewStore:
                         updated_at = excluded.updated_at,
                         revision = excluded.revision,
                         ranking_source = excluded.ranking_source,
-                        ranking_id = excluded.ranking_id
+                        ranking_id = excluded.ranking_id,
+                        label_quality = excluded.label_quality,
+                        suggested_score = excluded.suggested_score,
+                        algorithm_version = excluded.algorithm_version
                 """, (
                     snapshot_id, record_id, decision, original_label, suggested_label,
-                    resolved_label, model_id, int(k), updated_at, revision, ranking_source, ranking_id,
+                    resolved_label, model_id, int(k), updated_at, revision, ranking_source, ranking_id, *scores,
                 ))
                 connection.execute(
                     "INSERT INTO review_heads(snapshot_id, record_id, revision, updated_at) VALUES (?, ?, ?, ?) "
@@ -835,11 +861,11 @@ class CleanLabReviewStore:
                     INSERT INTO review_history(
                         snapshot_id, record_id, revision, action, decision, original_label,
                         suggested_label, resolved_label, model_id, k, updated_at,
-                        ranking_source, ranking_id, batch_id, restorable
-                    ) VALUES (?, ?, ?, 'save', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                        ranking_source, ranking_id, batch_id, label_quality, suggested_score, algorithm_version, restorable
+                    ) VALUES (?, ?, ?, 'save', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                 """, (
                     snapshot_id, record_id, revision, decision, original_label, suggested_label,
-                    resolved_label, model_id, int(k), updated_at, ranking_source, ranking_id, batch_id,
+                    resolved_label, model_id, int(k), updated_at, ranking_source, ranking_id, batch_id, *scores,
                 ))
                 connection.execute(
                     "INSERT INTO operations VALUES (?, ?, ?, ?, ?)",

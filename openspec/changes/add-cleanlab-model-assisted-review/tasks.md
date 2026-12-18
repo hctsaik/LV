@@ -2,15 +2,15 @@
 
 依 [交接指引](../../cleanlab-handoff.md) 讀完本變更的 [提案](proposal.md)、[需求](specs/cleanlab-model-assisted-review/spec.md) 與 [設計](design.md)。從 LV 根目錄執行，下方兩個 `test_cleanlab_model_assisted*` 檔案及 `scripts/cleanlab_model_assisted.py` 均待新增。每項先寫對應測試，再實作並執行。每個測試函式名稱使用小寫案例前綴，例如 `test_m02_group_isolation`，確保下方 `-k` 選到案例。勾選時在該行附上命令、結果及證據位置。
 
-- [ ] 1.1 先跑命令 R 記錄既有行為。核對共用的快照、排名版本、證據、批次、復原與匯出介面。若前階段尚未交付，列出受影響項目。可先完成不依賴介面的純函式。
-- [ ] 1.2 新增純函式、測試資料及 `tests/test_cleanlab_model_assisted.py`。先做資料資格、分割隔離和分組。以命令 U 加 `-k 'm02 or m03'` 驗證合格集合及錯誤原因。
-- [ ] 1.3 實作三折訓練、機率映射、候選排序和版本摘要。以 U 加 `-k 'm02 or m04'` 驗證真實分類器、折外覆蓋和固定分數邊界。
+- [x] 1.1 先跑命令 R 記錄既有行為。核對共用的快照、排名版本、證據、批次、復原與匯出介面。若前階段尚未交付，列出受影響項目。可先完成不依賴介面的純函式。 2026-12-19，R 9 passed，基線 `d5b8bdf`。已核對 `review_identity`、`cleanlab_current_candidates`、`cleanlab_evidence`、`cleanlab_batch_plan`、`CleanLabReviewStore.restore` 和 `cleanlab_export.build_plan`。目前 API 限 knn，歷史已存來源與版本，尚需新增分數。
+- [x] 1.2 新增純函式、測試資料及 `tests/test_cleanlab_model_assisted.py`。先做資料資格、分割隔離和分組。以命令 U 加 `-k 'm02 or m03'` 驗證合格集合及錯誤原因。 `U -k 'm02 or m03'` 初測缺模組，新增後 16 passed。F1 27 筆中排除 3 筆保留集及 1 筆重複，F2 26 框、12 組。詳見 `test_m02_training_scope_and_folds`、`test_m02_unsplit_requires_confirmation` 與 `test_m03_invalid_input`。
+- [x] 1.3 實作三折訓練、機率映射、候選排序和版本摘要。以 U 加 `-k 'm02 or m04'` 驗證真實分類器、折外覆蓋和固定分數邊界。 `U -k 'm02 or m04'` 初測缺少 train/rank_predictions，新增後 6 passed。`test_m02_m04_real_fits_and_permutation` 檢查兩組真實三折 fit、預測分數及重排後一致性。`test_m04_fixed_probabilities_ties_boundary_and_reverse_columns` 是 F3 模擬機率測試，符合 32 筆、同分排序、反轉類別欄與門檻。
 
 ## 2. 本機工作、排名與人工決定
 
-- [ ] 2.1 在 `scripts/react_web_shell.py` 增加建立、查詢和取消工作，沿用工作互斥機制、來源校驗及錯誤格式。以 U 加 `-k 'm01 or m05'` 驗證成功、取消、失敗與重試。
-- [ ] 2.2 讓分頁、篩選、統計、證據、單筆和批次共用排名版本驗證，保留原 kNN API。以 U 加 `-k 'm04 or m06'` 驗證跨頁、模式獨立與舊寫入拒絕。
-- [ ] 2.3 遷移 SQLite 現行決定和歷史，延伸復原及第三階段匯出。以 U 加 `-k m07` 驗證舊資料、並行寫入、重送、跨模式和完整快照報表，接著執行完整 U、R。
+- [x] 2.1 在 `scripts/react_web_shell.py` 增加建立、查詢和取消工作，沿用工作互斥機制、來源校驗及錯誤格式。以 U 加 `-k 'm01 or m05'` 驗證成功、取消、失敗與重試。 `U -k 'm01 or m05'` 初測 405，新增本機工作後 9 passed。`test_m01_job_explicit_local_and_read_only` 及 `test_m05_*` 驗證 202、0→3 折、互斥、取消、錯誤與重試，舊排名未變且 SQLite 無決定。
+- [x] 2.2 讓分頁、篩選、統計、證據、單筆和批次共用排名版本驗證，保留原 kNN API。以 U 加 `-k 'm04 or m06'` 驗證跨頁、模式獨立與舊寫入拒絕。 `U -k 'm04 or m06'` 初次 10 failed、4 passed，新增獨立 OOF 排名後 14 passed。`test_m04_simulated_cross_page_independent_of_empty_knn` 以模擬機率在空近鄰排名上取得 32 個候選和第 31 筆證據。`test_m06_*` 驗證訓練中換圖及七種過期請求拒絕。
+- [x] 2.3 遷移 SQLite 現行決定和歷史，延伸復原及第三階段匯出。以 U 加 `-k m07` 驗證舊資料、並行寫入、重送、跨模式和完整快照報表，接著執行完整 U、R。 `U -k m07` 首次 5 failed、2 passed，完成 SQLite v4、分數與報表 schema 2 後 7 passed。`test_m07_*` 涵蓋遷移、兩模式競爭、重送、過期批次、復原及 CSV/JSON/ZIP。完整 U、R、工作區與匯出合跑 148 passed。
 
 ## 3. 介面與驗收
 

@@ -63,6 +63,7 @@ from curation_store import CurationStore, CurationStoreError, curation_item_id
 from react_visualize_setup import VisualizeSetup, VisualizeSetupStore
 from fp_case_store import FalsePositiveCaseStore, public_case, utc_now as fp_case_utc_now
 from cleanlab_export_api import register_exports
+from cleanlab_model_jobs import register_model_jobs, verify_ranking, stale_source
 from cleanlab_review_store import (
     CleanLabReviewStore,
     CleanLabStoreConflict,
@@ -279,7 +280,7 @@ class CleanLabReviewSaveRequest(BaseModel, extra="forbid"):
     decision: Literal["accept_suggestion", "keep_original", "relabel", "defer", "exclude"]
     suggested_label: str = Field(min_length=1, max_length=256)
     label: str | None = Field(default=None, max_length=256)
-    ranking_source: Literal["knn"] = "knn"
+    ranking_source: Literal["knn", "oof"] = "knn"
     ranking_id: str | None = Field(default=None, min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
 
 
@@ -299,7 +300,7 @@ class CleanLabBatchItemRequest(BaseModel, extra="forbid"):
 class CleanLabBatchPreviewRequest(BaseModel, extra="forbid"):
     snapshot_id: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
     model_id: str = Field(min_length=1, max_length=128)
-    ranking_source: Literal["knn"] = "knn"
+    ranking_source: Literal["knn", "oof"] = "knn"
     ranking_id: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
     decision: Literal["accept_suggestion", "keep_original", "relabel", "defer", "exclude"]
     label: str | None = Field(default=None, max_length=256)
@@ -1601,6 +1602,7 @@ def create_app(
             list(app.state.jobs.values())
             + list(app.state.object_policy_jobs.values())
             + list(app.state.class_similarity_jobs.values())
+            + list(app.state.cleanlab_model_jobs.values())
             + list(app.state.comparison_jobs.values())
             + list(app.state.coverage_jobs.values())
             + list(app.state.groupdiff_jobs.values())
@@ -4284,6 +4286,8 @@ def create_app(
                 app.state.ranking_scores.clear()
                 app.state.label_quality_results.clear()
                 app.state.label_quality_full_candidates.clear()
+                app.state.cleanlab_model_rankings.clear()
+                app.state.cleanlab_model_jobs.clear()
                 app.state.visualize_health_radii.clear()
                 app.state.block_cache.clear()
                 app.state.diagnostic_heads.clear()
@@ -8951,8 +8955,27 @@ def create_app(
             return store
 
     register_exports(app, cleanlab_review_store, _resolve_nativeapp_folder_list)
+    register_model_jobs(app, has_active_job)
 
-    def cleanlab_current_candidates(run_id: str, model_id: str):
+    def cleanlab_current_candidates(run_id: str, model_id: str, source: str, version: str | None):
+        if source == "oof":
+            with app.state.lock:
+                ranking = verify_ranking(app.state, run_id, model_id, version)
+                run_snapshot = copy.deepcopy(app.state.runs[run_id])
+            identity = review_identity(run_snapshot)
+            if not identity or identity["snapshot_id"] != ranking["snapshot_id"]:
+                raise stale_source()
+            identity["ranking_id"] = version
+            identity["algorithm_version"] = ranking["algorithm_version"]
+            records = run_snapshot["records"]
+            quality = {"classes": sorted({row["label"] for row in records}), "k": 0}
+            candidates = []
+            for item in ranking["candidates"]:
+                record = records[item["index"]]
+                candidates.append({**item, "filename": record["filename"], "obj_index": record.get("obj_index"),
+                                   "bbox": record.get("bbox"), "split": record["split"]})
+            return quality, run_snapshot, candidates, identity
+
         try:
             # review_identity checks images and annotations together before any
             # CleanLab result is returned. Keep the public summary checks separate.
@@ -9038,10 +9061,11 @@ def create_app(
         q: str | None = Query(default=None, max_length=256),
         after_rank: int | None = Query(default=None, ge=0),
         anchor_rank: int | None = Query(default=None, ge=1),
-        ranking_source: Literal["knn"] = "knn",
+        ranking_source: Literal["knn", "oof"] = "knn",
         ranking_id: str | None = Query(default=None, min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$"),
     ) -> dict:
-        quality, run_snapshot, full_candidates, identity = cleanlab_current_candidates(run_id, model_id)
+        quality, run_snapshot, full_candidates, identity = cleanlab_current_candidates(
+            run_id, model_id, ranking_source, ranking_id)
         store = cleanlab_review_store()
         try:
             saved, revisions = store.snapshot_state(identity["snapshot_id"])
@@ -9092,7 +9116,7 @@ def create_app(
                 "review": review,
                 "rank": rank,
                 "record_revision": revisions.get(record_id, 0),
-                "consensus": consensus,
+                **({"consensus": consensus} if ranking_source == "knn" else {}),
             })
         ranking_total = len(indexed_candidates)
         filtered = [item for item in indexed_candidates if (
@@ -9136,9 +9160,10 @@ def create_app(
         model_id: str = Query(min_length=1, max_length=128),
         snapshot_id: str = Query(min_length=64, max_length=64),
         ranking_id: str = Query(min_length=64, max_length=64),
-        ranking_source: Literal["knn"] = "knn",
+        ranking_source: Literal["knn", "oof"] = "knn",
     ) -> dict:
-        quality, run_snapshot, full_candidates, identity = cleanlab_current_candidates(run_id, model_id)
+        quality, run_snapshot, full_candidates, identity = cleanlab_current_candidates(
+            run_id, model_id, ranking_source, ranking_id)
         if snapshot_id != identity["snapshot_id"]:
             raise HTTPException(status_code=409, detail={"code": "CLEANLAB_STALE_SOURCE", "message": "The source snapshot changed."})
         if identity["ranking_id"] != ranking_id:
@@ -9155,7 +9180,13 @@ def create_app(
         norms = np.linalg.norm(features, axis=1, keepdims=True)
         normalized = np.divide(features, np.maximum(norms, 1e-12), out=np.zeros_like(features), where=np.isfinite(norms))
         similarities = normalized @ normalized[index]
-        neighbors = [int(value) for value in candidate.get("_neighbor_indices", [])]
+        if ranking_source == "oof":
+            # The model may flag a record with no kNN mismatch. Retrieve its own
+            # nearest examples without using the kNN candidate list as a filter.
+            similarities[index] = -np.inf
+            neighbors = np.argsort(-similarities)[:min(10, len(features) - 1)].tolist()
+        else:
+            neighbors = [int(value) for value in candidate.get("_neighbor_indices", [])]
         neighbor_set = set(neighbors)
         record_ids = identity["record_ids"]
         index_record_ids = {value: key for key, value in record_ids.items()}
@@ -9225,7 +9256,8 @@ def create_app(
     ) -> dict:
         if not re.fullmatch(r"[0-9a-f]{64}", record_id):
             raise HTTPException(status_code=404, detail="CleanLab candidate not found")
-        quality, run_snapshot, full_candidates, identity = cleanlab_current_candidates(run_id, request.model_id)
+        quality, run_snapshot, full_candidates, identity = cleanlab_current_candidates(
+            run_id, request.model_id, request.ranking_source, request.ranking_id)
         if request.snapshot_id != identity["snapshot_id"]:
             raise HTTPException(status_code=409, detail={
                 "code": "CLEANLAB_STALE_SNAPSHOT",
@@ -9262,7 +9294,7 @@ def create_app(
                 if str(run_snapshot["records"][int(voter)].get("label") or "") == label
             ) for label in votes}
             max_votes = max(vote_counts.values(), default=0)
-            if sum(1 for value in vote_counts.values() if value == max_votes) > 1:
+            if request.ranking_source == "knn" and sum(1 for value in vote_counts.values() if value == max_votes) > 1:
                 raise HTTPException(status_code=422, detail="A tied neighbor vote cannot be accepted directly.")
             resolved_label = str(candidate["suggested"])
         elif request.decision == "keep_original":
@@ -9301,6 +9333,8 @@ def create_app(
                     "request_id": uuid.uuid4().hex,
                 })
             try:
+                if request.ranking_source == "oof":
+                    verify_ranking(app.state, run_id, request.model_id, request.ranking_id, writing=True)
                 saved = cleanlab_review_store().save(
                     snapshot_id=request.snapshot_id,
                     record_id=record_id,
@@ -9314,6 +9348,9 @@ def create_app(
                     k=int(quality["k"]),
                     ranking_source=request.ranking_source,
                     ranking_id=request.ranking_id,
+                    label_quality=candidate.get("label_quality"),
+                    suggested_score=candidate.get("suggested_score"),
+                    algorithm_version=identity.get("algorithm_version"),
                 )
             except CleanLabStoreConflict as exc:
                 raise HTTPException(status_code=409, detail={
@@ -9422,9 +9459,10 @@ def create_app(
         return {"review": review, "record_revision": revision}
 
     def cleanlab_batch_plan(run_id: str, request: CleanLabBatchPreviewRequest) -> tuple[dict, list[dict]]:
-        if request.ranking_source != "knn":
-            raise HTTPException(status_code=422, detail="The selected ranking source is not available yet.")
-        quality, run_snapshot, full_candidates, identity = cleanlab_current_candidates(run_id, request.model_id)
+        if request.ranking_source == "oof" and request.decision == "accept_suggestion":
+            raise HTTPException(status_code=422, detail="Accept model suggestions one at a time.")
+        quality, run_snapshot, full_candidates, identity = cleanlab_current_candidates(
+            run_id, request.model_id, request.ranking_source, request.ranking_id)
         if request.snapshot_id != identity["snapshot_id"]:
             raise HTTPException(status_code=409, detail={"code": "CLEANLAB_STALE_SOURCE", "message": "The source snapshot changed."})
         if identity["ranking_id"] != request.ranking_id:
@@ -9498,6 +9536,9 @@ def create_app(
                     "model_id": request.model_id, "k": int(quality["k"]),
                     "ranking_source": request.ranking_source,
                     "ranking_id": identity["ranking_id"],
+                    "label_quality": candidate.get("label_quality"),
+                    "suggested_score": candidate.get("suggested_score"),
+                    "algorithm_version": identity.get("algorithm_version"),
                 })
         body = request.model_dump(mode="json", exclude_none=True)
         canonical = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -9527,6 +9568,8 @@ def create_app(
 
     @app.post("/api/v1/runs/{run_id}/cleanlab/batch/commit")
     def commit_cleanlab_batch(run_id: str, request: CleanLabBatchCommitRequest) -> dict:
+        if request.ranking_source == "oof" and request.decision == "accept_suggestion":
+            raise HTTPException(status_code=422, detail="Accept model suggestions one at a time.")
         with app.state.lock:
             preview = app.state.cleanlab_batch_previews.get(request.preview_id)
         if preview is None or preview["run_id"] != run_id:
@@ -9543,7 +9586,8 @@ def create_app(
         except (sqlite3.Error, OSError) as exc:
             raise HTTPException(status_code=500, detail={"code": "CLEANLAB_STORE_UNAVAILABLE", "message": "The local review store could not be read."}) from exc
         if replay is not None:
-            _, _, _, identity = cleanlab_current_candidates(run_id, request.model_id)
+            _, _, _, identity = cleanlab_current_candidates(
+                run_id, request.model_id, request.ranking_source, request.ranking_id)
             if identity["snapshot_id"] != request.snapshot_id:
                 raise HTTPException(status_code=409, detail={"code": "CLEANLAB_STALE_SOURCE", "message": "The source snapshot changed."})
             if identity["ranking_id"] != request.ranking_id:
@@ -9561,6 +9605,8 @@ def create_app(
                 verified = review_identity(current) if current and app.state.current_run_id == run_id else None
                 if not verified or verified["snapshot_id"] != request.snapshot_id:
                     raise HTTPException(status_code=409, detail="The source snapshot changed before saving.")
+                if request.ranking_source == "oof":
+                    verify_ranking(app.state, run_id, request.model_id, request.ranking_id, writing=True)
                 result = cleanlab_review_store().save_batch(
                     snapshot_id=request.snapshot_id, batch_id=batch_id, operation_id=request.operation_id,
                     request_hash=preview["plan"]["request_hash"], items=commit_items,
@@ -10848,7 +10894,8 @@ def create_app(
                 public_records[index]["label"] = change["new_label"]
             if changes_by_index:
                 run["_cleanlab_label_version"] = int(run.get("_cleanlab_label_version", 0)) + 1
-                for cache in (app.state.label_quality_results, app.state.label_quality_full_candidates):
+                for cache in (app.state.label_quality_results, app.state.label_quality_full_candidates,
+                              app.state.cleanlab_model_rankings):
                     for cache_key in [key for key in cache if key[0] == request.run_id]:
                         cache.pop(cache_key, None)
             for point in run.get("points", []):
