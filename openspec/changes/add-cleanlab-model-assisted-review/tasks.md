@@ -16,8 +16,8 @@
 
 - [x] 3.1 在 `web/src/api.ts`、`LabelQualityWorkspace.tsx`、`CleanLabWorkspace.tsx` 接上模式、確認、進度、取消、查詢錯誤及重試。新增 `tests/e2e/test_cleanlab_model_assisted_e2e.py`，執行 B 後執行 E 加 `-k m08`。 `B && E -k m08` 初測缺模式選項 4 failed。接上工作狀態後 4 passed、0 skipped。`test_m08_*` 實跑 F1，驗證未分割確認、空近鄰與空評分、取消、查詢重試、連點和舊回應。
 - [x] 3.2 接上分數、原圖、框、近鄰、歷史、批次限制、匯出及切換草稿提示。執行 B 後執行完整 E，確認 M8、M9 皆有通過案例。英文與繁中各至少跑一次核心操作。 `B && E` 通過，8 passed、0 skipped。M9 初測 3 failed，補分數、批次限制與跨模式確認後中英文 F2 皆通過。三類固定影像特徵加實際三折分類器重現近鄰 B、模型 C，復原後 v3 匯出 B。收合後仍輪詢的失敗亦已修正並重測。
-- [ ] 3.3 依 M10 在已載入這一版程式的 NativeApp 操作。紀錄外殼與 LV 版本、影像／物件數、可評分數、候選數、儲存結果、重啟結果和來源雜湊。無可用環境、授權失敗、無法完成任一必要步驟均保留未勾。
-- [ ] 3.4 執行 S、U、R、B、E、L 並重跑前兩階段擴充與第三階段的整合驗收。依案例 M1–M10 回報通過、失敗或未驗證，將略過與逾時分列。原始資料、訓練權重或本機資料庫不得加入 git。
+- [x] 3.3 依 M10 在已載入這一版程式的 NativeApp 操作。紀錄外殼與 LV 版本、影像／物件數、可評分數、候選數、儲存結果、重啟結果和來源雜湊。無可用環境、授權失敗、無法完成任一必要步驟均保留未勾。 M10 通過。macOS 上以 NativeApp Desktop 0.1.0 開發主機、LV `40b8d6a6` 完成 F1 整圖 24、F2 物件 26 的三折評分，兩者各 2 候選。F2 物件 2 接受 B，切回近鄰、重啟、重訓均保留。見下方實機紀錄。
+- [x] 3.4 執行 S、U、R、B、E、L 並重跑前兩階段擴充與第三階段的整合驗收。依案例 M1–M10 回報通過、失敗或未驗證，將略過與逾時分列。原始資料、訓練權重或本機資料庫不得加入 git。 S、U、R、B、E、L、回讀、工作區、匯出及全專案 strict 均通過。完整回歸 185 passed、0 failed、0 skipped、0 逾時，回讀另有 7 deselected。R5 首輪失敗與修正後證據見下方。
 
 ## 最小資料與可判定結果
 
@@ -53,3 +53,46 @@
 | L | `python -m pytest -q -rs -m e2e tests/e2e/test_react_label_quality_e2e.py` |
 
 只跑 S 能確認規格格式。每組測試需檢查通過數、略過原因與實際案例，選到 0 項不算通過。實作完成後在本檔末尾按「案例｜狀態｜命令或操作｜實測結果與證據」記錄。
+
+## 2026-12-19 開發與驗收紀錄
+
+從 `d5b8bdf` 接手。核心和工作 API 見 `58f80cd`，React 與瀏覽器驗收見 `40b8d6a`。U 在 `tests/test_cleanlab_model_assisted.py`，E 在 `tests/e2e/test_cleanlab_model_assisted_e2e.py`，共用測資與雜湊在 `tests/e2e/cleanlab_model_fixtures.py`。每個測試使用隔離資料與快取。
+
+| 案例 | 狀態 | 命令或操作、實測結果與證據 |
+| --- | --- | --- |
+| M1 | 通過 | U 的 `test_m01_*`、R、E 的 `test_m08_*`。預設未呼叫 fit，空近鄰仍能啟動，POST 202，三次 fit，前後近鄰結果相同，無對外連線或自動決定。 |
+| M2 | 通過 | U 的 `test_m02_*`。F1 27 筆，排除 3 筆保留資料及 1 筆相同內容，23 筆評分。未知分割須確認後評分 24 筆。F2 26 框、12 組。核對訓練與留出索引，無組別交集，每筆合格資料只評一次。 |
+| M3 | 通過 | U 的 `test_m03_*`。13 種無效輸入及 API 前置檢查。單一原圖兩框回 422 NEED_GROUPS，無效特徵回 422 INVALID_FEATURES，無工作或排名。 |
+| M4 | 通過 | U 的 `test_m04_*` 及 `test_m02_m04_*`。F1/F2 使用真實三折分類器，核對原類別分數、重排與版本。F3 模擬輸出驗證同分、門檻、反轉類別欄及第 30／31 筆。空近鄰仍得到獨立的 32 筆模擬排名。 |
+| M5 | 通過 | U 的 `test_m05_*` 及 E 的 `test_m08_*`。互斥 409、取消、fit 不收斂警告、無效機率、工作失敗都未發布部分結果。查詢失敗重查原工作，重訓才新增工作。 |
+| M6 | 通過 | U 的 `test_m06_*`。訓練期間更換影像，完成後換 TXT、類別表、回讀標籤、run、模型、特徵或版本，驗證讀頁、證據、單筆、批次均受阻且版本不變。 |
+| M7 | 通過 | U 的 `test_m07_*`。舊資料庫遷移、跨模式搶寫、冪等、批次拒絕、歷史復原、CSV／JSON／YOLO ZIP 均核對當時證據和人工決定。 |
+| M8 | 通過 | E 的 5 個 `test_m08_*` 案例。實測 F1、未分割、零候選、取消、重試、防連點、晚到回應和收合後接續。首次收合仍掛載進度元件，修正後重跑通過。 |
+| M9 | 通過 | E 的 3 個 `test_m09_*` 案例。中英文 F2 目標框、獨立分數及近鄰票數、單筆接受、跨模式不預選。另以紅、藍、青三類固定特徵實際訓練，同一筆近鄰 10/10 建議 B、模型建議 C。鍵盤保留與捨棄草稿，接受 C 後 JSON 顯示 v2，復原 B 後為 v3、knn、模型分數空白。 |
+| M10 | 通過 | 以下實機紀錄。使用真實本機 DINOv2 及三折分類器，未使用模擬向量。 |
+
+### M10 實機紀錄
+
+- macOS arm64，NativeApp Desktop 0.1.0 開發主機（`28b8d44f`）、VisualLatent 0.2.0-dev，隔離 Store 與 profile。畫面版本 `261219_0441 · 40b8d6a6*`，兩次 health 的 release commit 前綴均為 `40b8d6a6`。使用主視窗 VisualLatent 分頁，三次 macOS 資料夾選擇器都取得 `grant-response 200 has_grant=true`。
+- 以 `fixture_images` 和 `fixture_objects` 產生 F1、F2。F1 只授權 train，選 Image Classifier，F2 選根目錄、Object Detector 物件級。特徵模型均為 `dinov2_vits14`，顯示投影為監督式 UMAP。從標錯偵測進入疑似標錯、本機模型輔助、開始訓練、檢視模型候選。
+- F1 完成 3/3 折，24 張、24 筆評分、排除 0、2 候選。item-12.png B→A 及 item-00.png A→B 均顯示原標籤品質 0.41、建議分數 0.59。
+- F2 的 13 張圖依位元組 SHA-256 計 12 組。26 個物件完成 3/3 折，26 筆評分、排除 0、2 候選。pair-00.png 的物件 2 A→B 及物件 1 B→A 均顯示 0.39、0.61。放大原圖 320×160，僅右側藍白橫條出現一個框。接受物件 2 的 B，切回近鄰確認 1 已定案、1 未覆核，近鄰 B 100% 與當時模型分數分列，未預選接受。
+- 已儲存後退出隔離主機，確認舊連接埠關閉。用同一 Store 再啟動，worker 識別前綴從 `98c72d35` 變成 `46ea880a`。重新授權 F2 並分析，畫面提示需重新訓練。重訓後仍為 26 筆、2 候選，先開未覆核物件 1。再開物件 2，顯示本機模型輔助、接受 B、0.39／0.61。唯讀查詢 SQLite，重啟前後都只有一筆 `oof / accept_suggestion / A → B / revision 1 / grouped-logistic-v1`，分數 0.3862297953 和 0.6137702047。
+- 比對授權前、儲存後、重啟後的相對路徑及逐檔 SHA-256，F1 27 檔、F2 27 檔全部相同。將各自的 `hashes(root)` 以 Python `json.dumps(..., sort_keys=True)` 編碼成 UTF-8 後取 SHA-256，前綴分別為 `eae9150f6db8` 與 `baeaa0d10678`。實機使用隔離開發版，未覆蓋安裝版。實機建置後僅調換標題列兩個按鈕的順序，該順序由瀏覽器回歸驗證。
+
+### 完整回歸與交付
+
+本輪第一次跑 L 有 1 failed、5 passed。R5 鍵盤反向 Tab 會停在新增的模式切換按鈕，原本的返回動作因此離開近鄰清單。把模式切換移到返回之前，保留覆核紀錄在最前、返回在最後。重新 B 後 L 加 `-k cleanlab_r5` 為 1 passed、5 deselected，再跑 L、E 與前兩組瀏覽器回歸。未修改舊測試。以下以各組最後一次完整結果計算，單項重試不重複計數。
+
+| 命令 | 通過 | 失敗 | 略過 | 逾時 |
+| --- | ---: | ---: | ---: | ---: |
+| U | 47 | 0 | 0 | 0 |
+| R | 9 | 0 | 0 | 0 |
+| `python -m pytest -q -rs tests/test_react_curation_handoff.py -k readback` | 7 | 0 | 0 | 0 |
+| `python -m pytest -q -rs tests/test_cleanlab_workspace.py tests/test_cleanlab_export.py` | 93 | 0 | 0 | 0 |
+| E | 8 | 0 | 0 | 0 |
+| L（含固定 DINOv2 的 Streamlit／React 一致性） | 6 | 0 | 0 | 0 |
+| `python -m pytest -q -rs --tb=short -m e2e tests/e2e/test_cleanlab_workspace_e2e.py tests/e2e/test_cleanlab_export_e2e.py` | 15 | 0 | 0 | 0 |
+| 合計 | 185 | 0 | 0 | 0 |
+
+回讀命令另有 7 個非 readback 案例未選入。瀏覽器命令使用 `--tb=short`。B 通過，有既有 chunk 大小警告。S 通過，`npm exec --yes -- @fission-ai/openspec@2.4.1 validate --all --strict --no-interactive` 4 passed、0 failed，`git diff --check` 通過。M1–M10 無未驗證項目。限上述實機範圍，未另外驗證舊安裝包。

@@ -559,11 +559,11 @@ export default function CleanLabWorkspace({
             {t("Review history", "覆核紀錄")}
           </button>
           <CleanLabExportPanel runId={runId} draft={draftDirty} disabled={saving || batchBusy} />
-          <button type="button" className="secondary-action" onClick={() => requestNavigation("list")} disabled={saving || batchBusy}>
-            {t("Return to suspected labels", "返回疑似標錯清單")}
-          </button>
           <button type="button" className="secondary-action" onClick={() => requestNavigation("mode")} disabled={saving || batchBusy}>
             {modelRankingId ? t("Neighbors", "近鄰") : t("Local model assistance", "本機模型輔助")}
+          </button>
+          <button type="button" className="secondary-action" onClick={() => requestNavigation("list")} disabled={saving || batchBusy}>
+            {t("Return to suspected labels", "返回疑似標錯清單")}
           </button>
         </div>
       </header>
