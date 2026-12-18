@@ -1,6 +1,6 @@
 ## Context
 
-目前 `web/src/LabelQualityWorkspace.tsx` 透過 `api.createLabelQualityResult` 以 `k=10` 呼叫 `POST /api/v1/runs/{run_id}/label-quality`，顯示混淆矩陣及前 30 筆候選。候選依 `suggested_frac` 由高到低排列。API 的快取目前以 run、模型及 k 為鍵，命中時會在檢核來源前回傳。CleanLab 需共用候選計算與排序，並在快取路徑補上來源驗證。
+`web/src/LabelQualityWorkspace.tsx` 透過 `api.createLabelQualityResult` 以 `k=10` 呼叫 `POST /api/v1/runs/{run_id}/label-quality`，顯示混淆矩陣及前 30 筆候選。候選依 `suggested_frac` 由高到低排列。初版已修正原圖變動後同一 run、模型及 k 的快取驗證，收尾時仍須涵蓋同 run 的記憶體內標註回讀。
 
 - 入口由 `web/src/App.tsx` 及 `web/src/LabelQualityWorkspace.tsx` 接線。原有「在資料探索檢視」和「將候選加入資料探索」仍可使用。
 - 用 `scripts/object_eval.py::neighbor_confusion` 取得既有類別統計與建議。使用 `scripts/react_visualize.py` 的 run 資料、影像身分及後端實際解析的標註來源。
@@ -35,6 +35,13 @@
 3. 來源快照用同批輸入的穩定紀錄身分排序後計算，納入實際標註來源雜湊及有效類別對照。擷取 run 原始來源影像與標註載入時的身分，使用 Visualize 實際解析的標註來源。以資料夾名稱決定類別時也納入解析後的類別。物件來源包括共用的標註檔，同一依賴只讀取一次。當目前類別因既有標註回讀而改變，快照也須更新。碰到無法驗證、缺漏或不唯一的身分則停用該快照的決定讀寫。使用者須重新分析才能在不同來源快照開始覆核。
 4. 持久決定以 `(snapshot_id, record_id)` 定位，與 run ID、當前索引和模型排序分離。同源重跑時以紀錄身分恢復決定。若建議類別因模型切換變了，畫面分別顯示新建議與先前儲存的決定、採用類別及當時建議。新的接受動作取自當時畫面所見的建議。
 5. 讀取清單與保存必須檢核目前 run、來源快照及所需檔案。快取提供運算結果；來源驗證仍須執行。寫入時再校驗請求中的目前候選、所見建議及快照，並在 commit 前確認使用中的 run 與來源未變。讀取原圖若晚於清單驗證，再由保存驗證擋掉已變動的來源。
+
+### 第一階段收尾的實作邊界
+
+1. **公開回應。** `scripts/react_visualize.py` 建立的 `_cleanlab_record_dependencies` 和 `_cleanlab_source_dependencies` 含絕對路徑。在 `scripts/react_web_shell.py::get_run` 序列化公開欄位時排除 `image_paths` 和內部欄位（含後續新增的私有版本號）。保留 worker 內的完整 run 供 `review_identity` 驗證，避免直接從 run 刪資料。
+2. **回讀一致性。** 在 `apply_labeling_readback` 實際更改類別的同一個鎖區間內，更新 run 的私有標籤版本並使 `label_quality_results`、`label_quality_full_candidates` 中該 run 所有模型及 k 失效。`create_label_quality_result` 在鎖內一併複製標籤與版本，鎖外計算，回傳快取或發佈兩份結果前比對 run 與版本。`cleanlab_current_candidates` 取得排名、快照資料時再核對版本。過時的計算回 409 或用新版本重算，避免舊頁面回應覆蓋新資料。維持對檔案內容與寫入版本的原有檢核。
+3. **跨模型。** `CleanLabWorkspace.tsx` 分開保存伺服器的決定及此次可編輯的初值。若舊決定是接受不同的建議，初值留空，原決定仍可讀。以該初值判斷草稿是否變更，確保重新選取「接受建議」也能儲存。送出當前模型、當前建議、原 revision 與新 operation ID。未變更時停用一般儲存，保留失敗重試。
+4. **導覽。** 在 `LabelQualityWorkspace.tsx` 保存入口類型與候選識別，待清單重新掛載後再定位按鈕。經兩個工作區元件把草稿與儲存狀態傳給 `App.tsx`。在 `navigateTo`、`selectActiveModel` 和取代分析的送出動作改變狀態前共用離開檢查。「繼續覆核」清除待執行動作，「捨棄變更」只執行原動作一次。內嵌與獨立入口都要處理，純收合且不卸載元件時可直接保留草稿。
 
 ### 本機 API 與儲存契約
 

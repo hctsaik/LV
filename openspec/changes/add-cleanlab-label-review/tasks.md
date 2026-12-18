@@ -1,3 +1,7 @@
+# 第一階段 · CleanLab 標籤覆核
+
+先讀[交接指引](../../cleanlab-handoff.md)、[提案](proposal.md)、[需求](specs/cleanlab-label-review/spec.md)和[設計](design.md)。第 1–4 節保留前次驗收紀錄，勾選僅代表所列操作的結果。4.2 的兩個固定向量案例未覆蓋瀏覽器跨頁、完整鍵盤流程或真實模型。先核對 4.3 的環境，再逐項執行第 5 節。外部環境受阻時，保留未勾和錯誤證據，繼續其他獨立項目。
+
 ## 1. 候選與來源身分
 
 - [x] 1.1 讀取既有標註品質端點、原圖路由及前端接線。基線命令 `python -m pytest -q tests/test_react_label_quality.py`：1 passed、1 failed；失敗是原圖變更後同 `k` 快取回傳 200（預期 409）。修正後與儲存測試合跑：7 passed。
@@ -20,9 +24,44 @@
 ## 4. 驗證
 
 - [x] 4.1 API 驗收案例通過：`python -m pytest -q tests/test_react_label_quality.py tests/test_cleanlab_review_store.py`，7 passed。
-- [x] 4.2 Playwright React 案例通過：固定向量、實際 YOLO 標註與物件框流程在完整命令下 2 passed；真實 DINOv2 parity 測試因缺少模型權重略過。Playwright 使用 Annotation workspace 已安裝的套件路徑。
+- [x] 4.2 Playwright 歷史基線。固定向量搭配分類圖及實際 YOLO 格式標註的 2 個流程通過。完整命令另有 1 項真實 DINOv2 parity 因缺少權重略過，交由 5.6 驗收。Playwright 曾使用 Annotation workspace 已安裝的套件路徑。
 - [ ] 4.3 NativeApp 部分實際操作驗收：已匯入並啟動 VisualLatent 0.2.3；視窗顯示 build `261213_1006`、來源 commit `7251eac8`。附圖中的 NativeApp 外殼 build `261212_2138` 曾回報 `WORKER_START_FAILED`／`Connection refused`；本次先停止再從管理中心重開 VisualLatent，管理中心回報「已開啟 VisualLatent」，`/running` 列出一個 0.2.3 instance，重啟後 `/api/v1/health` 回 200（release commit `6ee603a`）。這證明本次啟動與重啟成功，但附圖中的歷史錯誤根因尚未查明。NativeApp 內 8 張影像範例完成分析，CleanLab 顯示 8 筆候選，已查看原圖並成功保存四種決定各一筆。物件級 YOLO NativeApp 驗收仍未完成：NativeApp 的 `/__nativeapp/host/pick-folder` 回 503（DevTools 記錄三次），沒有取得資料夾授權；手動加入的暫存 YOLO 資料夾因此不能分析，未驗證實際框線顯示與物件級覆核。此限制不影響瀏覽器端 B2 的固定向量 YOLO 框線驗收。
 - [x] 4.4 記錄最終結果：OpenSpec strict 驗證有效、React build 成功、API／SQLite 7 passed、Playwright 2 passed／1 skipped。NativeApp 啟動、重啟及影像級 CleanLab 操作通過；NativeApp 物件級 YOLO 尚未驗證，資料夾授權端點回 503；附圖中的歷史啟動錯誤沒有在本次重啟中重現，但其根因未驗證。真實 DINOv2 parity 測試因缺少模型權重略過。
+
+## 5. 收尾與補驗
+
+以下均為待執行工作。R1–R5 先在指定測試檔加對應案例，記下修正前結果，若未通過再依設計修正，重跑同一案例並記錄結果。測試名稱包含表內指定的 `cleanlab_rN`，便於單獨重跑。測試目錄、快取與回讀收件匣使用隔離副本。
+
+- [ ] 5.1 R1 重現並排除公開 run 回傳來源路徑的風險，驗證來源檢查仍然有效。
+- [ ] 5.2 R2 處理標註回饋後兩份快取的失效與晚到的結果，驗證舊快照寫入被拒。
+- [ ] 5.3 R3 補 B1 瀏覽器跨頁與續做，覆蓋有指定候選和無指定候選兩種入口。
+- [ ] 5.4 R4 補跨模型重新確認，驗證同一紀錄的兩個建議與兩次明確儲存。
+- [ ] 5.5 R5 補 B4、B5 的上層草稿保護、鍵盤、焦點、錯誤重試與空態。
+- [ ] 5.6 R6 執行固定權重的 Streamlit／React 真實模型一致性驗收，僅在該案例實際通過後勾選。
+- [ ] 5.7 執行下方完整命令，逐項附上 A1–A6、B1–B5、R1–R7 結果、命令或操作及證據位置。4.3 由 R7 單獨判定。未驗證項目須保留未勾，回報中說明阻礙與重跑步驟。第 5.7 項僅代表完成核對及記錄。
+
+### R1–R5 最小測試資料與判定
+
+R1、R2 在 `tests/test_cleanlab_review_store.py` 擴充，R3–R5 在 `tests/e2e/test_react_label_quality_e2e.py` 擴充，沿用 `_start_api`、Chromium 與原有 worker。可固定特徵向量，保留真實的候選計算和覆核讀寫，僅針對指定的錯誤與延遲情境攔截請求。
+
+| 案例與測試名稱片段 | 操作 | 必須觀察到的結果 |
+| --- | --- | --- |
+| R1 `cleanlab_r1` | 用 `_seed_object_run` 建立含真實標註及類別表路徑的 run。依序取 `GET /api/v1/runs/{run_id}`、摘要、候選、寫入決定。再改測試副本的標註。 | 前四個 JSON 均無測試根目錄絕對路徑、兩個 `_cleanlab_*_dependencies` 或私有快取版本。公開檔名和框仍可讀。修改後候選及舊寫入回 409。 |
+| R2 `cleanlab_r2` | 用 `_seed_image_run(groups=4)` 建兩個模型，先查 k=5、10 並儲存第一筆。參照 `tests/test_react_curation_handoff.py` 的回讀測試，透過 `POST /api/v1/labeling/handoffs/{handoff_id}/readback` 把第一組唯一 dog 改為 cat。另用 `threading.Event` 暫停一次未命中快取的近鄰計算，等回讀完成才放行，設逾時避免死鎖。 | 兩模型的 k=10 候選均從 4 降為 3，k=5 摘要也符合新標籤，首組已消失。新快照與舊快照不同，舊 PUT 回 409。晚到請求回 409 或得到新結果，再查也不能恢復舊排名。 |
+| R3 `cleanlab_r3` | 依 `_seed_image_run` 規則建 31 組分類影像，每組 10 cat、1 dog。依類別放在 `train/cat` 和 `train/dog`，依檔名組號產生 31 維獨熱向量，不依讀檔先後。選取 `train`，用 PCA 執行分析。以 API 預存前 29 筆，其中一筆 defer。從第 30 張卡片進入，儲存、前進、後退、返回，再從頁首續做。 | 摘要 30 張，總數 31。第 30、31 筆的檔名與原圖 URL 對應各自 index，兩者 record ID 不同。第 30 筆保留決定，第 31 筆停用下一筆。頁首直接開第 31 筆，存完再開回第一筆。 |
+| R4 `cleanlab_r4` | 同一來源用兩模型。目標原標 A，另各放 11 張 B 和 C，各類用正交向量。模型甲將目標嵌入 B 群，乙嵌入 C 群。在甲接受 B 並儲存，切至乙開同筆，離開再開，最後明確接受 C 並儲存。 | 相同 snapshot 和 record ID。畫面並列原決定 B、當時建議 B 及新建議 C。重新選擇前無預選接受、儲存不可用、無離開警告、無額外 PUT。重新確認後只多一次 PUT，送乙、C、expected_revision=1，成功後 revision=2。 |
+| R5 `cleanlab_r5` | 用 R4 雙模型或 `_cleanlab_yolo_fixture`。分成多個測試。另補 B3 成功修改已存決定的流程，將已留待覆核的一筆改為保留原標籤，重新開啟確認版本只增加一次、其他三筆不變。窄版從清單只用 Tab、Shift+Tab、方向鍵、空白及 Enter 開指定卡片、改標、儲存、前後切換和返回。另測頁首入口、分析失敗後重試、空清單。編輯草稿後分別切換模型、工具、重新分析，測繼續及捨棄，再延遲 PUT 並模擬 500。 | 鍵盤流程不可用程式直接聚焦或滑鼠跳步。進入時標題有焦點，返回時原入口有焦點。狀態可讀，空態無假候選，重試可恢復。繼續時保留原候選、草稿和所在工具，捨棄後只執行一次切換。送出中無法離開或重送，失敗後仍可重試。 |
+
+### R6 真實模型及 R7 NativeApp
+
+**R6 對應 5.6。** 先建置 React。依 `tests/e2e/test_react_web_shell_e2e.py::_pinned_dinov2_models_dir`，以 `LV_TEST_MODELS_DIR` 指向包含 `dinov2_vits14/dinov2_vits14.pth` 或 `dinov2_vits14.pth` 的模型根目錄。也可使用該函式支援的 Torch 快取。保留 `DINOV2_VITS14_SHA256` 驗證。缺權重時記錄 skip 原因，雜湊錯誤時記為失敗。兩個 UI 須在同一批 23 張圖上完成真實模型分析，依現有測試核對候選、比例、混淆矩陣色階及來源雜湊，固定向量結果另列。
+
+**R7 對應 4.3。** 勾選前須在實際 NativeApp 內完成以下流程，保留先前歷史紀錄並追加此次證據。
+
+1. 用本次程式建置並載入 LV，記下 NativeApp 與 LV 版本、來源 commit、worker 識別及健康狀態。以同一個測試資料目錄完成整圖覆核，再準備含 `images/train`、`labels/train`、`classes.txt` 和同圖多框的 YOLO 測試副本。記錄來源檔案雜湊。
+2. 由 NativeApp 的「從裝置選擇資料夾」授權資料集根目錄，以物件級模式和實際模型分析。資料需產生至少四個候選，其中兩個來自同一張圖。必要時在另一份測試副本準備四組相似物件、每組至少 11 筆並各留一個異類標籤。以實際候選結果為準。若仍回 503，核對目前的執行個體、資料夾選擇路由、授權與 worker 日誌，記下失敗步驟。不可用手填路徑、模擬授權或瀏覽器測試代替。
+3. 從指定候選檢查原圖和目前／建議類別，核對每筆只畫對應框，寬窄與放大後均對齊。同圖兩框分別接受建議、改標，確認儲存後停在當前筆，回清單重開仍各自正確。保留原標籤及留待覆核亦各存一次，記錄四筆結果。
+4. 由管理中心重啟 worker，確認識別改變。使用相同本機資料目錄、同一來源路徑，重新授權並重跑，依檔名與物件序號核對決定，確認來源雜湊不變。最後僅修改測試副本的標註並重跑，確認新快照不沿用舊決定。保留去除私人路徑的操作紀錄及框線截圖。
 
 ### API 驗收案例
 
@@ -47,13 +86,21 @@
 
 ### 驗證命令
 
-從 LV 根目錄執行。瀏覽器需有專案既有的 Playwright 與 Chromium 測試環境。
+從 LV 根目錄執行。若沒有全域 `openspec`，可用 `npm exec --yes -- @fission-ai/openspec@2.4.1` 取代命令開頭的 `openspec`。使用安裝過專案相依套件的 Python 環境，確認可匯入 Playwright 且已安裝 Chromium。變更前端時先重建再測。以下單項命令中的 R1–R5 篩選可逐次替換為該列的測試名稱片段。沒有收集到測試不算通過。
+
+```sh
+python -m pytest -q -rs tests/test_cleanlab_review_store.py -k 'cleanlab_r1 or cleanlab_r2'
+npm --prefix web run build
+python -m pytest -q -rs -m e2e tests/e2e/test_react_label_quality_e2e.py -k 'cleanlab_r3 or cleanlab_r4 or cleanlab_r5'
+python -m pytest -q -rs -m e2e tests/e2e/test_react_label_quality_e2e.py::test_lv_web_01_lq_01_visible_streamlit_react_real_model_parity
+```
+
+收尾時執行完整回歸，分開記錄失敗與略過。
 
 ```sh
 openspec validate add-cleanlab-label-review --type change --strict
 python -m pytest -q tests/test_react_label_quality.py tests/test_cleanlab_review_store.py
+python -m pytest -q tests/test_react_curation_handoff.py -k readback
 npm --prefix web run build
-python -m pytest -q -m e2e tests/e2e/test_react_label_quality_e2e.py
+python -m pytest -q -rs -m e2e tests/e2e/test_react_label_quality_e2e.py
 ```
-
-`test_cleanlab_review_store.py` 為第 2.1 項的預定測試檔。規格編寫時，既有 `tests/test_react_label_quality.py` 實測一項通過、一項失敗。失敗是修改原圖後以相同 k 取用快取，預期 409、實際回傳 200。實作時須將此案例一併修正並通過。
