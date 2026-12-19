@@ -38,6 +38,13 @@ type RestoreRequest = {recordId: string; input: Parameters<typeof api.restoreCle
 type Filters = { status: CleanLabStatus | ""; own: string; suggested: string; q: string };
 const PAGE_SIZE = 30;
 
+// Match cleanlab_evidence_blocker for six-decimal YOLO center and size rounding.
+function validBoxAxis(center: number, size: number) {
+  const edgeTolerance = 0.75e-6;
+  return center >= 0 && center <= 1 && size > 0 && size <= 1 &&
+    center - size / 2 >= -edgeTolerance && center + size / 2 <= 1 + edgeTolerance;
+}
+
 function operationId() {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
   return `${Date.now().toString(16)}-${Math.random().toString(16).slice(2)}-${Math.random().toString(16).slice(2)}`;
@@ -138,8 +145,8 @@ export default function CleanLabWorkspace({
     setDraftLabel(selected?.review?.decision === "relabel" ? selected.review.resolved_label || "" : "");
     setImageLoaded(false);
     const box = selected?.bbox;
-    setImageError(nextPage.unit === "object" && (!box || !(box[2] > 0 && box[3] > 0 &&
-      box[0] >= box[2]/2 && box[0] + box[2]/2 <= 1 && box[1] >= box[3]/2 && box[1] + box[3]/2 <= 1)));
+    setImageError(nextPage.unit === "object" &&
+      (!box || !validBoxAxis(box[0], box[2]) || !validBoxAxis(box[1], box[3])));
     setEvidence(null);
     setEvidenceError("");
     setSaveStatus("");
@@ -643,7 +650,7 @@ export default function CleanLabWorkspace({
               <button type="button" disabled={saving || batchBusy || loading} className="cleanlab-candidate-open" aria-current={candidate?.record_id === item.record_id ? "true" : undefined}
                 onClick={() => requestNavigation(page.offset + index)}>
                 <strong>#{item.rank} · {item.filename}{item.obj_index !== null && ` · ${t("object", "物件")} ${item.obj_index + 1}`}</strong><span>{item.own} → {item.suggested}</span>
-                <small>{decisionText(item.review?.decision, t)} · {"label_quality" in item
+                <small>{"is_priority" in item && item.is_priority && <strong>{t("Priority", "優先")} · </strong>}{decisionText(item.review?.decision, t)} · {"label_quality" in item
                   ? `${t("Quality", "品質")} ${item.label_quality.toFixed(2)}` : consensusText(item.consensus, t)}</small>
               </button>
             </div>)}
@@ -787,6 +794,9 @@ export default function CleanLabWorkspace({
       {candidate && page && activeOffset !== null && <>
         <div className="cleanlab-position" data-testid="cleanlab-position" ref={position} tabIndex={-1}>
           <span>{outside ? t(`This record no longer matches the filter · rank #${candidate.rank}`, `此筆已不符合篩選 · 原排名 #${candidate.rank}`) : t(`Result ${currentNumber} of ${page.total} · rank #${candidate.rank}`, `篩選結果 ${currentNumber} / ${page.total} · 原排名 #${candidate.rank}`)}</span>
+          {"is_priority" in candidate && <strong data-testid="cleanlab-priority-tier">
+            {candidate.is_priority ? t("Priority", "優先覆核") : t("Standard", "一般覆核")}
+          </strong>}
           <span>{candidate.filename}{candidate.obj_index !== null ? ` · ${t("object", "物件")} ${candidate.obj_index + 1}` : ""}</span>
           <span className={`cleanlab-review-state${lastSaved?.decision === "defer" ? " is-deferred" : lastSaved ? " is-reviewed" : ""}`} data-testid="cleanlab-review-state">
             {lastSaved ? decisionText(lastSaved.decision, t) : t("Not reviewed", "未覆核")}

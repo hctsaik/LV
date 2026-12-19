@@ -66,7 +66,8 @@ def test_reviewed_model_option_and_leakage(tmp_path, monkeypatch):
         expect(btn(page, "Review model candidates")).to_be_visible()
 
 
-def test_review_saves_object_touching_right_edge(tmp_path, monkeypatch):
+@pytest.mark.parametrize("y_height", [("0.503035", "0.971671"), ("0.590908", "0.818185")])
+def test_review_saves_object_touching_edge(tmp_path, monkeypatch, y_height):
     from . import test_cleanlab_model_assisted_e2e as fixture
 
     original = fixture.fixture_objects
@@ -74,7 +75,8 @@ def test_review_saves_object_touching_right_edge(tmp_path, monkeypatch):
     def edge_objects(root):
         folders = original(root)
         label = root / "labels/train/pair-00.txt"
-        label.write_text(label.read_text().replace("0.75 0.5 0.45 0.9", "0.699625 0.503035 0.60075 0.971671"))
+        y, height = y_height
+        label.write_text(label.read_text().replace("0.75 0.5 0.45 0.9", f"0.699625 {y} 0.60075 {height}"))
         return folders
 
     monkeypatch.setattr(fixture, "fixture_objects", edge_objects)

@@ -744,6 +744,7 @@ export type LabelQualityResult = {
     suggested: string;
     suggested_frac: number;
     model_votes?: CleanLabVote[];
+    is_priority?: boolean;
     agreeing_models?: number;
     own_frac: number;
     disagreement: number;

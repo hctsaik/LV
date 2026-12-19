@@ -18,7 +18,7 @@ export function PriorityControls({ models, source, onChange, info }: Props) {
   }
   return <section className="cl-priority" data-testid="cleanlab-priority">
     <div className="cl-priority-options">
-      <strong>{t("Prioritize for review", "優先覆核")}</strong>
+      <strong>{t("Review order", "覆核排序")}</strong>
       <label><input type="checkbox" checked={multi} disabled={models.length < 2}
         onChange={(event) => change(event.target.checked, adaptive)} />
         {t("Model consensus", "多模型共識")}</label>
@@ -26,18 +26,18 @@ export function PriorityControls({ models, source, onChange, info }: Props) {
         onChange={(event) => change(multi, event.target.checked)} />
         {t("Automatic class thresholds", "分類別自動門檻")}</label>
       {source !== "knn" && <button type="button" className="workspace-secondary" onClick={() => onChange("knn")}>
-        {t("Show full list", "顯示完整清單")}</button>}
+        {t("Restore original order", "還原原始排序")}</button>}
     </div>
     {models.length < 2 && <small>{t("Select at least two models and rerun analysis to compare votes.",
       "要使用共識，請在分析設定勾選至少兩個模型並重新分析。")}</small>}
     {info && <>
       <div className="cl-priority-summary" role="status" data-testid="priority-summary">
         <strong>{t(`${info.after} of ${info.before} prioritized`, `優先覆核 ${info.after} / ${info.before} 筆`)}</strong>
-        <span>{t(`${info.before - info.after} remain in the full list. Hidden cases can still contain errors.`,
-          `其餘 ${info.before - info.after} 筆保留在完整清單，仍可能有錯標。`)}</span>
+        <span>{t(`Sorting only. All ${info.before} candidates are available for review.`,
+          `只調整順序，全部 ${info.before} 筆都能繼續覆核。`)}</span>
       </div>
-      {multi && <small>{t(`The active model and at least ${info.required} of ${info.models.length} models in total must support the same suggestion with more than half of their neighbor votes.`,
-        `目前模型須支持該建議，且含目前模型至少 ${info.required} / ${info.models.length} 個模型的近鄰過半支持相同類別。`)}</small>}
+      {multi && <small>{t(`Priority requires majority support for the same suggestion from at least ${info.required} of ${info.models.length} models, including the active model.`,
+        `至少 ${info.required} / ${info.models.length} 個模型（含目前模型）的近鄰過半支持同一建議，才排在前面。`)}</small>}
       {adaptive && <small>{t("Each model requires stronger support for sparse classes and classes with less consistent neighbors. Thresholds are based on the original class.",
         "各模型依原類別的樣本量與近鄰一致性計算門檻。樣本少或一致性低時，建議類別須獲得更高的近鄰支持。")}</small>}
       <details>

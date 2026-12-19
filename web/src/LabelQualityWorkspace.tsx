@@ -77,8 +77,9 @@ export default function LabelQualityWorkspace({
   const [priorityError, setPriorityError] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [assisted, setAssisted] = useState(false);
-  const [cleanlabSession, setCleanlabSession] = useState<{ offset: number; firstUnreviewed: boolean; history?: boolean; rankingId?: string } | null>(null);
+  const [cleanlabSession, setCleanlabSession] = useState<{ offset: number; firstUnreviewed: boolean; fromRemaining?: boolean; history?: boolean; rankingId?: string } | null>(null);
   const startButton = useRef<HTMLButtonElement>(null);
+  const remainingButton = useRef<HTMLButtonElement>(null);
   const suspectedTab = useRef<HTMLButtonElement>(null);
   const cardButtons = useRef(new Map<number, HTMLButtonElement>());
   const initialCalculation = useRef(false);
@@ -159,6 +160,8 @@ export default function LabelQualityWorkspace({
   const candidates: LabelQualityResult["candidates"] = source === "knn" ? result?.candidates ?? []
     : priority?.candidates.filter(item => "suggested_frac" in item) ?? [];
 
+  const priorityCount = priority?.priority?.after ?? 0;
+
   function selectSuspected() {
     if (!candidates.length) return;
     const indices = candidates.map((item) => item.index);
@@ -188,7 +191,8 @@ export default function LabelQualityWorkspace({
           setCleanlabSession(null);
           const { firstUnreviewed, offset } = cleanlabSession;
           window.requestAnimationFrame(() => {
-            const trigger = firstUnreviewed ? startButton.current : cardButtons.current.get(offset);
+            const trigger = cleanlabSession.fromRemaining ? remainingButton.current
+              : firstUnreviewed ? startButton.current : cardButtons.current.get(offset);
             (trigger ?? suspectedTab.current)?.focus();
           });
         }}
@@ -290,7 +294,7 @@ export default function LabelQualityWorkspace({
             records={records} needsObjects={mode === "detector" && unit !== "object"}
             onReview={(rankingId) => setCleanlabSession({offset: 0, firstUnreviewed: true, rankingId})} />
           : priorityError ? <div className="label-quality-error" role="alert">
-            {t("Priority list unavailable. Check the selected models and source files.", "無法建立優先清單，請檢查模型與來源檔。")}
+            {t("Could not sort candidates. Check the selected models and source files.", "無法排序候選，請檢查模型與來源檔。")}
             <button type="button" onClick={() => { setPriorityError(false); setAttempt(value => value + 1); }}>{t("Retry", "重試")}</button>
           </div> : source !== "knn" && !priority ? <p role="status">{t("Comparing neighbor votes…", "正在比較近鄰投票…")}</p>
           : candidates.length ? <>
@@ -298,10 +302,20 @@ export default function LabelQualityWorkspace({
               ref={startButton} onClick={() => {
                 setCleanlabSession({ offset: 0, firstUnreviewed: true });
               }}>{t("Start CleanLab review", "開始 CleanLab 覆核")}</button>
+            {priority && priorityCount > 0 && priorityCount < priority.total &&
+              <button type="button" className="workspace-secondary cleanlab-entry-button" ref={remainingButton}
+                data-testid="cleanlab-start-remaining"
+                onClick={() => setCleanlabSession({ offset: priorityCount, firstUnreviewed: false, fromRemaining: true })}>
+                {t(`Review remaining candidates from #${priorityCount + 1}`, `從第 ${priorityCount + 1} 筆覆核其餘候選`)}
+              </button>}
             <button type="button" className="primary-action" onClick={selectSuspected} data-testid="label-quality-select-candidates">
               {t(`Add top ${candidates.length} suspected ${unit === "object" ? "objects" : "records"} to Visualize selection`,
                 `將前 ${candidates.length} 筆疑似標錯加到資料探索`)}
             </button>
+            {priority && priority.total > candidates.length && <p className="field-note">
+              {t(`Previewing the first ${candidates.length}. Open CleanLab to review all ${priority.total} candidates.`,
+                `此處預覽前 ${candidates.length} 筆，進入 CleanLab 可逐頁覆核全部 ${priority.total} 筆。`)}
+            </p>}
             <div className="label-quality-candidate-grid" data-testid="label-quality-candidate-grid">
               {candidates.map((item, candidateOffset) => <article className="label-quality-candidate" data-testid="label-quality-candidate"
                 data-index={item.index} data-candidate-offset={candidateOffset} key={`${item.index}-${item.own}-${item.suggested}`}>
@@ -309,7 +323,8 @@ export default function LabelQualityWorkspace({
                 <div><strong>{item.own} → {item.suggested}</strong><span>{item.filename}</span><small>{t(
                   `Suggested class in ${(item.suggested_frac * 100).toFixed(0)}% of neighbors · current class ${(item.own_frac * 100).toFixed(0)}%`,
                   `建議類別占近鄰 ${(item.suggested_frac * 100).toFixed(0)}% · 目前類別占 ${(item.own_frac * 100).toFixed(0)}%`)}</small>
-                  {item.model_votes && <small>{t("Supporting models", "支持模型")} {item.agreeing_models} / {item.model_votes.length}
+                  {item.model_votes && <small>
+                    {item.is_priority ? t("Priority", "優先") : t("Standard", "一般")} · {t("Supporting models", "支持模型")} {item.agreeing_models} / {item.model_votes.length}
                     {priority?.priority?.adaptive && ` · ${t("Active threshold", "目前模型門檻")} ≥ ${item.model_votes[0].threshold}%`}</small>}</div>
                 <div className="label-quality-candidate-actions">
                   <button type="button" className="secondary-action" ref={(button) => {
@@ -322,9 +337,7 @@ export default function LabelQualityWorkspace({
                 </div>
               </article>)}
             </div>
-          </> : source !== "knn" ? <p className="label-quality-notice" data-testid="priority-empty">
-            {t("No candidate met these conditions. Show the full list to review other cases.", "沒有符合條件的候選。可顯示完整清單繼續覆核。")}
-          </p> : <>
+          </> : <>
             <button type="button" className="workspace-secondary" ref={startButton}
               onClick={() => setCleanlabSession({offset: 0, firstUnreviewed: true, history: true})}>
               {t("Review history", "覆核紀錄")}

@@ -175,16 +175,24 @@ def test_triage_survives_rescan_and_rejects_stale_edits(audit):
     )
 
 
-@pytest.mark.parametrize("x,status", [(0.699625, 200), (0.699626, 422)])
-def test_right_edge_box_review(tmp_path, monkeypatch, x, status):
-    """COCO sample 50 has a right edge of exactly one, even with six-decimal YOLO input."""
+@pytest.mark.parametrize("bbox,status", [
+    ([0.699625, 0.503035, 0.60075, 0.971671], 200),
+    ([0.699626, 0.503035, 0.60075, 0.971671], 422),
+    ([0.429445, 0.590908, 0.843578, 0.818185], 200),
+    ([0.429445, 0.590909, 0.843578, 0.818185], 422),
+    ([0.125, 0.5, 0.250001, 0.8], 200),
+    ([0.125, 0.5, 0.250002, 0.8], 422),
+    ([0.5, 0.5, 1.000001, 0.8], 422),
+])
+def test_yolo_edge_box_review(tmp_path, monkeypatch, bbox, status):
+    """Allow rounded COCO edges but reject oversized and truly out-of-bounds boxes."""
     from react_web_shell import create_app
     from test_cleanlab_review_store import _save, _seed_object_run
 
     monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cache"))
     app = create_app(model_catalog=lambda: [MODEL])
     run_id, _, _ = _seed_object_run(app, tmp_path / "data")
-    app.state.runs[run_id]["records"][5]["bbox"] = [x, 0.503035, 0.60075, 0.971671]
+    app.state.runs[run_id]["records"][5]["bbox"] = bbox
     with TestClient(app) as client:
         page = client.get(f"/api/v1/runs/{run_id}/cleanlab/candidates", params={"model_id": MODEL}).json()
         row = next(item for item in page["candidates"] if item["index"] == 5)

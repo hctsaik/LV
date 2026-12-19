@@ -1,11 +1,11 @@
-"""Optional kNN review queues. Never use saved decisions to fit the filters."""
+"""Reorder the complete kNN ranking without using saved review decisions."""
 
 from collections import Counter
 from math import ceil
 from typing import Literal
 
 RankingSource = Literal["knn", "oof", "consensus", "adaptive", "consensus_adaptive"]
-VERSION = "knn-priority-v1"
+VERSION = "knn-priority-v2"
 
 
 def class_threshold(count: int, cohesion: float) -> int:
@@ -26,7 +26,7 @@ def prioritize(primary, source, qualities, rankings):
         }
         for m, q in qualities.items()
     }
-    selected = []
+    selected, remaining = [], []
     for row in rankings[primary]:
         votes = []
         for model in models:
@@ -43,9 +43,12 @@ def prioritize(primary, source, qualities, rankings):
             votes.append(dict(model=model, suggested=other["suggested"] if other else None,
                               share=share, threshold=threshold, agrees=agrees))
         support = [v["share"] for v in votes if v["agrees"]]
-        if votes[0]["agrees"] and len(support) >= needed:
-            selected.append({**row, "model_votes": votes, "agreeing_models": len(support),
-                             "mean_support": sum(support) / len(support)})
+        priority = votes[0]["agrees"] and len(support) >= needed
+        target = selected if priority else remaining
+        target.append({**row, "model_votes": votes, "agreeing_models": len(support),
+                       "is_priority": priority, "mean_support": sum(support) / len(support) if support else 0.0})
+    # Preserve the previous priority order exactly, then the primary model's
+    # relative order for every other record, including ties and abstentions.
     selected.sort(key=lambda row: (-row["agreeing_models"], -row["mean_support"], row["index"]))
     before = Counter(row["own"] for row in rankings[primary])
     after = Counter(row["own"] for row in selected)
@@ -55,5 +58,5 @@ def prioritize(primary, source, qualities, rankings):
              thresholds=[thresholds[m][label] for m in models])
         for i, label in enumerate(q["classes"])
     ]
-    return selected, dict(models=models, required=needed, adaptive=adaptive, classes=classes,
-                          before=len(rankings[primary]), after=len(selected))
+    return selected + remaining, dict(models=models, required=needed, adaptive=adaptive, classes=classes,
+                                      before=len(rankings[primary]), after=len(selected))
