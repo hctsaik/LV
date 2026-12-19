@@ -129,7 +129,7 @@ export default function CleanLabWorkspace({
     setImageLoaded(false);
     const box = selected?.bbox;
     setImageError(nextPage.unit === "object" && (!box || !(box[2] > 0 && box[3] > 0 &&
-      box[0] >= box[2]/2 && box[0] <= 1-box[2]/2 && box[1] >= box[3]/2 && box[1] <= 1-box[3]/2)));
+      box[0] >= box[2]/2 && box[0] + box[2]/2 <= 1 && box[1] >= box[3]/2 && box[1] + box[3]/2 <= 1)));
     setEvidence(null);
     setEvidenceError("");
     setSaveStatus("");

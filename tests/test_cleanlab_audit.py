@@ -173,3 +173,20 @@ def test_triage_survives_rescan_and_rejects_stale_edits(audit):
         ).status_code
         == 200
     )
+
+
+@pytest.mark.parametrize("x,status", [(0.699625, 200), (0.699626, 422)])
+def test_right_edge_box_review(tmp_path, monkeypatch, x, status):
+    """COCO sample 50 has a right edge of exactly one, even with six-decimal YOLO input."""
+    from react_web_shell import create_app
+    from test_cleanlab_review_store import _save, _seed_object_run
+
+    monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cache"))
+    app = create_app(model_catalog=lambda: [MODEL])
+    run_id, _, _ = _seed_object_run(app, tmp_path / "data")
+    app.state.runs[run_id]["records"][5]["bbox"] = [x, 0.503035, 0.60075, 0.971671]
+    with TestClient(app) as client:
+        page = client.get(f"/api/v1/runs/{run_id}/cleanlab/candidates", params={"model_id": MODEL}).json()
+        row = next(item for item in page["candidates"] if item["index"] == 5)
+        response, _ = _save(client, run_id, row, page, "keep_original")
+        assert response.status_code == status, response.text

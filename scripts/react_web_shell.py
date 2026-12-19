@@ -9243,7 +9243,8 @@ def create_app(
         if run.get("unit") == "object":
             try:
                 x, y, w, h = map(float, run["records"][index]["bbox"])
-                if not (0 < w and 0 < h and w/2 <= x <= 1-w/2 and h/2 <= y <= 1-h/2):
+                # Compare edges directly. 1 - width/2 may round below a valid YOLO center.
+                if not (0 < w and 0 < h and w/2 <= x and x + w/2 <= 1 and h/2 <= y and y + h/2 <= 1):
                     return "target_box_invalid"
             except (KeyError, ValueError, TypeError, OverflowError):
                 return "target_box_invalid"

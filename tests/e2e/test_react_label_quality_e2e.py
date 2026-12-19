@@ -903,6 +903,8 @@ def test_cleanlab_r5_keyboard_review_and_focus_return(tmp_path: Path, monkeypatc
 
             expect(page.locator("#cleanlab-title")).to_be_focused()
             expect(page.get_by_test_id("cleanlab-target-box")).to_have_count(0)
+            # Evidence is a separate request. Disabled radio groups are skipped by Tab.
+            expect(page.locator("input[name='cleanlab-decision'][value='accept_suggestion']")).to_be_enabled()
             tab_until("input[name='cleanlab-decision'][value='accept_suggestion']")
             page.keyboard.press("Space")
             page.keyboard.press("ArrowDown")

@@ -64,3 +64,27 @@ def test_reviewed_model_option_and_leakage(tmp_path, monkeypatch):
         btn(page, "Start training").click()
         expect(page.get_by_test_id("model-training")).to_contain_text("Corrected training labels")
         expect(btn(page, "Review model candidates")).to_be_visible()
+
+
+def test_review_saves_object_touching_right_edge(tmp_path, monkeypatch):
+    from . import test_cleanlab_model_assisted_e2e as fixture
+
+    original = fixture.fixture_objects
+
+    def edge_objects(root):
+        folders = original(root)
+        label = root / "labels/train/pair-00.txt"
+        label.write_text(label.read_text().replace("0.75 0.5 0.45 0.9", "0.699625 0.503035 0.60075 0.971671"))
+        return folders
+
+    monkeypatch.setattr(fixture, "fixture_objects", edge_objects)
+    with workspace(tmp_path, monkeypatch, "object") as (page, _):
+        page.get_by_test_id("cleanlab-start").click()
+        if page.get_by_test_id("cleanlab-current-label").inner_text().strip() != "A":
+            btn(page, "Next").click()
+        expect(page.get_by_test_id("cleanlab-current-label")).to_have_text("A")
+        rect = page.get_by_test_id("cleanlab-target-box").locator("rect")
+        assert float(rect.get_attribute("width")) == pytest.approx(0.60075)
+        page.get_by_label("Keep original label", exact=True).check()
+        page.get_by_test_id("cleanlab-save").click()
+        expect(page.get_by_test_id("cleanlab-saved-decision")).to_be_visible()
