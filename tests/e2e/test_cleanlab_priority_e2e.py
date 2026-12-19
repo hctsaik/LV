@@ -76,3 +76,23 @@ def test_priority_and_standard_share_one_review_list(tmp_path, monkeypatch):
         btn(page, "Restore original order").click()
         page.get_by_test_id("cleanlab-review-candidate").nth(1).click()
         expect(page.get_by_test_id("cleanlab-saved-decision")).to_be_visible()
+
+
+def test_page_turn_waits_for_review_refresh(tmp_path, monkeypatch):
+    from .test_cleanlab_workspace_e2e import workspace as paged_workspace
+
+    with paged_workspace(tmp_path, monkeypatch) as (page, _):
+        page.get_by_test_id("cleanlab-start").click()
+        page.get_by_label("Keep original label", exact=True).check()
+        waiting = []
+        page.route("**/cleanlab/candidates?**", lambda route: waiting.append(route), times=1)
+        with page.expect_request("**/cleanlab/candidates?**"):
+            page.get_by_test_id("cleanlab-save").click()
+        expect(page.get_by_test_id("cleanlab-saved-decision")).to_be_visible()
+        turn = btn(page, "Next page")
+        try:
+            expect(turn).to_be_disabled(timeout=2000)
+        finally:
+            waiting[0].continue_()
+        turn.click()
+        expect(page.get_by_test_id("cleanlab-position")).to_contain_text("31 of 31")

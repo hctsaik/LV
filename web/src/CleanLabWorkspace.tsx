@@ -656,10 +656,10 @@ export default function CleanLabWorkspace({
             </div>)}
           </div>}
           {page.total > PAGE_SIZE && <div className="cleanlab-list-pagination">
-            <button type="button" className="workspace-secondary" disabled={page.offset === 0}
+            <button type="button" className="workspace-secondary" disabled={saving || batchBusy || loading || page.offset === 0}
               onClick={() => requestNavigation(Math.max(0, page.offset - PAGE_SIZE))}>{t("Previous page", "上一頁")}</button>
             <span>{page.offset + 1}–{Math.min(page.offset + page.candidates.length, page.total)} / {page.total}</span>
-            <button type="button" className="workspace-secondary" disabled={page.offset + PAGE_SIZE >= page.total}
+            <button type="button" className="workspace-secondary" disabled={saving || batchBusy || loading || page.offset + PAGE_SIZE >= page.total}
               onClick={() => requestNavigation(page.offset + PAGE_SIZE)}>{t("Next page", "下一頁")}</button>
           </div>}
           <div className="cleanlab-batch-controls">
