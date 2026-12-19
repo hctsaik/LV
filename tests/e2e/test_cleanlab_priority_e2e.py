@@ -96,3 +96,11 @@ def test_page_turn_waits_for_review_refresh(tmp_path, monkeypatch):
             waiting[0].continue_()
         turn.click()
         expect(page.get_by_test_id("cleanlab-position")).to_contain_text("31 of 31")
+        # The page turn already selected this row. Clicking it again must not
+        # lose the loaded image when React reuses the same image element.
+        expect(page.get_by_label("Keep original label", exact=True)).to_be_enabled()
+        page.locator(".cleanlab-candidate-open").first.click()
+        page.get_by_label("Keep original label", exact=True).check()
+        expect(page.get_by_test_id("cleanlab-save")).to_be_enabled(timeout=3000)
+        page.get_by_test_id("cleanlab-save").click()
+        expect(page.get_by_test_id("cleanlab-saved-decision")).to_be_visible()

@@ -143,7 +143,8 @@ export default function CleanLabWorkspace({
     setActiveOffset(selected ? absoluteOffset : null);
     setDraftDecision(editableDecision(selected, modelId, nextPage));
     setDraftLabel(selected?.review?.decision === "relabel" ? selected.review.resolved_label || "" : "");
-    setImageLoaded(false);
+    // Reselecting the active row reuses the keyed image, so no new load event fires.
+    if (selected?.record_id !== candidate?.record_id) setImageLoaded(false);
     const box = selected?.bbox;
     setImageError(nextPage.unit === "object" &&
       (!box || !validBoxAxis(box[0], box[2]) || !validBoxAxis(box[1], box[3])));
