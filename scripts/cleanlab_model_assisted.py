@@ -59,7 +59,7 @@ def training_mask(records, groups, scope):
                                    "cross_split_duplicate": int(duplicate.sum())}
 
 
-def prepare_inputs(run, features, identity, *, scope):
+def prepare_inputs(run, features, identity, *, scope, reviews=None):
     if (run["mode"], run["unit"]) not in {("classifier", "image"), ("detector", "object")}:
         raise ModelInputError("OBJECT_REQUIRED", "Use object mode for detection data.")
     records = run["records"]
@@ -71,10 +71,23 @@ def prepare_inputs(run, features, identity, *, scope):
             or any(not re.fullmatch("[0-9a-f]{64}", rid) for rid in lookup)):
         raise ModelInputError("INVALID_IDENTITY", "Every record needs a unique ID and a valid image hash.")
     selected, excluded = training_mask(records, groups, scope)
+    reviews = reviews or {}
+    if reviews:
+        excluded["review_excluded"] = 0
+        for rid, row in reviews.items():
+            if rid not in lookup or row["original_label"] != records[lookup[rid]]["label"]:
+                raise ModelInputError("INVALID_IDENTITY", "Reviews no longer match the dataset.")
+            if row["decision"] == "exclude" and selected[lookup[rid]]:
+                selected[lookup[rid]] = False
+                excluded["review_excluded"] += 1
     ids = np.array([rid for rid in sorted(lookup) if selected[lookup[rid]]], dtype=str)
     indices = np.array([lookup[rid] for rid in ids], dtype=int)
     groups = groups[indices]
-    labels = np.array([str(records[i].get("label") or "") for i in indices], dtype=str)
+    labels = np.array([
+        str(reviews[rid]["resolved_label"] if reviews.get(rid, {}).get("decision") in ("accept_suggestion", "relabel")
+            else records[i].get("label") or "")
+        for rid, i in zip(ids, indices, strict=True)
+    ], dtype=str)
     blank = sum(not item.strip() for item in labels)
     if blank:
         raise ModelInputError("EMPTY_LABEL", f"Assign labels to {blank} unlabeled records.", blank)

@@ -28,6 +28,7 @@ export default function CleanLabTraining({runId, modelId, records, needsObjects,
   const splits = new Set(records.map(r => (r.split || "").trim().toLowerCase()));
   const train = splits.has("train") || splits.has("training");
   const unsplit = !train && splits.size === 1 && !["val","valid","validation","test","testing"].some(s => splits.has(s));
+  const [useReviews, setUseReviews] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
   const [launch, setLaunch] = useState(() => {
     const previous = launches.get(modelId);
@@ -45,7 +46,7 @@ export default function CleanLabTraining({runId, modelId, records, needsObjects,
     setError(undefined);
     setJob(undefined);
     const id = api.cleanlabCandidates(runId, modelId, 0, 1)
-      .then(page => api.startCleanlabTraining(runId, modelId, page.snapshot_id, unsplit ? "confirmed_unsplit" : "train_only"))
+      .then(page => api.startCleanlabTraining(runId, modelId, page.snapshot_id, unsplit ? "confirmed_unsplit" : "train_only", useReviews))
       .then(result => result.job_id);
     const next = {runId, id};
     launches.set(modelId, next);
@@ -110,7 +111,17 @@ export default function CleanLabTraining({runId, modelId, records, needsObjects,
         onChange={event => setConfirmed(event.target.checked)} />
         {t("This dataset contains no held-out validation or test data.", "這批資料不含保留的驗證或測試資料。")}</label>
       : <p>{t("Include a train split to continue.", "請加入 train 訓練集後重新分析。")}</p>}
+    {!blocked && <label><input type="checkbox" checked={useReviews} disabled={Boolean(active)}
+      onChange={event => setUseReviews(event.target.checked)} />
+      {t("Rescore with reviewed labels, ignoring excluded samples and hiding resolved candidates.",
+        "依覆核結果重新評分，套用已改類別、略過排除樣本並隱藏已定案候選。")}</label>}
     <div role="status">
+      {job?.state === "completed" && job.previous_count != null && <p>
+        {t("Flags before hiding finalized items, previous → current", "隱藏已定案項目前的疑點數，上次 → 本次")} {job.previous_count} → {job.raw_count}
+      </p>}
+      {job?.state === "completed" && job.corrected_count != null && <p>
+        {t("Corrected training labels", "已採用改標")} {job.corrected_count} · {t("Excluded", "排除")} {job.excluded_by_reason.review_excluded ?? 0}
+      </p>}
       {!launch && !blocked && t("After a restart, train again to score this dataset.", "重啟後需重新訓練，才能查看這批資料的評分。")}
       {launch && <p>{t("Folds completed", "已完成折數")} {job?.completed_folds ?? 0} / 3
         <progress max={3} value={job?.completed_folds ?? 0} /></p>}

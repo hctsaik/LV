@@ -181,6 +181,7 @@ def send_to_labeling(
     instructions: str = "",
     seed_source: str = "gt",
     pred_root=None,
+    rectangle_seed: dict | None = None,
     log_dir=None,
 ) -> Path | None:
     """Materialise a content-addressed handoff folder Labeling can ingest as a
@@ -240,6 +241,8 @@ def send_to_labeling(
     # idempotency: reuse an open handoff only when BOTH the content set AND the
     # spec (task/class/instructions/labels/payload) match — 同批圖但改了規格時
     # 不可靜默重用舊資料夾、丟棄新 spec (B1)
+    if rectangle_seed is not None and (len(items) != 1 or seed_source != "gt"):
+        raise ValueError("Only one original image can be seeded with its annotations.")
     set_hash = _item_set_hash(items)
     import hashlib as _hl
     spec_sig = json.dumps({
@@ -249,6 +252,8 @@ def send_to_labeling(
         "labels": [[it["item_id"], it.get("original_label"), it.get("golden_label"),
                     it.get("candidate_labels")] for it in items],
     }, ensure_ascii=False, sort_keys=True)
+    if rectangle_seed is not None:
+        spec_sig += json.dumps(rectangle_seed, sort_keys=True)
     spec_hash = _hl.sha256(spec_sig.encode("utf-8")).hexdigest()[:16]
     for row in list_pending(log_dir):
         if (row.get("source") == source and row.get("set_hash") == set_hash
@@ -288,6 +293,15 @@ def send_to_labeling(
         shutil.rmtree(out, ignore_errors=True)
         return None
 
+    if rectangle_seed is not None:
+        item = items[0]
+        image = img_dir / Path(item["image"]).name
+        if _file_sha(image) != item["sha256"]:
+            shutil.rmtree(out)
+            raise ValueError("Image changed during handoff.")
+        sidecar = image.with_suffix(".json")
+        sidecar.write_text(json.dumps(dict(rectangle_seed, imagePath=image.name), ensure_ascii=False), encoding="utf-8")
+        item["seed_sha"] = _file_sha(sidecar)
     if seed_source == "pred":
         _write_pred_seeds(items, img_dir, class_options, Path(pred_root))
     for it in items:

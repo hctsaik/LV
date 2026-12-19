@@ -1,3 +1,4 @@
+import CleanLabAudit from "./CleanLabAudit";
 import CleanLabTraining from "./CleanLabTraining";
 import CleanLabExportPanel from "./CleanLabExportPanel";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -17,6 +18,7 @@ type Props = {
   mode: "classifier" | "detector";
   records: RunRecord[];
   embedded?: boolean;
+  predictionFolder?: string;
   visible?: boolean;
   onReturn: () => void;
   onOpenRecord: (index: number) => void;
@@ -51,6 +53,7 @@ export default function LabelQualityWorkspace({
   unit,
   mode,
   records,
+  predictionFolder,
   embedded = false,
   visible = true,
   onReturn,
@@ -169,6 +172,7 @@ export default function LabelQualityWorkspace({
         {!embedded && <button type="button" className="secondary-action" onClick={onReturn}>{t("Return to Visualize", "返回資料探索")}</button>}
       </header>
 
+      <CleanLabAudit key={predictionFolder ?? ""} runId={runId} detector={mode === "detector"} predictionFolder={predictionFolder} />
       {!ready && <p className="label-quality-notice" data-testid="label-quality-insufficient">{t("At least three records from two classes are required.", "至少需要三筆資料，且涵蓋兩個類別。")}</p>}
       {loading && <p className="label-quality-notice" role="status">{t("Calculating label quality…", "正在計算標註品質…")}</p>}
       {error && <div className="label-quality-error" role="alert">{error}<button type="button" onClick={() => void calculate()} disabled={loading}>{t("Retry", "重試")}</button></div>}

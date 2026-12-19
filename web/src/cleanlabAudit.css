@@ -1,0 +1,116 @@
+.cleanlab-audit {
+  margin: 12px 0;
+  min-width: 0;
+  color: var(--ink, #20344f);
+}
+.cleanlab-audit:has(> button[aria-expanded="true"]) {
+  padding: 16px;
+  border: 1px solid #d1ddec;
+  border-radius: 12px;
+  background: #f7faff;
+}
+.cleanlab-audit .audit-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(100px, 1fr));
+  gap: 8px;
+  margin: 14px 0 6px;
+}
+.cleanlab-audit .audit-stats div {
+  padding: 10px;
+  background: white;
+  border: 1px solid #dce6f3;
+  border-radius: 8px;
+}
+.cleanlab-audit .audit-stats strong {
+  display: block;
+  font-size: 1.2rem;
+}
+.cleanlab-audit progress {
+  width: 100%;
+  accent-color: #3465ac;
+  height: 10px;
+}
+.cleanlab-audit summary {
+  cursor: pointer;
+  padding: 10px 0;
+  font-weight: 600;
+}
+.cleanlab-audit .audit-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 10px 0;
+  overflow-wrap: anywhere;
+}
+.cleanlab-audit .audit-toolbar input {
+  width: 5rem;
+  padding: 5px;
+}
+.cleanlab-audit .audit-toolbar button:not(.primary-action) {
+  border: 1px solid #bacce3;
+  background: white;
+  border-radius: 7px;
+  padding: 6px 10px;
+  color: #244064;
+  cursor: pointer;
+}
+.cleanlab-audit .audit-toolbar button[aria-pressed="true"] {
+  background: #dbeaff;
+  border-color: #3864aa;
+}
+.cleanlab-audit button:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+.cleanlab-audit [role="alert"] {
+  color: #ac2833;
+}
+.cleanlab-audit .audit-images {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
+  gap: 12px;
+}
+.cleanlab-audit figure {
+  margin: 0;
+  min-width: 0;
+  text-align: center;
+  background: #142238;
+  color: #fff;
+  padding: 8px;
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+.cleanlab-audit .audit-photo {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: top;
+  overflow: hidden;
+}
+.cleanlab-audit .audit-photo img {
+  display: block;
+  width: auto;
+  max-width: 100%;
+  max-height: 52vh;
+}
+.cleanlab-audit .audit-photo span {
+  position: absolute;
+  box-sizing: border-box;
+  border: 2px solid;
+  box-shadow: 0 0 0 1px #11274480;
+}
+.cleanlab-audit .audit-table {
+  overflow: auto;
+  max-height: 350px;
+}
+.cleanlab-audit table {
+  width: 100%;
+  margin-bottom: 16px;
+  border-collapse: collapse;
+}
+.cleanlab-audit :is(td, th) {
+  padding: 7px;
+  text-align: left;
+  border-bottom: 1px solid #dae3f1;
+}

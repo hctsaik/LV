@@ -21,6 +21,7 @@ class CreateModelJob(BaseModel, extra="forbid"):
     model_id: str = Field(min_length=1, max_length=128)
     snapshot_id: str = Field(pattern="^[a-f0-9]{64}$")
     scope: Literal["train_only", "confirmed_unsplit"]
+    use_reviews: bool = False
 
 
 @dataclass
@@ -76,7 +77,7 @@ def verify_ranking(state, run_id, model_id, ranking_id, *, writing=False):
     return ranking
 
 
-def register_model_jobs(app, has_active_job):
+def register_model_jobs(app, has_active_job, get_store):
     base = "/api/v1/runs/{run_id}/cleanlab/model-jobs"
     state = app.state
     state.cleanlab_model_jobs = {}
@@ -88,7 +89,7 @@ def register_model_jobs(app, has_active_job):
             raise failure("NOT_FOUND", "Model job not found.", 404)
         return job
 
-    def run_job(job, inputs, fingerprint, generation):
+    def run_job(job, inputs, fingerprint, generation, decisions, revisions):
         def check():
             if job.cancel.is_set():
                 raise Cancelled()
@@ -116,11 +117,31 @@ def register_model_jobs(app, has_active_job):
                 if not live or live["snapshot_id"] != request.snapshot_id:
                     raise stale_source()
                 check()
-                job.summary = {k: result[k] for k in ("ranking_id", "algorithm_version", "scope",
-                              "scored_count", "excluded_by_reason", "candidate_count")}
+                raw_count = result["candidate_count"]
+                if request.use_reviews:
+                    from cleanlab_export import digest
+                    if get_store().list_revisions(request.snapshot_id) != revisions:
+                        raise stale_ranking()
+                    previous = state.cleanlab_model_rankings.get((job.run_id, request.model_id))
+                    if (previous and previous["scope"] == request.scope and
+                            previous["snapshot_id"] == request.snapshot_id and previous["feature_digest"] == fingerprint):
+                        job.summary["previous_count"] = previous["raw_count"]
+                    result["ranking_id"] = digest(["reviewed-v1", result["ranking_id"], revisions])
+                    result["algorithm_version"] += "-reviewed"
+                    result["candidates"] = [item for item in result["candidates"]
+                                            if decisions.get(item["record_id"], {}).get("decision") in (None, "defer")]
+                    for rank, item in enumerate(result["candidates"], 1):
+                        item["rank"] = rank
+                    result["candidate_count"] = len(result["candidates"])
+                job.summary.update({k: result[k] for k in ("ranking_id", "algorithm_version", "scope",
+                                    "scored_count", "excluded_by_reason", "candidate_count")})
+                if request.use_reviews:
+                    job.summary["raw_count"] = raw_count
+                    job.summary["corrected_count"] = sum(decisions.get(rid, {}).get("decision") in
+                        ("accept_suggestion", "relabel") for rid in inputs.ids)
                 state.cleanlab_model_rankings[job.run_id, request.model_id] = {
                     **job.summary, "snapshot_id": request.snapshot_id, "feature_digest": fingerprint,
-                    "candidates": result["candidates"],
+                    "raw_count": raw_count, "candidates": result["candidates"],
                 }
                 job.state = "completed"
         except Exception as exc:
@@ -149,7 +170,8 @@ def register_model_jobs(app, has_active_job):
             if not identity or identity["snapshot_id"] != request.snapshot_id:
                 raise stale_source()
             try:
-                inputs = model.prepare_inputs(run, raw, identity, scope=request.scope)
+                decisions, revisions = get_store().snapshot_state(request.snapshot_id) if request.use_reviews else ({}, {})
+                inputs = model.prepare_inputs(run, raw, identity, scope=request.scope, reviews=decisions)
             except model.ModelInputError as exc:
                 problem = failure(exc.code, str(exc), 422)
                 if exc.count is not None:
@@ -157,7 +179,7 @@ def register_model_jobs(app, has_active_job):
                 raise problem from exc
             job = ModelJob(run_id, request)
             state.cleanlab_model_jobs[job.job_id] = job
-            args = (job, inputs, feature_digest(raw), run.get("_cleanlab_label_version", 0))
+            args = (job, inputs, feature_digest(raw), run.get("_cleanlab_label_version", 0), decisions, revisions)
         threading.Thread(target=run_job, args=args, daemon=True, name="lv-label-score-" + job.job_id[:8]).start()
         return {"run_id": run_id, "job_id": job.job_id, "state": job.state}
 

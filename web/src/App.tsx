@@ -2388,6 +2388,16 @@ export default function App() {
         if (!currentRunId || (batch.runId && currentRunId !== batch.runId)) {
           throw new Error("請先在 LV 載入送標時的資料集，再返回這個批次。");
         }
+        if (batch.id.startsWith("cleanlab_")) {
+          await new Promise<void>((resolve, reject) => {
+            const unhandled = window.dispatchEvent(new CustomEvent("lv-cleanlab-return", {
+              cancelable:true, detail:{hid:batch.id,resolve,reject}
+            }));
+            if (unhandled) reject(new Error("請回到原本的 CleanLab 檢查頁面回讀。"));
+          });
+          reply(true);
+          return;
+        }
         if (!batch.complete) {
           const result = await api.applyLabelingReadback(batch.id, currentRunId);
           batch.complete = result.complete;
@@ -2906,6 +2916,7 @@ export default function App() {
       ) : activeTool === "label_quality" && run && currentRunId ? (
         <Suspense fallback={<WorkspaceLoading title={t("Label quality", "標錯偵測／類別混淆")} />}>
           <LazyLabelQualityWorkspace
+            predictionFolder={run.mode === "detector" && predictionFolderReady ? predictionFolder.trim() : undefined}
             key={`${currentRunId}-${activeModelId}`}
             runId={currentRunId}
             modelId={activeModelId}
@@ -3540,7 +3551,7 @@ export default function App() {
                   }}>
                   <summary>🩹 標錯偵測／類別混淆（全維度特徵）</summary>
                   {labelQualityMounted && <Suspense fallback={<WorkspaceLoading title={t("Label quality", "標錯偵測／類別混淆")} />}>
-                    <LazyLabelQualityWorkspace embedded visible={labelQualityOpen} key={`${currentRunId}-${activeModelId}-embedded`}
+                    <LazyLabelQualityWorkspace predictionFolder={run.mode === "detector" && predictionFolderReady ? predictionFolder.trim() : undefined} embedded visible={labelQualityOpen} key={`${currentRunId}-${activeModelId}-embedded`}
                       runId={currentRunId} modelId={activeModelId} unit={run.unit} mode={run.mode} records={run.records}
                       onDirtyChange={updateCleanlabState}
                       onReturn={() => { if (labelQualityDisclosure.current) labelQualityDisclosure.current.open = false; }}

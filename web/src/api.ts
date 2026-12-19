@@ -771,7 +771,8 @@ export type CleanLabJob = {
 } & ({ state: "queued" | "running" | "cancelling" | "cancelled" | "failed" } | {
   state: "completed"; ranking_id: string; algorithm_version: string; scope: TrainingScope;
   scored_count: number; candidate_count: number;
-  excluded_by_reason: { non_training: number; cross_split_duplicate: number };
+  corrected_count?: number; previous_count?: number; raw_count?: number;
+  excluded_by_reason: { non_training: number; cross_split_duplicate: number; review_excluded?: number };
 });
 
 type SavedEvidence = {
@@ -1972,7 +1973,7 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
-async function requestLabelingHandoff<T extends { handoff_id: string }>(path: string, input: object): Promise<T> {
+export async function requestLabelingHandoff<T extends { handoff_id: string }>(path: string, input: object): Promise<T> {
   const result = await request<T>(path, { method: "POST", body: JSON.stringify(input) });
   // The portal handles this existing command when LV is hosted inside it.
   if (window.top && window.top !== window) {
@@ -2025,9 +2026,9 @@ export const api = {
     requestBlob(`/api/v1/runs/${encodeURIComponent(runId)}/cleanlab/exports/download`, {
       snapshot_id: plan.snapshot_id, export_version: plan.export_version, format,
     }, signal),
-  startCleanlabTraining: (runId: string, modelId: string, snapshotId: string, scope: TrainingScope) =>
+  startCleanlabTraining: (runId: string, modelId: string, snapshotId: string, scope: TrainingScope, useReviews = false) =>
     request<{job_id: string}>(`/api/v1/runs/${encodeURIComponent(runId)}/cleanlab/model-jobs`, {
-      method: "POST", body: JSON.stringify({ model_id: modelId, snapshot_id: snapshotId, scope }),
+      method: "POST", body: JSON.stringify({ model_id: modelId, snapshot_id: snapshotId, scope, ...(useReviews ? {use_reviews: true} : {}) }),
     }),
   cleanlabTraining: (runId: string, jobId: string, signal: AbortSignal, cancel = false) =>
     request<CleanLabJob>(`/api/v1/runs/${encodeURIComponent(runId)}/cleanlab/model-jobs/${encodeURIComponent(jobId)}`,

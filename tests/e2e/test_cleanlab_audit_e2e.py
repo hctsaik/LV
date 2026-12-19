@@ -1,0 +1,66 @@
+"""Verify bound geometry, pair triage, downloads and rescoring in real Chromium."""
+
+import json
+
+import pytest
+from playwright.sync_api import expect
+
+from .test_cleanlab_model_assisted_e2e import btn, workspace
+
+pytestmark = pytest.mark.e2e
+
+
+def test_audit_pairs_annotation_and_downloads(tmp_path, monkeypatch):
+    monkeypatch.setenv("CIM_LOG_DIR", str(tmp_path / "logs"))
+    with workspace(tmp_path, monkeypatch, "object") as (page, _):
+        panel = page.get_by_test_id("cleanlab-audit")
+        panel.locator("button").first.click()
+        btn(panel, "Scan images").click()
+        btn(panel, "Identical 1").click()
+        expect(panel.locator(".audit-images img")).to_have_count(2)
+        expect(panel.locator(".audit-photo span")).to_have_count(4)
+        btn(panel, "Flag second for exclusion").click()
+        expect(btn(panel, "Flag second for exclusion")).to_have_attribute("aria-pressed", "true")
+        with page.expect_download() as file:
+            btn(panel, "Download audit JSON").click()
+        rows = json.loads(file.value.path().read_text())["rows"]
+        assert [row["kind"] for row in rows if row["decision"] == "skip_right"] == ["exact"]
+        btn(panel, "Scan images").click()
+        btn(panel, "Identical 1").click()
+        expect(btn(panel, "Flag second for exclusion")).to_have_attribute("aria-pressed", "true")
+        btn(panel, "Edit original copy in Annotation").click()
+        read = btn(panel, "Read saved boxes")
+        read.click()
+        expect(panel.get_by_role("alert")).to_be_visible()
+        (sidecar,) = list((tmp_path / "logs/lv_labeling_handoff").glob("*/images/*.json"))
+        doc = json.loads(sidecar.read_text())
+        assert len(doc["shapes"]) == 2
+        doc["shapes"][0]["points"] = [[16, 16], [144, 144]]
+        sidecar.write_text(json.dumps(doc))
+        read.click()
+        expect(panel).to_contain_text("Returned in green")
+        with page.expect_download() as file:
+            panel.get_by_text("Save YOLO TXT copy").click()
+        assert file.value.path().read_text().splitlines()[0] == "0 0.25 0.5 0.4 0.8"
+        for width in (1440, 390):
+            page.set_viewport_size({"width": width, "height": 900})
+            expect(panel.locator("img").first).to_be_visible()
+            assert panel.evaluate("el=>el.scrollWidth <= el.clientWidth + 2")
+        panel.locator("summary").click()
+        expect(panel).to_contain_text("fixture-model · knn")
+
+
+def test_reviewed_model_option_and_leakage(tmp_path, monkeypatch):
+    with workspace(tmp_path, monkeypatch, "image") as (page, _):
+        panel = page.get_by_test_id("cleanlab-audit")
+        panel.locator("button").first.click()
+        btn(panel, "Scan images").click()
+        panel.get_by_role("button", name="Across splits", exact=False).click()
+        expect(panel).to_contain_text("test")
+        expect(panel).to_contain_text("train")
+        panel.locator("button").first.click()
+        btn(page, "Local model assistance").click()
+        page.get_by_label("Rescore with reviewed labels", exact=False).check()
+        btn(page, "Start training").click()
+        expect(page.get_by_test_id("model-training")).to_contain_text("Corrected training labels")
+        expect(btn(page, "Review model candidates")).to_be_visible()

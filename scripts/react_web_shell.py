@@ -4284,6 +4284,7 @@ def create_app(
                 # old run summaries stay readable without pinning model arrays.
                 app.state.raw_embeddings.clear()
                 app.state.ranking_scores.clear()
+                app.state.cleanlab_scan = None
                 app.state.label_quality_results.clear()
                 app.state.label_quality_full_candidates.clear()
                 app.state.cleanlab_model_rankings.clear()
@@ -8955,7 +8956,7 @@ def create_app(
             return store
 
     register_exports(app, cleanlab_review_store, _resolve_nativeapp_folder_list)
-    register_model_jobs(app, has_active_job)
+    register_model_jobs(app, has_active_job, cleanlab_review_store)
 
     def cleanlab_current_candidates(run_id: str, model_id: str, source: str, version: str | None):
         if source == "oof":
@@ -10705,6 +10706,8 @@ def create_app(
             bucket = {batch["batch_id"] for round_row in rounds for batch in round_row["batches"]}
             items = []
             for row in _labeling_handoff.list_pending():
+                if row.get("source") == "cleanlab":
+                    continue  # Geometry returns have a separate, non-mutating reader.
                 status = labeling_feedback_status(row, rounds)
                 items.append({
                     **{key: row.get(key) for key in ("handoff_id", "source", "task", "created_at", "n_total", "n_annotated")},
@@ -10749,6 +10752,8 @@ def create_app(
 
     @app.post("/api/v1/labeling/handoffs/{handoff_id}/readback")
     def apply_labeling_readback(handoff_id: str, request: ApplyLabelingReadbackRequest) -> dict:
+        if handoff_id.startswith("cleanlab_"):
+            raise HTTPException(409, "請從 CleanLab 回讀物件框。")
         import labeling_handoff as _labeling_handoff
         import pool_registry as _pool_registry
         import readback_store as _readback_store
@@ -11627,6 +11632,10 @@ def create_app(
         except (OSError, RuntimeError) as exc:
             raise HTTPException(status_code=422, detail="無法讀取所選的預測資料夾。") from exc
         return root
+
+    from cleanlab_audit_api import register_audit
+    register_audit(app, cleanlab_review_store, _resolve_nativeapp_folder_list,
+                   visualize_prediction_root, cleanlab_current_candidates)
 
     @app.post("/api/v1/runs/{run_id}/sampling")
     def sample_visualize_run(run_id: str, request: VisualizeSampling) -> dict:
