@@ -8,8 +8,9 @@
 | 2 工作區 | W1–W6 和 NativeApp | [進度、近鄰、復原、批次和效能](changes/enhance-cleanlab-review-workspace/tasks.md) |
 | 3 匯出 | C01–C10 | [CSV、JSON、YOLO 副本解壓與重跑](changes/add-cleanlab-cleanset-export/tasks.md) |
 | 4 本機模型輔助 | M1–M10 | [分組、評分、跨模式覆核及重啟](changes/add-cleanlab-model-assisted-review/tasks.md) |
+| 5 資料品質檢查 | COCO 初核、框與影像檢查、Annotation 回讀、排名比較與重評 | [安裝版驗收與資料限制](changes/add-cleanlab-dataset-audit/tasks.md) |
 
-實機範圍為隔離的 NativeApp Desktop 開發主機與本機 DINOv2，使用專用測資。既有安裝版 0.2.3 未升級，舊版啟動失敗和資料夾選擇器 503 的根因仍未確認。如要複驗發行版，先核對載入的 LV commit，再從主視窗 VisualLatent 分頁授權資料夾，依第一階段 4.3／R7 重跑。
+前四階段的實機紀錄來自隔離的 NativeApp Desktop 開發主機。第五階段已更新本機既有安裝版，並在 0.2.5 完成原生選擇器授權、COCO 影像分析和 Annotation 往返。0.2.6 修正貼邊框儲存，已核對前後端版本、重新掃描、覆核讀寫與同一份 Annotation 回傳檔。先前 0.2.3 的啟動及選擇器問題在此次流程未重現，歷史根因仍未確認。
 
 ## 直接貼給實作 AI
 
@@ -25,7 +26,7 @@
 最後跑本階段完整回歸及 OpenSpec strict，逐項回報通過、失敗、未驗證、證據位置與下一個任務。只完成規格驗證不能宣稱產品驗收通過。
 ```
 
-要讓同一個 AI 連續完成全部工作，可在提示詞末尾加上「本輪範圍改為四個階段。每階段先記錄結果，再依交接條件繼續下一階段，全部做完後給一份總表。」
+要讓同一個 AI 連續完成全部工作，可在提示詞末尾加上「本輪範圍改為五個階段。每階段先記錄結果，再依交接條件繼續下一階段，全部做完後給一份總表。」
 
 ## 順序與接手位置
 
@@ -35,10 +36,11 @@
 | 2. [enhance-cleanlab-review-workspace](changes/enhance-cleanlab-review-workspace/tasks.md) | 篩選進度、近鄰證據、排除、歷史復原、連續及批次覆核、效能 | 從 1.1 建測資和量效能，先後端再 GUI。核對 W1–W6 與 4.3 實機。 |
 | 3. [add-cleanlab-cleanset-export](changes/add-cleanlab-cleanset-export/tasks.md) | 完整報表、預覽、另存修正版 YOLO ZIP | 從 1.1 確認版本及來源盤點。核對 C01–C10，須下載、解壓並重新分析。 |
 | 4. [add-cleanlab-model-assisted-review](changes/add-cleanlab-model-assisted-review/tasks.md) | 選用本機三折分類器，依折外分數排序，沿用人工覆核及匯出 | 從 1.1 確認共用介面。核對 M1–M10，須實際訓練、驗證分組隔離及跨模式回讀。 |
+| 5. [add-cleanlab-dataset-audit](changes/add-cleanlab-dataset-audit/tasks.md) | 全圖框檢查、重複與跨分割配對、Annotation、進度與重評 | 準備原圖及含信心值的 YOLO 預測。依 1.1–1.6 核對，再依 2.1–2.4 執行回歸與安裝版複驗。 |
 
 **自動續做方式**　按表格順序檢查各 `tasks.md` 的未勾項和上次結果。先重查外部阻礙是否解除。取第一個仍有可執行工作的階段，從尚未完成的步驟繼續。已完成的項目保留原紀錄，回歸失敗則另記失敗並修復。每個階段的 F1、F2 等測資名稱只在該階段有效。
 
-**階段交接條件**　後續工作需要前階段的實際程式和通過的相關測試。第一階段須交付可信的來源快照、決定讀寫與舊 API。第二階段須交付逐筆版本、撤回及完整歷史。第三階段須交付共用匯出計畫和報表。第四階段沿用前三階段的介面。若僅剩外部環境阻礙，可繼續不依賴該環境的項目，保留之前的缺口。若所需介面缺失或測試失敗，先處理前置問題，不得用假回應作為整合通過的證據。
+**階段交接條件**　後續工作需要前階段的實際程式和通過的相關測試。第一階段須交付可信的來源快照、決定讀寫與舊 API。第二階段須交付逐筆版本、撤回及完整歷史。第三階段須交付共用匯出計畫和報表。第四階段沿用前三階段的介面。第五階段依賴來源盤點、人工決定、模型分組及原生標註交接。若僅剩外部環境阻礙，可繼續不依賴該環境的項目，保留之前的缺口。若所需介面缺失或測試失敗，先處理前置問題，不得用假回應作為整合通過的證據。
 
 **原始交接時的缺口（歷史紀錄）**　第一階段第 1–4 節有歷史結果。先前 NativeApp 已能啟動並覆核整圖，物件級選擇資料夾曾回 503。真實 DINOv2 一致性測試曾因權重缺失略過。重跑後追加日期、版本和實測結果。`/api/v1/health` 回 200 只能證明 worker 有回應。資料夾授權、框線、儲存及重啟讀回都要分別確認。
 
@@ -73,15 +75,15 @@ npm --prefix web run build
 
 ### 回歸範圍
 
-每階段先跑各自 `tasks.md` 的命令與實機流程，再跑已交付階段的回歸。下方為全部四階段程式和測試都已建立時的合併清單。尚未到該階段的測試檔不用提前建立。已到該階段卻缺檔或測試數為零，須補測。
+每階段先跑各自 `tasks.md` 的命令與實機流程，再跑已交付階段的回歸。下方為全部五階段程式和測試都已建立時的合併清單。尚未到該階段的測試檔不用提前建立。已到該階段卻缺檔或測試數為零，須補測。
 
 ```sh
 python -m pytest -q -rs tests/test_react_label_quality.py tests/test_cleanlab_review_store.py
 python -m pytest -q -rs tests/test_react_curation_handoff.py -k readback
-python -m pytest -q -rs tests/test_cleanlab_workspace.py tests/test_cleanlab_export.py tests/test_cleanlab_model_assisted.py
+python -m pytest -q -rs tests/test_cleanlab_workspace.py tests/test_cleanlab_export.py tests/test_cleanlab_model_assisted.py tests/test_cleanlab_audit.py
 npm --prefix web run build
 python -m pytest -q -rs -m e2e tests/e2e/test_react_label_quality_e2e.py
-python -m pytest -q -rs -m e2e tests/e2e/test_cleanlab_workspace_e2e.py tests/e2e/test_cleanlab_export_e2e.py tests/e2e/test_cleanlab_model_assisted_e2e.py
+python -m pytest -q -rs -m e2e tests/e2e/test_cleanlab_workspace_e2e.py tests/e2e/test_cleanlab_export_e2e.py tests/e2e/test_cleanlab_model_assisted_e2e.py tests/e2e/test_cleanlab_audit_e2e.py
 npm exec --yes -- @fission-ai/openspec@2.4.1 validate --all --strict --no-interactive
 git diff --check
 ```
