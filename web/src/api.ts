@@ -718,6 +718,15 @@ export type ClassSimilarityItem = {
   tied_rival_classes: string[];
 };
 
+export type NeighborSource = "knn" | "consensus" | "adaptive" | "consensus_adaptive";
+export type CleanLabRankingSource = NeighborSource | "oof";
+export type CleanLabVote = {
+  model: string; suggested: string | null; share: number | null; threshold: number; agrees: boolean;
+};
+export type CleanLabPriorityInfo = {
+  models: string[]; required: number; adaptive: boolean; before: number; after: number;
+  classes: Array<{label: string; count: number; before: number; after: number; thresholds: number[]}>;
+};
 export type LabelQualityResult = {
   run_id: string;
   model_id: string;
@@ -734,6 +743,8 @@ export type LabelQualityResult = {
     own: string;
     suggested: string;
     suggested_frac: number;
+    model_votes?: CleanLabVote[];
+    agreeing_models?: number;
     own_frac: number;
     disagreement: number;
     bbox: [number, number, number, number] | null;
@@ -776,7 +787,7 @@ export type CleanLabJob = {
 });
 
 type SavedEvidence = {
-  ranking_source: "knn" | "oof";
+  ranking_source: CleanLabRankingSource;
   ranking_id: string | null;
   k: number | null;
   label_quality: number | null;
@@ -807,6 +818,7 @@ export type CleanLabCandidate = {
     & {label_quality: number; suggested_score: number; consensus?: never}));
 
 export type CleanLabCandidatePage = {
+  priority?: CleanLabPriorityInfo;
   snapshot_id: string;
   unit: "image" | "object";
   total: number;
@@ -815,7 +827,7 @@ export type CleanLabCandidatePage = {
   first_unreviewed_offset: number | null;
   next_unreviewed_offset: number | null;
   anchor_offset?: number | null;
-  ranking_source: "knn" | "oof";
+  ranking_source: CleanLabRankingSource;
   ranking_id: string;
   ranking_total: number;
   counts: CleanLabCounts;
@@ -879,7 +891,7 @@ export type CleanLabBatchPlan = {
   preview_id: string;
   snapshot_id: string;
   model_id: string;
-  ranking_source: "knn" | "oof";
+  ranking_source: CleanLabRankingSource;
   ranking_id: string;
   decision: CleanLabDecision;
   unit: "image" | "object";
@@ -2035,7 +2047,7 @@ export const api = {
       { method: cancel ? "DELETE" : "GET", signal }),
   cleanlabCandidates: (runId: string, modelId: string, offset = 0, limit = 30, filters: {
     status?: CleanLabStatus | ""; own?: string; suggested?: string; q?: string;
-    after_rank?: number; anchor_rank?: number; ranking_id?: string; ranking_source?: "knn" | "oof";
+    after_rank?: number; anchor_rank?: number; ranking_id?: string; ranking_source?: CleanLabRankingSource;
   } = {}, signal?: AbortSignal) => {
     const params = new URLSearchParams({ model_id: modelId, offset: String(offset), limit: String(limit) });
     if (filters.status) params.set("status", filters.status);
@@ -2058,7 +2070,7 @@ export const api = {
     request<{ snapshot_id: string; offset: number; limit: number; total: number; items: CleanLabReviewListItem[] }>(
       "/api/v1/runs/" + encodeURIComponent(runId) + "/cleanlab/reviews?" + new URLSearchParams({ snapshot_id: snapshotId, offset: String(offset), limit: String(limit) }), { signal }),
   cleanlabBatchPreview: (runId: string, input: {
-    snapshot_id: string; model_id: string; ranking_source: "knn" | "oof"; ranking_id: string;
+    snapshot_id: string; model_id: string; ranking_source: CleanLabRankingSource; ranking_id: string;
     decision: CleanLabDecision; label?: string;
     items: Array<{ record_id: string; expected_revision: number; suggested_label: string }>;
   }) => request<CleanLabBatchPlan>(
@@ -2066,7 +2078,7 @@ export const api = {
     { method: "POST", body: JSON.stringify(input) },
   ),
   cleanlabBatchCommit: (runId: string, input: {
-    snapshot_id: string; model_id: string; ranking_source: "knn" | "oof"; ranking_id: string;
+    snapshot_id: string; model_id: string; ranking_source: CleanLabRankingSource; ranking_id: string;
     decision: CleanLabDecision; label?: string; preview_id: string; operation_id: string;
     items: Array<{ record_id: string; expected_revision: number; suggested_label: string }>;
   }) => request<{ batch_id: string; snapshot_id: string; items: Array<{ record_id: string; review: CleanLabSavedReview }> }>(
@@ -2091,7 +2103,7 @@ export const api = {
     decision: CleanLabDecision;
     suggested_label: string;
     label?: string;
-    ranking_source?: "knn" | "oof";
+    ranking_source?: CleanLabRankingSource;
     ranking_id?: string;
   }) => request<{ review: CleanLabSavedReview }>(
     "/api/v1/runs/" + encodeURIComponent(runId) + "/cleanlab/reviews/" + encodeURIComponent(recordId),

@@ -2915,7 +2915,7 @@ export default function App() {
         </Suspense>
       ) : activeTool === "label_quality" && run && currentRunId ? (
         <Suspense fallback={<WorkspaceLoading title={t("Label quality", "標錯偵測／類別混淆")} />}>
-          <LazyLabelQualityWorkspace
+          <LazyLabelQualityWorkspace models={run.models}
             predictionFolder={run.mode === "detector" && predictionFolderReady ? predictionFolder.trim() : undefined}
             key={`${currentRunId}-${activeModelId}`}
             runId={currentRunId}
@@ -3551,7 +3551,7 @@ export default function App() {
                   }}>
                   <summary>🩹 標錯偵測／類別混淆（全維度特徵）</summary>
                   {labelQualityMounted && <Suspense fallback={<WorkspaceLoading title={t("Label quality", "標錯偵測／類別混淆")} />}>
-                    <LazyLabelQualityWorkspace predictionFolder={run.mode === "detector" && predictionFolderReady ? predictionFolder.trim() : undefined} embedded visible={labelQualityOpen} key={`${currentRunId}-${activeModelId}-embedded`}
+                    <LazyLabelQualityWorkspace models={run.models} predictionFolder={run.mode === "detector" && predictionFolderReady ? predictionFolder.trim() : undefined} embedded visible={labelQualityOpen} key={`${currentRunId}-${activeModelId}-embedded`}
                       runId={currentRunId} modelId={activeModelId} unit={run.unit} mode={run.mode} records={run.records}
                       onDirtyChange={updateCleanlabState}
                       onReturn={() => { if (labelQualityDisclosure.current) labelQualityDisclosure.current.open = false; }}

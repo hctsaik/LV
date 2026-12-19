@@ -18,7 +18,7 @@ pytestmark = pytest.mark.e2e
 
 
 @contextmanager
-def workspace(tmp_path, monkeypatch, kind="image", zh=False):
+def workspace(tmp_path, monkeypatch, kind="image", zh=False, multi=False):
     root = tmp_path / "input"
     objects = kind == "object"
     vector = pattern_vector
@@ -51,7 +51,8 @@ def workspace(tmp_path, monkeypatch, kind="image", zh=False):
             folders = folders[:1]
     before = hashes(root)
     monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "cache"))
-    app = create_app(model_catalog=lambda: ["fixture-model"], model_loader=lambda _: vector,
+    models = ["fixture-model", "second-model"] if multi else ["fixture-model"]
+    app = create_app(model_catalog=lambda: models, model_loader=lambda _: vector,
                      object_model_loader=lambda _, **kw: vector)
     server, thread, url = _start_api(app)
     try:
@@ -63,7 +64,13 @@ def workspace(tmp_path, monkeypatch, kind="image", zh=False):
             page.add_init_script(f"localStorage.setItem('lv.interfaceLanguage.v2','{'zh-Hant' if zh else 'en'}');"
                                  f"localStorage.setItem('lv.visualize.setup','{json.dumps(setup)}')")
             page.goto(url, wait_until="networkidle")
-            page.get_by_test_id("model-choice-fixture-model").check()
+            model_menu = page.get_by_test_id("visualize-models").locator("summary")
+            if multi:
+                model_menu.click()
+            for model in models:
+                page.get_by_test_id(f"model-choice-{model}").check()
+            if multi:
+                model_menu.click()
             projections = page.get_by_test_id("visualize-projections").locator("summary")
             projections.click()
             page.get_by_test_id("projection-sumap").uncheck()

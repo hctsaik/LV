@@ -1,0 +1,28 @@
+.cl-priority, .cl-priority-votes {
+  display: grid;
+  gap: .5rem;
+  padding: .8rem 1rem;
+  margin-block: .75rem;
+  min-width: 0;
+  background: var(--surface, #fff);
+  border: 1px solid var(--line, #dce3ec);
+  border-radius: 10px;
+  overflow-wrap: anywhere;
+}
+.cl-priority-options, .cl-priority-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem 1.2rem;
+}
+.cl-priority-options label { display: inline-flex; align-items: center; gap: .45rem; }
+.cl-priority-options input { width: 1rem; height: 1rem; margin: 0; }
+.cl-priority small, .cl-priority-votes small { font-size: .88rem; line-height: 1.45; }
+.cl-priority summary { cursor: pointer; font-weight: 600; }
+.cl-priority-summary strong, .cl-priority summary { color: var(--accent, #315d92); }
+.cl-priority details { min-width: 0; }
+.cl-priority-table { max-height: 18rem; overflow: auto; margin-top: .5rem; }
+.cl-priority-table table { border-collapse: collapse; min-width: 100%; white-space: nowrap; }
+.cl-priority-table :is(td, th) { padding: .35rem .65rem; text-align: right; border-bottom: 1px solid var(--line, #dce3ec); }
+.cl-priority-table :is(td, th):first-child { text-align: left; }
+.cl-priority-table th { position: sticky; top: 0; background: var(--surface, #fff); }

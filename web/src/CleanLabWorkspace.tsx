@@ -5,6 +5,7 @@ import { useUiLanguage } from "./UiLanguage";
 import {
   api,
   type CleanLabCandidate,
+  type NeighborSource,
   type CleanLabCandidatePage,
   type CleanLabDecision,
   type CleanLabEvidence,
@@ -14,6 +15,7 @@ import {
   type CleanLabStatus,
 } from "./api";
 import CleanLabEvidencePanel, { consensusText } from "./CleanLabEvidencePanel";
+import { PriorityVotes } from "./CleanLabPriority";
 import SourceImagePreview from "./SourceImagePreview";
 import "./cleanlabWorkspace.css";
 
@@ -26,6 +28,8 @@ type Props = {
   onReturnToList: () => void;
   onSwitchMode: () => void;
   modelRankingId?: string;
+  neighborSource?: NeighborSource;
+  neighborRankingId?: string;
   onDirtyChange?: (dirty: boolean, saving: boolean) => void;
 };
 
@@ -42,7 +46,10 @@ function operationId() {
 function SavedEvidence({review}: {review: CleanLabSavedReview | CleanLabHistoryItem}) {
   const {t} = useUiLanguage();
   return <small>
-    {review.ranking_source === "oof" ? t("Local model assistance", "本機模型輔助") : t("Neighbors", "近鄰")}
+    {review.ranking_source === "oof" ? t("Local model assistance", "本機模型輔助") : (
+      review.ranking_source === "consensus_adaptive" ? t("Consensus + automatic thresholds", "多模型共識＋分類別自動門檻")
+      : review.ranking_source === "adaptive" ? t("Automatic class thresholds", "分類別自動門檻")
+      : review.ranking_source === "consensus" ? t("Model consensus", "多模型共識") : t("Neighbors", "近鄰"))}
     {review.label_quality != null && review.suggested_score != null &&
       ` · ${t("Original label quality", "原標籤品質")} ${review.label_quality.toFixed(2)} · ${t("Model score", "模型分數")} ${review.suggested_score.toFixed(2)} · ${review.algorithm_version}`}
   </small>;
@@ -67,10 +74,13 @@ export default function CleanLabWorkspace({
   onReturnToList,
   onSwitchMode,
   modelRankingId,
+  neighborSource = "knn",
+  neighborRankingId,
   onDirtyChange,
 }: Props) {
   const { t } = useUiLanguage();
-  const ranking = modelRankingId ? {ranking_source: "oof" as const, ranking_id: modelRankingId} : {};
+  const ranking = modelRankingId ? {ranking_source: "oof" as const, ranking_id: modelRankingId}
+    : {ranking_source: neighborSource, ranking_id: neighborRankingId};
   const [page, setPage] = useState<CleanLabCandidatePage | null>(null);
   const [filters, setFilters] = useState<Filters>({ status: "", own: "", suggested: "", q: "" });
   const [candidate, setCandidate] = useState<CleanLabCandidate | null>(null);
@@ -160,7 +170,7 @@ export default function CleanLabWorkspace({
     try {
       const pageOffset = Math.floor(absoluteOffset / PAGE_SIZE) * PAGE_SIZE;
       const result = await api.cleanlabCandidates(runId, modelId, pageOffset, PAGE_SIZE, {
-        ...nextFilters, ...ranking, ranking_id: page?.ranking_id ?? modelRankingId,
+        ...nextFilters, ...ranking, ranking_id: page?.ranking_id ?? ranking.ranking_id,
       });
       if (request !== requestId.current) return;
       if (result.total === 0) {
@@ -219,7 +229,7 @@ export default function CleanLabWorkspace({
       cancelled = true;
       requestId.current += 1;
     };
-  }, [runId, modelId, modelRankingId, initialOffset, startAtFirstUnreviewed]);
+  }, [runId, modelId, modelRankingId, neighborSource, neighborRankingId, initialOffset, startAtFirstUnreviewed]);
 
   useEffect(() => {
     if (!candidate || !page) return;
@@ -724,7 +734,7 @@ export default function CleanLabWorkspace({
           {!batchPreview && <>
             <label>{t("Decision", "決定")}
               <select autoFocus disabled={batchBusy} value={batchDecision} onChange={(event) => setBatchDecision(event.target.value as CleanLabDecision)}>
-                {page?.ranking_source === "knn" && <option value="accept_suggestion">{t("Accept each suggestion", "接受各筆建議")}</option>}
+                {page?.ranking_source !== "oof" && <option value="accept_suggestion">{t("Accept each suggestion", "接受各筆建議")}</option>}
                 <option value="keep_original">{t("Keep original label", "保留原標籤")}</option>
                 <option value="relabel">{t("Relabel to one class", "統一改標")}</option>
                 <option value="defer">{t("Defer for review", "留待覆核")}</option>
@@ -819,6 +829,7 @@ export default function CleanLabWorkspace({
               <small>{t("Lower scores indicate weaker support for the original label. Use this for ranking only. It is not the probability of an error.",
                 "分數越低，模型對原標籤的支持越弱。僅供排序參考，並非標錯機率。")}</small>
             </div> : <>
+              {candidate.model_votes && <PriorityVotes votes={candidate.model_votes} />}
               <p className="cleanlab-neighbor-ratio">{t("Neighbor share", "近鄰比例")} · {candidate.suggested} {(candidate.suggested_frac * 100).toFixed(0)}% · {candidate.own} {(candidate.own_frac * 100).toFixed(0)}% · {consensusText(candidate.consensus, t)}</p>
               {candidate.consensus !== "majority" && <p className="cleanlab-warning">{candidate.consensus === "tie"
                 ? t("Votes are tied. Use Relabel to choose a class.", "近鄰平票，請使用改標明確選擇類別。")

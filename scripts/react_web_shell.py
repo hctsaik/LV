@@ -63,6 +63,7 @@ from curation_store import CurationStore, CurationStoreError, curation_item_id
 from react_visualize_setup import VisualizeSetup, VisualizeSetupStore
 from fp_case_store import FalsePositiveCaseStore, public_case, utc_now as fp_case_utc_now
 from cleanlab_export_api import register_exports
+from cleanlab_priority import RankingSource, VERSION as PRIORITY_VERSION, prioritize
 from cleanlab_model_jobs import register_model_jobs, verify_ranking, stale_source
 from cleanlab_review_store import (
     CleanLabReviewStore,
@@ -280,7 +281,7 @@ class CleanLabReviewSaveRequest(BaseModel, extra="forbid"):
     decision: Literal["accept_suggestion", "keep_original", "relabel", "defer", "exclude"]
     suggested_label: str = Field(min_length=1, max_length=256)
     label: str | None = Field(default=None, max_length=256)
-    ranking_source: Literal["knn", "oof"] = "knn"
+    ranking_source: RankingSource = "knn"
     ranking_id: str | None = Field(default=None, min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
 
 
@@ -300,7 +301,7 @@ class CleanLabBatchItemRequest(BaseModel, extra="forbid"):
 class CleanLabBatchPreviewRequest(BaseModel, extra="forbid"):
     snapshot_id: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
     model_id: str = Field(min_length=1, max_length=128)
-    ranking_source: Literal["knn", "oof"] = "knn"
+    ranking_source: RankingSource = "knn"
     ranking_id: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
     decision: Literal["accept_suggestion", "keep_original", "relabel", "defer", "exclude"]
     label: str | None = Field(default=None, max_length=256)
@@ -8977,12 +8978,22 @@ def create_app(
                                    "bbox": record.get("bbox"), "split": record["split"]})
             return quality, run_snapshot, candidates, identity
 
+        multi = source in ("consensus", "consensus_adaptive")
+        with app.state.lock:
+            model_ids = sorted(app.state.raw_embeddings.get(run_id, {})) if multi else [model_id]
+        if multi and len(model_ids) < 2:
+            raise HTTPException(422, detail="Select at least two models and run analysis again.")
+        if model_id not in model_ids:
+            raise HTTPException(404, detail="Model embeddings are not available for this run")
         try:
-            # review_identity checks images and annotations together before any
-            # CleanLab result is returned. Keep the public summary checks separate.
-            quality = label_quality_result(
-                run_id, CreateLabelQualityRequest(model_id=model_id, k=10), validate_images=False,
-            )
+            # Validate images and annotations once for the shared snapshot below.
+            qualities = {
+                model: label_quality_result(
+                    run_id, CreateLabelQualityRequest(model_id=model, k=10), validate_images=False,
+                )
+                for model in model_ids
+            }
+            quality = qualities[model_id]
         except HTTPException as exc:
             detail = exc.detail if isinstance(exc.detail, dict) else {}
             if detail.get("code") == "STALE_LABEL_QUALITY_SOURCE":
@@ -9002,13 +9013,18 @@ def create_app(
                 })
             run_snapshot = copy.deepcopy(run)
             label_version = int(run_snapshot.get("_cleanlab_label_version", 0))
-            if app.state.label_quality_results.get((run_id, model_id, 10, label_version)) is not quality:
-                raise HTTPException(status_code=409, detail="The label ranking changed. Reload the list.")
-            features = app.state.raw_embeddings[run_id][model_id]
-            full_candidates = copy.deepcopy(app.state.label_quality_full_candidates.get(
-                (run_id, model_id, 10, label_version),
-            ))
-        if full_candidates is None:
+            raw = app.state.raw_embeddings[run_id]
+            if multi and sorted(raw) != model_ids:
+                raise stale_source()
+            rankings = {}
+            features = {}
+            for model in model_ids:
+                key = (run_id, model, 10, label_version)
+                if app.state.label_quality_results.get(key) is not qualities[model]:
+                    raise HTTPException(status_code=409, detail="The label ranking changed. Reload the list.")
+                features[model] = raw[model]
+                rankings[model] = app.state.label_quality_full_candidates.get(key)
+        if any(rows is None for rows in rankings.values()):
             raise HTTPException(status_code=409, detail={
                 "code": "CLEANLAB_CANDIDATES_UNAVAILABLE",
                 "message": "The full candidate ranking is unavailable. Re-run label-quality analysis.",
@@ -9021,10 +9037,20 @@ def create_app(
                 "message": "An image, annotation, or class mapping changed after this Visualize run. Run the analysis again.",
                 "request_id": uuid.uuid4().hex,
             })
+        fingerprints = {
+            model: hashlib.sha256(np.ascontiguousarray(values, dtype=np.float32)).hexdigest()
+            for model, values in features.items()
+        }
+        full_candidates = rankings[model_id]
+        if source != "knn":
+            full_candidates, priority = prioritize(model_id, source, qualities, rankings)
+            quality = {**quality, "priority": priority}
+            identity["algorithm_version"] = PRIORITY_VERSION
         ranking = {
-            "version": 1, "snapshot_id": identity["snapshot_id"], "model_id": model_id,
-            "ranking_source": "knn", "k": quality["k"],
-            "features": hashlib.sha256(np.ascontiguousarray(features, dtype=np.float32)).hexdigest(),
+            "version": 1 if source == "knn" else PRIORITY_VERSION,
+            "snapshot_id": identity["snapshot_id"], "model_id": model_id,
+            "ranking_source": source, "k": quality["k"],
+            "features": fingerprints[model_id] if source == "knn" else fingerprints,
             "candidates": full_candidates,
         }
         identity["ranking_id"] = hashlib.sha256(json.dumps(
@@ -9062,7 +9088,7 @@ def create_app(
         q: str | None = Query(default=None, max_length=256),
         after_rank: int | None = Query(default=None, ge=0),
         anchor_rank: int | None = Query(default=None, ge=1),
-        ranking_source: Literal["knn", "oof"] = "knn",
+        ranking_source: RankingSource = "knn",
         ranking_id: str | None = Query(default=None, min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$"),
     ) -> dict:
         quality, run_snapshot, full_candidates, identity = cleanlab_current_candidates(
@@ -9117,7 +9143,7 @@ def create_app(
                 "review": review,
                 "rank": rank,
                 "record_revision": revisions.get(record_id, 0),
-                **({"consensus": consensus} if ranking_source == "knn" else {}),
+                **({"consensus": consensus} if ranking_source != "oof" else {}),
             })
         ranking_total = len(indexed_candidates)
         filtered = [item for item in indexed_candidates if (
@@ -9142,6 +9168,7 @@ def create_app(
             "unit": run_snapshot.get("unit", "image"),
             "ranking_source": ranking_source,
             "ranking_id": ranking_current,
+            **({"priority": quality["priority"]} if "priority" in quality else {}),
             "ranking_total": ranking_total,
             "counts": counts,
             "total": len(filtered),
@@ -9161,7 +9188,7 @@ def create_app(
         model_id: str = Query(min_length=1, max_length=128),
         snapshot_id: str = Query(min_length=64, max_length=64),
         ranking_id: str = Query(min_length=64, max_length=64),
-        ranking_source: Literal["knn", "oof"] = "knn",
+        ranking_source: RankingSource = "knn",
     ) -> dict:
         quality, run_snapshot, full_candidates, identity = cleanlab_current_candidates(
             run_id, model_id, ranking_source, ranking_id)
@@ -9267,7 +9294,7 @@ def create_app(
                 "request_id": uuid.uuid4().hex,
             })
         current_ranking_id = identity["ranking_id"]
-        if request.ranking_id is not None and request.ranking_id != current_ranking_id:
+        if (request.ranking_id is not None or request.ranking_source != "knn") and request.ranking_id != current_ranking_id:
             raise HTTPException(status_code=409, detail={
                 "code": "CLEANLAB_STALE_RANKING", "message": "This CleanLab ranking has changed. Reload the candidate before saving.",
                 "request_id": uuid.uuid4().hex,
@@ -9296,7 +9323,7 @@ def create_app(
                 if str(run_snapshot["records"][int(voter)].get("label") or "") == label
             ) for label in votes}
             max_votes = max(vote_counts.values(), default=0)
-            if request.ranking_source == "knn" and sum(1 for value in vote_counts.values() if value == max_votes) > 1:
+            if request.ranking_source != "oof" and sum(1 for value in vote_counts.values() if value == max_votes) > 1:
                 raise HTTPException(status_code=422, detail="A tied neighbor vote cannot be accepted directly.")
             resolved_label = str(candidate["suggested"])
         elif request.decision == "keep_original":
