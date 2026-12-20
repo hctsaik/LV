@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -15,6 +16,7 @@ import labeling_handoff as labeling
 from cleanlab_model_jobs import stale_source
 from cleanlab_review_store import review_identity, sha256_file
 from fastapi import HTTPException, Response
+from PIL import Image
 from pydantic import BaseModel, Field
 from safe_io import safe_open_image
 
@@ -87,6 +89,34 @@ def send(src, names, issue, snapshot):
     return folder.name
 
 
+def _mask_box(shape, width, height):
+    """Convert a LabelMe PNG patch to half-open detection bounds without modifying it."""
+    points = shape["points"]
+    if not isinstance(points, list) or len(points) != 2 or not all(
+        isinstance(p, list) and len(p) == 2 and all(type(v) is int for v in p) for p in points
+    ):
+        raise ValueError("Invalid mask coordinates")
+    (x, y), (right, bottom) = points
+    if not (0 <= x <= right < width and 0 <= y <= bottom < height):
+        raise ValueError("Mask outside source")
+    size = (right - x + 1, bottom - y + 1)
+    if size[0] * size[1] > 32_000_000 or not isinstance(shape["mask"], str):
+        raise ValueError("Invalid mask patch")
+    raw = base64.b64decode(shape["mask"], validate=True)
+    try:
+        with Image.open(io.BytesIO(raw), formats=("PNG",)) as mask:
+            if mask.size != size or mask.mode != "L" or mask.is_animated:
+                raise ValueError("Mask dimensions or format differ")
+            values = {v for v, count in enumerate(mask.histogram()) if count}
+            bounds = mask.getbbox()
+            if not bounds or not (values <= {0, 255} or values <= {0, 1}):
+                raise ValueError("Expected non-empty binary mask")
+    except (Image.DecompressionBombError, OSError, SyntaxError) as exc:
+        raise ValueError("Invalid mask image") from exc
+    l, t, r, b = bounds
+    return [[x + l, y + t], [x + r, y + b]]
+
+
 def readback(hid, src, names, issue, snapshot):
     if not re.fullmatch(r"cleanlab_\d{8}_\d{6}_[a-f0-9]{6}", hid):
         raise stale_source()
@@ -124,7 +154,9 @@ def readback(hid, src, names, issue, snapshot):
     boxes = []
     for shape in result["shapes"]:
         points = shape["points"]
-        if shape["shape_type"] != "rectangle" or len(points) not in (2, 4):
+        if shape["shape_type"] == "mask":
+            points = _mask_box(shape, w, h)
+        elif shape["shape_type"] != "rectangle" or len(points) not in (2, 4):
             raise ValueError()
         coords = [(float(x), float(y)) for x, y in points]
         if not all(math.isfinite(x) and math.isfinite(y) for x, y in coords):
@@ -294,4 +326,4 @@ def register_audit(app, get_store, resolve, prediction_root, candidates):
         try:
             return readback(hid, *verified(run_id, token, issue_id))
         except (ValueError, TypeError, KeyError, IndexError, AttributeError, OSError, OverflowError) as exc:
-            raise HTTPException(422, "請核對 Annotation 回傳的矩形、影像和類別。") from exc
+            raise HTTPException(422, "請核對 Annotation 回傳的矩形、遮罩、影像和類別。") from exc
