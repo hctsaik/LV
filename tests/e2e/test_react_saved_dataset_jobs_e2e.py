@@ -1,6 +1,7 @@
 """Run saved human-reviewed data against pinned executable ONNX revisions in the UI."""
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 from io import BytesIO
@@ -132,6 +133,27 @@ def test_saved_dataset_runs_pinned_detector_pair_and_reopens_evaluation(tmp_path
 
             page.reload()
             expect(page.get_by_label("評估紀錄")).to_have_value(result["id"])
+            review = result_area.get_by_role("region", name="逐圖回查")
+            expect(review.get_by_role("row")).to_have_count(3)
+            review.get_by_label("變化類型").select_option("recovered")
+            expect(review.get_by_role("row")).to_have_count(2)
+            expected_sha = hashlib.sha256(normal_image).hexdigest()
+            review.get_by_role("searchbox").fill(expected_sha)
+            review.get_by_role("table").get_by_role("button").click()
+            expect(review.get_by_role("img", name="評估原圖")).to_be_visible()
+            with page.expect_download() as table_download:
+                review.get_by_role("button", name="下載篩選結果 CSV（AI4BI）").click()
+            with table_download.value.path().open(encoding="utf-8", newline="") as stream:
+                record, = csv.DictReader(stream)
+            assert record["evaluation_id"] == result["id"]
+            assert record["image_id"] == expected_sha
+            assert record["transition"] == "recovered"
+            assert record["candidate_asset_sha256"] == result["candidate_profile"]["asset_sha256"]
+            assert record["baseline_result"] == "false_alarm"
+            assert record["candidate_result"] == "correct"
+            assert "reviewer" not in record and "path" not in record
+            review.get_by_role("searchbox").fill("no-such-id")
+            expect(review.get_by_role("button", name="下載篩選結果 CSV（AI4BI）")).to_be_disabled()
             with page.expect_download() as export:
                 result_area.get_by_role("button", name="下載評估 JSON").click()
             exported = export.value.path().read_text(encoding="utf-8")

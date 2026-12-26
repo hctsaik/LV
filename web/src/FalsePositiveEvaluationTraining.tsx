@@ -7,6 +7,7 @@ import {
   type FalsePositiveExternalProfile,
   type FalsePositiveTrainingExport,
 } from "./api";
+import EvaluationComparison from "./EvaluationComparison";
 import ReferenceDatasetEvaluation, { type PreparedReferenceEvaluation } from "./ReferenceDatasetEvaluation";
 import { caseJobRunning, useCaseJob } from "./useCaseJob";
 import type { ReferenceDatasetSummary } from "./referenceDatasetApi";
@@ -417,6 +418,7 @@ export default function FalsePositiveEvaluationTraining({ caseData, datasets, on
           </table>
         </div>
         {latestEvaluation.baseline.detection && latestEvaluation.candidate.detection && <p className="fp-ext-boundary">框層級：改善前 TP/FP/FN {latestEvaluation.baseline.detection.tp}/{latestEvaluation.baseline.detection.fp}/{latestEvaluation.baseline.detection.fn} · 改善後 {latestEvaluation.candidate.detection.tp}/{latestEvaluation.candidate.detection.fp}/{latestEvaluation.candidate.detection.fn}</p>}
+        <EvaluationComparison key={latestEvaluation.id} evaluation={latestEvaluation} />
         <details><summary>群組支持數與逐圖結果</summary><pre>{JSON.stringify({ baseline_groups: latestEvaluation.baseline.groups, candidate_groups: latestEvaluation.candidate.groups, per_image: latestEvaluation.per_image }, null, 2)}</pre></details>
         <p className="fp-ext-boundary">{latestEvaluation.limitation}</p>
         <button type="button" className="fp-secondary-button" onClick={() => downloadJson(latestEvaluation, latestEvaluation.id + ".json")}>下載評估 JSON</button>
