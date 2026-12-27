@@ -259,7 +259,12 @@ def test_training_selection_rebuilds_against_matching_objects(monkeypatch, tmp_p
         latest = wait_for_job(client, rebuilt.json()["job_id"])
         assert latest["state"] == "completed", latest
         assert latest["result"]["training_confirmed"] == {"2": "good", "1": "bad"}
-        assert client.get(f"/api/v1/anomaly/models/{model_id}/training/projection").status_code == 404
+        # Both model versions remain available for side-by-side review.
+        assert latest["model_id"] != model_id
+        original_plot = client.get(f"/api/v1/anomaly/models/{model_id}/training/projection")
+        assert original_plot.status_code == 200
+        assert original_plot.json() == plot.json()
+        assert client.get("/api/v1/anomaly/models/am_0000000000000000/training/projection").status_code == 404
         bundle = client.app.state.anomaly_models[latest["model_id"]]
         np.testing.assert_array_equal(bundle["projection"]["good_obj_emb"], rows[[0]])
 
@@ -287,8 +292,9 @@ def test_anomaly_batch_resumes_checkpoints_and_monitor_preserves_reviews(monkeyp
     monkeypatch.setattr(al_batch, "_score_batch", scorer)
     with make_app(monkeypatch, tmp_path, anomaly_model_builder=builder) as client:
         created = client.post("/api/v1/anomaly/models/jobs", json={"train_folders": [str(targets)], "model_id": "fixture-model"})
-        assert wait_for_job(client, created.json()["job_id"])["state"] == "completed"
-        request = {"target_folders": [str(targets)], "k": 10, "objective": "novelty"}
+        model_job = wait_for_job(client, created.json()["job_id"])
+        assert model_job["state"] == "completed"
+        request = {"model_id": model_job["model_id"], "target_folders": [str(targets)], "k": 10, "objective": "novelty"}
         batch = wait_for_selection_job(client, client.post("/api/v1/anomaly/batch/jobs", json={**request, "resume": False}))
         assert batch["done"] and batch["objects_scored"] == 21
         assert score_calls == [20, 1]
@@ -349,13 +355,14 @@ def test_anomaly_reopens_legacy_monitor_with_grants_and_preserves_its_profile(mo
         np.asarray([int(Path(row["image_path"]).stem) / 20 for row in rows]), None, {},
     ))
     selected = {"target_folders": ["@nativeapp-folder:target"], "folder_grant_ids": ["target"]}
-    existing = {**selected, "workspace_dir": "@nativeapp-folder:watch", "workspace_grant_id": "watch"}
     with make_app(monkeypatch, tmp_path) as client:
         imported = client.post("/api/v1/anomaly/models/import", json={
             "folder": "@nativeapp-folder:bank", "folder_grant_id": "bank",
         })
         assert imported.status_code == 201, imported.text
         model_id = imported.json()["model"]["model_id"]
+        selected["model_id"] = model_id
+        existing = {**selected, "workspace_dir": "@nativeapp-folder:watch", "workspace_grant_id": "watch"}
         ungranted = client.post("/api/v1/anomaly/monitors/open", json={**selected, "workspace_dir": str(watch)})
         assert ungranted.status_code == 403
         assert client.post("/api/v1/anomaly/monitors/open", json=selected).json() == {"monitor": None}
@@ -476,6 +483,7 @@ def test_anomaly_score_rank_confirm_reapply_and_heatmap(monkeypatch, tmp_path: P
         assert model_job["state"] == "completed", model_job
 
         scored = client.post("/api/v1/anomaly/score-jobs", json={
+            "model_id": model_job["model_id"],
             "target_folders": [str(target_dir)],
             "contamination": 0.05,
         })
@@ -733,6 +741,7 @@ def test_anomaly_prelabel_preview_safe_export_and_revision_guard(monkeypatch, tm
         assert model_job["state"] == "completed", model_job
         model_bundle_id = model_job["result"]["model_id"]
         scored = client.post("/api/v1/anomaly/score-jobs", json={
+            "model_id": model_job["model_id"],
             "target_folders": [str(source)], "contamination": 0.05,
         })
         score_job = wait_for_score_job(client, scored.json()["job_id"])
@@ -838,6 +847,7 @@ def test_yolo_target_without_labels_returns_friendly_error(monkeypatch, tmp_path
         assert model_job["state"] == "completed", model_job
 
         scored = client.post("/api/v1/anomaly/score-jobs", json={
+            "model_id": model_job["model_id"],
             "target_folders": [str(target)],
             "contamination": 0.05,
         })
