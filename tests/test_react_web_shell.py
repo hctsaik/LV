@@ -15,6 +15,7 @@ import types
 import urllib.request
 from pathlib import Path
 from threading import Event
+from uuid import uuid4
 from zipfile import ZipFile
 
 import numpy as np
@@ -1100,30 +1101,38 @@ def test_case_lv_web_03_attr_01_attribute_grid_calibration_and_cell_candidate_re
         assert invalid_cell.status_code == 422
 
         selected = next(cell for cell in default["cells"] if cell["n"] > 0)
+        query_id = str(uuid4())
         mined = client.post(f"{base}/candidates", json={
+            "query_id": query_id,
             "folders": [str(pool)], "axis_x": "label", "axis_y": "brightness",
             "bins": 3, "x": selected["x"], "y": selected["y"],
         })
         assert mined.status_code == 200, mined.text
         candidates = mined.json()
+        assert candidates["query_id"] == query_id
         assert candidates["total"] == 3
         assert [item["distance"] for item in candidates["items"]] == sorted(
             item["distance"] for item in candidates["items"]
         )
         candidate_index = candidates["items"][0]["index"]
-        assert client.get(f"{base}/candidates/{candidate_index}/thumbnail").status_code == 200
-        csv_response = client.get(f"{base}/candidates.csv")
+        assert client.get(f"{base}/candidates/{query_id}/{candidate_index}/thumbnail").status_code == 200
+        csv_response = client.get(f"{base}/candidates/{query_id}.csv")
         assert csv_response.status_code == 200
         assert csv_response.text.lstrip("\ufeff").splitlines()[0] == "path,distance"
         assert str(pool) in csv_response.text
 
         empty = next(cell for cell in default["cells"] if cell["n"] == 0)
+        other_id = str(uuid4())
+        assert client.get(f"{base}/candidates/{other_id}.csv").status_code == 404
         empty_query = client.post(f"{base}/candidates", json={
+            "query_id": other_id,
             "folders": [str(pool)], "axis_x": "label", "axis_y": "brightness",
             "bins": 3, "x": empty["x"], "y": empty["y"],
         })
         assert empty_query.status_code == 200, empty_query.text
         assert empty_query.json()["total"] == 3
+        assert empty_query.json()["query_id"] == other_id
+        assert client.get(f"{base}/candidates/{query_id}.csv").content == csv_response.content
 
     assert source_hashes == {
         path: hashlib.sha256(path.read_bytes()).hexdigest()
@@ -2651,10 +2660,7 @@ def test_case_lv_web_01_ic_02_real_models_match_streamlit_projection_values(
         weight = model_dir / model_id / f"{model_id}.pth"
         assert weight.is_file(), f"missing local real-model weight: {weight}"
 
-    from sklearn.decomposition import PCA
-    from sklearn.manifold import TSNE
     from _utils import load_model
-    import app as streamlit_app
 
     monkeypatch.setenv("LV_CACHE_DIR", str(tmp_path / "react-cache"))
     monkeypatch.setenv("LV_CASES_DIR", str(tmp_path / "case-cache"))
@@ -2681,6 +2687,34 @@ def test_case_lv_web_01_ic_02_real_models_match_streamlit_projection_values(
     views = {(view["model_id"], view["method"]): view for view in run["views"]}
     assert set(views) == {(model_id, method) for model_id in models for method in methods}
 
+    # UMAP's spectral initialization can depend on prior eigensolver calls
+    # in the same process. Give the legacy calculation a fresh process.
+    np.savez(tmp_path / "embeddings.npz", **raw_by_model)
+    (tmp_path / "run.json").write_text(json.dumps(run), encoding="utf-8")
+    subprocess.run(
+        [sys.executable, "-c",
+         "import sys; from test_react_web_shell import _check_legacy_projections; "
+         "_check_legacy_projections(sys.argv[1])", str(tmp_path)],
+        cwd=Path(__file__).resolve().parent,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+        check=True,
+    )
+
+    for path, expected_hash in classifier_fixture["hashes"].items():
+        assert hashlib.sha256(Path(path).read_bytes()).hexdigest() == expected_hash
+
+
+def _check_legacy_projections(directory: str) -> None:
+    from sklearn.decomposition import PCA
+    from sklearn.manifold import TSNE
+    import app as streamlit_app
+
+    root = Path(directory)
+    with np.load(root / "embeddings.npz") as archive:
+        raw_by_model = dict(archive)
+    run = json.loads((root / "run.json").read_text(encoding="utf-8"))
+    models = run["models"]
+    views = {(view["model_id"], view["method"]): view for view in run["views"]}
     labels = [record["label"] for record in run["records"]]
     sample_count = len(run["records"])
     components = min(3, max(1, sample_count - 2))
@@ -2710,10 +2744,7 @@ def test_case_lv_web_01_ic_02_real_models_match_streamlit_projection_values(
             actual = np.asarray([[point["x"], point["y"]] for point in view["points"]])
             if coordinates.shape[1] == 1:
                 coordinates = np.hstack((coordinates, np.zeros((len(coordinates), 1))))
-            np.testing.assert_allclose(actual, coordinates[:, :2], rtol=2e-4, atol=2e-4)
-
-    for path, expected_hash in classifier_fixture["hashes"].items():
-        assert hashlib.sha256(Path(path).read_bytes()).hexdigest() == expected_hash
+            np.testing.assert_allclose(actual, coordinates[:, :2], rtol=2e-4, atol=2e-4, err_msg=f"{model_id} {method}")
 
 
 def test_case_lv_web_01_ic_03_fixed_umap_reference_frame(

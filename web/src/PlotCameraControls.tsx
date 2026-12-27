@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useState } from "react";
 import Plotly from "plotly.js-dist-min";
 import type { Layout, PlotRelayoutEvent } from "plotly.js";
 import { useUiLanguage } from "./UiLanguage";
@@ -11,12 +11,12 @@ type Camera = NonNullable<NonNullable<Layout["scene"]>["camera"]>;
 
 export function usePlotCamera(viewKey: string, defaultEye: CameraPoint) {
   const [plot, setPlot] = useState<HTMLElement | null>(null);
-  const lastCamera = useRef<{ viewKey: string; camera: Camera } | null>(null);
-  const camera = lastCamera.current?.viewKey === viewKey ? lastCamera.current.camera : { eye: defaultEye };
+  const [lastCamera, setLastCamera] = useState<{ viewKey: string; camera: Camera } | null>(null);
+  const camera = lastCamera?.viewKey === viewKey ? lastCamera.camera : { eye: defaultEye };
 
   function onRelayout(update: Readonly<PlotRelayoutEvent>) {
     const changedCamera = (update as { "scene.camera"?: Camera })["scene.camera"];
-    if (changedCamera) lastCamera.current = { viewKey, camera: changedCamera };
+    if (changedCamera) setLastCamera({ viewKey, camera: changedCamera });
   }
 
   return { plot, setPlot, camera, onRelayout };

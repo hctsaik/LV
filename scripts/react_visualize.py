@@ -16,6 +16,8 @@ from sklearn.decomposition import PCA
 
 from _utils import extract_embeddings, load_model, yaml_class_names
 from interaction import compute_label_disagreement_with_pairs, compute_outlier_scores
+from cleanlab_export import capture_inventory
+from cleanlab_review_store import capture_review_dependencies, dependencies_current
 from manifest import (
     manifest_path_for,
     rel_key,
@@ -396,6 +398,9 @@ def run_image_visualization(
         ):
             raise VisualizationInputError("INVALID_OBJECT_POLICY", "The object crop policy is invalid.")
 
+    cleanlab_source_dependencies: list[dict] = []
+    cleanlab_source_records: list[dict] = []
+    cleanlab_record_dependencies: list[list[dict]] = []
     check_cancelled()
     if mode == "classifier":
         resolved_class_names: list[str] = []
@@ -447,6 +452,10 @@ def run_image_visualization(
                 "Choose a YOLO dataset root, a folder with same-name image and YOLO TXT files, "
                 "or a folder with COCO JSON, VOC XML, LabelMe, or NDJSON annotations.",
             )
+        taxonomy_before = capture_review_dependencies(
+            [], mode="detector", unit=unit, folders=resolved_folders,
+            prefer_manual_classes=prefer_class_names, coverage_discovery=coverage_discovery,
+        )[1]
         try:
             resolved_class_names = explicit_names or _detector_class_names(
                 resolved_folders, class_names, coverage_discovery=coverage_discovery,
@@ -457,6 +466,15 @@ def run_image_visualization(
             ):
                 raise
             resolved_class_names = []
+        cleanlab_source_records = [dict(record) for record in records]
+        cleanlab_record_dependencies, cleanlab_source_dependencies = capture_review_dependencies(
+            cleanlab_source_records, mode=mode, unit=unit, folders=resolved_folders,
+            prefer_manual_classes=prefer_class_names, coverage_discovery=coverage_discovery,
+        )
+        if not dependencies_current(taxonomy_before):
+            raise VisualizationInputError(
+                "SOURCE_CHANGED", "The class mapping changed during analysis. Run Visualize again.",
+            )
         for record in records:
             record["label"] = detector_image_label(record, resolved_class_names)
     else:
@@ -465,6 +483,7 @@ def run_image_visualization(
         raise VisualizationInputError("NO_IMAGES", "No images were found in the selected folders.")
 
     readable, unreadable = partition_readable([record["path"] for record in records])
+    inventory = capture_inventory(resolved_folders, records, mode == "detector", unreadable, check_cancelled)
     readable_keys = {str(path.resolve()) for path in readable}
     records = [record for record in records if str(Path(record["path"]).resolve()) in readable_keys]
     if not records:
@@ -473,6 +492,12 @@ def run_image_visualization(
     label_paths = {row["path"]: row["label_path"] for row in source_records} if mode == "detector" else {}
     object_records: list[dict] | None = None
     if unit == "object":
+        if not cleanlab_source_records:
+            cleanlab_source_records = [dict(record) for record in source_records]
+            cleanlab_record_dependencies, cleanlab_source_dependencies = capture_review_dependencies(
+                cleanlab_source_records, mode=mode, unit=unit, folders=resolved_folders,
+                prefer_manual_classes=prefer_class_names, coverage_discovery=coverage_discovery,
+            )
         from interaction import discover_yolo_objects
 
         object_records = discover_yolo_objects(
@@ -494,6 +519,15 @@ def run_image_visualization(
                 "score": float(item["score"]) if item.get("score") is not None else None,
             }
             for item in object_records
+        ]
+    if cleanlab_source_records:
+        dependencies_by_image = {
+            str(Path(source["path"]).resolve()): dependencies
+            for source, dependencies in zip(cleanlab_source_records, cleanlab_record_dependencies, strict=True)
+        }
+        cleanlab_record_dependencies = [
+            dependencies_by_image.get(str(Path(record["path"]).resolve()), [])
+            for record in records
         ]
     check_cancelled()
 
@@ -727,6 +761,10 @@ def run_image_visualization(
         path = Path(record["path"]).resolve()
         folder = folder_by_path[path]
         record_manifests.append(manifest_by_folder[folder][rel_key(folder, path)])
+    if not dependencies_current(cleanlab_source_dependencies):
+        raise VisualizationInputError(
+            "SOURCE_CHANGED", "An annotation or class mapping changed during analysis. Run Visualize again.",
+        )
     return {
         "mode": mode,
         "unit": unit,
@@ -751,6 +789,9 @@ def run_image_visualization(
         "image_paths": [Path(record["path"]).resolve() for record in records],
         **({"_object_crop_paths": object_crop_paths} if unit == "object" and snapshot_object_crops else {}),
         "_yolo_label_paths": [label_paths.get(record["path"]) for record in records] if mode == "detector" else [],
+        "_cleanlab_inventory": inventory,
+        "_cleanlab_record_dependencies": cleanlab_record_dependencies or [[] for _ in records],
+        "_cleanlab_source_dependencies": cleanlab_source_dependencies,
         # Keep the content identity aligned with the manifest keys used by
         # embedding extraction. The web adapter stores this privately so a
         # later diagnostics handoff can detect edits made after this run.

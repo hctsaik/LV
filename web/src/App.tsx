@@ -2,6 +2,7 @@ import { objectConfidenceLabel, stepObjectConfidence } from "./objectFilters";
 import {
   lazy,
   Suspense,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useId,
@@ -13,6 +14,9 @@ import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
+import { useViewerSync } from "./useViewerSync";
+import {useDatasetCenter, useDatasetPosition} from "./nativeDataset";
+
 import { createPortal } from "react-dom";
 import {
   api,
@@ -753,6 +757,7 @@ export default function App() {
   const [detectorCaseLink, setDetectorCaseLink] = useState(initialCaseLink?.diagnostic ? initialCaseLink : null);
   const [activeTool, setActiveTool] = useState<Workspace>(detectorCaseLink ? "diagnostics" : initialCaseLink || new URLSearchParams(window.location.search).has("inv_workspace") || new URLSearchParams(window.location.search).get("inv_view") === "cases" ? "false_positive" : "visualize");
   const [feedbackRequest, setFeedbackRequest] = useState(0);
+  const [labelQualityOpen, setLabelQualityOpen] = useState(false);
   const [labelQualityMounted, setLabelQualityMounted] = useState(false);
   const [mountedWorkspaces, setMountedWorkspaces] = useState<Set<Workspace>>(() => new Set());
   const groupDiffScrollPosition = useRef(0);
@@ -763,6 +768,11 @@ export default function App() {
   const [umapReferenceEnabled, setUmapReferenceEnabled] = useState(savedSetup.umapReference);
   const [umapRebuildRequested, setUmapRebuildRequested] = useState(false);
   const [activeModelId, setActiveModelId] = useState("");
+  const cleanlabState = useRef({ dirty: false, saving: false });
+  const updateCleanlabState = useCallback((dirty: boolean, saving: boolean) => {
+    cleanlabState.current = { dirty, saving };
+  }, []);
+  const [pendingCleanlabLeave, setPendingCleanlabLeave] = useState<(() => void) | null>(null);
   const [activeMethod, setActiveMethod] = useState<ProjectionMethod>("sumap");
   const [dimension, setDimension] = useState<2 | 3>(2);
   const [folders, setFolders] = useState<string[]>(savedSetup.folders);
@@ -2050,7 +2060,7 @@ export default function App() {
     setDimension(2);
   }
 
-  async function runAnalysis() {
+  async function runAnalysisNow() {
     if (rememberedFolderNames.length) {
       setError(t("Choose the remaining folders again or remove them from the saved setup.", "請重新選取其餘資料夾，或從已儲存的設定移除它們。"));
       return;
@@ -2090,8 +2100,21 @@ export default function App() {
     );
   }
 
+  function requestCleanlabLeave(action: () => void) {
+    if (cleanlabState.current.saving) return;
+    if (cleanlabState.current.dirty) {
+      setPendingCleanlabLeave(() => action);
+      return;
+    }
+    action();
+  }
+
+  function runAnalysis() {
+    requestCleanlabLeave(() => { void runAnalysisNow(); });
+  }
+
   async function runDemoAnalysis() {
-    await executeVisualization(api.createVisualizeDemo, [], true);
+    requestCleanlabLeave(() => { void executeVisualization(api.createVisualizeDemo, [], true); });
   }
 
   async function executeVisualization(createJob: () => Promise<{ job_id: string }>, submittedFolders: string[], demo = false) {
@@ -2326,14 +2349,56 @@ export default function App() {
   }
 
   function selectActiveModel(value: string) {
-    setActiveModelId(value);
-    const available = run?.views.filter((view) => view.model_id === value) || [];
-    if (!available.some((view) => view.method === activeMethod) && available[0]) {
-      setActiveMethod(available[0].method);
-    }
+    requestCleanlabLeave(() => {
+      setActiveModelId(value);
+      const available = run?.views.filter((view) => view.model_id === value) || [];
+      if (!available.some((view) => view.method === activeMethod) && available[0]) {
+        setActiveMethod(available[0].method);
+      }
+    });
   }
 
   function navigateTo(tool: Workspace) {
+    requestCleanlabLeave(() => navigateToNow(tool));
+  }
+
+  const datasetGrant = api.folderGrantIds(folders)[0];
+  const reviewedGrant = lastRunSetup?.folders.length === 1
+    ? api.folderGrantIds(lastRunSetup.folders)[0] : null;
+  useViewerSync(run?.mode === "detector" && reviewedGrant === datasetGrant ? currentRunId : null, reviewedGrant);
+  const pendingRecord = useRef<number | null>(null);
+  useDatasetCenter(connected && setupStorageMode==="managed", incoming=>{
+    if (busy || modeSwitching || detectorCaseLink || initialCaseLink) {
+      if (!incoming.automatic) setNotice("請先完成目前分析，再開啟資料集。");
+      return;
+    }
+    if (incoming.automatic && datasetGrant) return;
+    if (run && !window.confirm("切換資料集會關閉目前的視覺化結果，是否繼續？")) return;
+    if (run) clearDisplayedRun();
+    const {grant,position}=incoming;
+    const restored = [grant,...(incoming.related || [])].map(g=>api.restoreVisualizeFolder({
+      name:g.display_name, grant_id:g.grant_id, selection:"@nativeapp-folder:"+g.grant_id}));
+    setFolders(restored); setFolderDraft("");
+    setRememberedFolderNames(current=>current.filter(name=>!restored.some(f=>api.folderName(f)===name)));
+    pendingRecord.current=position.index ? position.index-1 : null;
+    const tool=position.tool;
+    navigateToNow(tool && ["visualize","compare","coverage","anomaly","fewshot","groupdiff","evaluation","curation",
+      "feedback","false_positive","class_similarity","label_quality","diagnostics"].includes(tool) ? tool as Workspace : "visualize");
+    setNotice("已接續資料集。需要新的分析結果時，請執行分析。");
+  });
+  useEffect(()=>{
+    const at=pendingRecord.current;
+    if (!run || at===null) return;
+    pendingRecord.current=null;
+    if (run.records.some(record=>record.index===at)) setSelectedIndex(at);
+  },[run]);
+  useDatasetPosition(datasetGrant, folders.length ? {
+    tool:activeTool,name:api.folderName(folders[0]),mode:analysisMode,
+    index:selectedIndex!==null ? selectedIndex+1 : (pendingRecord.current ?? -1)+1,
+    total:run?.records.length ?? 0
+  }:null,api.folderGrantIds(folders.slice(1)).filter((g):g is string=>!!g));
+
+  function navigateToNow(tool: Workspace) {
     if (activeTool === "groupdiff" && tool !== "groupdiff") groupDiffScrollPosition.current = window.scrollY;
     if (activeTool === "false_positive" && tool !== activeTool) setInitialCaseLink(null);
     if (detectorCaseLink && tool !== "diagnostics") {
@@ -2397,6 +2462,16 @@ export default function App() {
       try {
         if (!currentRunId || (batch.runId && currentRunId !== batch.runId)) {
           throw new Error("請先在 LV 載入送標時的資料集，再返回這個批次。");
+        }
+        if (batch.id.startsWith("cleanlab_")) {
+          await new Promise<void>((resolve, reject) => {
+            const unhandled = window.dispatchEvent(new CustomEvent("lv-cleanlab-return", {
+              cancelable:true, detail:{hid:batch.id,resolve,reject}
+            }));
+            if (unhandled) reject(new Error("請回到原本的 CleanLab 檢查頁面回讀。"));
+          });
+          reply(true);
+          return;
         }
         if (!batch.complete) {
           const result = await api.applyLabelingReadback(batch.id, currentRunId);
@@ -2931,12 +3006,15 @@ export default function App() {
         </Suspense>
       ) : activeTool === "label_quality" && run && currentRunId ? (
         <Suspense fallback={<WorkspaceLoading title={t("Label quality", "標錯偵測／類別混淆")} />}>
-          <LazyLabelQualityWorkspace
+          <LazyLabelQualityWorkspace models={run.models}
+            predictionFolder={run.mode === "detector" && predictionFolderReady ? predictionFolder.trim() : undefined}
             key={`${currentRunId}-${activeModelId}`}
             runId={currentRunId}
             modelId={activeModelId}
             unit={run.unit}
+            mode={run.mode}
             records={run.records}
+            onDirtyChange={updateCleanlabState}
             onReturn={() => navigateTo("visualize")}
             onOpenRecord={(index) => {
               navigateTo("visualize");
@@ -3563,12 +3641,14 @@ export default function App() {
                 {currentRunId && <details ref={labelQualityDisclosure} className="visualize-label-quality-disclosure" data-testid="visualize-label-quality"
                   onToggle={(event) => {
                     const open = event.currentTarget.open;
+                    setLabelQualityOpen(open);
                     if (open) setLabelQualityMounted(true);
                   }}>
                   <summary>🩹 標錯偵測／類別混淆（全維度特徵）</summary>
                   {labelQualityMounted && <Suspense fallback={<WorkspaceLoading title={t("Label quality", "標錯偵測／類別混淆")} />}>
-                    <LazyLabelQualityWorkspace embedded key={`${currentRunId}-${activeModelId}-embedded`}
-                      runId={currentRunId} modelId={activeModelId} unit={run.unit} records={run.records}
+                    <LazyLabelQualityWorkspace models={run.models} predictionFolder={run.mode === "detector" && predictionFolderReady ? predictionFolder.trim() : undefined} embedded visible={labelQualityOpen} key={`${currentRunId}-${activeModelId}-embedded`}
+                      runId={currentRunId} modelId={activeModelId} unit={run.unit} mode={run.mode} records={run.records}
+                      onDirtyChange={updateCleanlabState}
                       onReturn={() => { if (labelQualityDisclosure.current) labelQualityDisclosure.current.open = false; }}
                       onOpenRecord={(index) => {
                         setRankedViewerContext(null);
@@ -4221,6 +4301,24 @@ export default function App() {
         </main>
       </div>
       }
+      {pendingCleanlabLeave && <div className="cleanlab-guard-backdrop">
+        <section className="cleanlab-guard" role="alertdialog" aria-modal="true" aria-labelledby="app-cleanlab-guard-title">
+          <h3 id="app-cleanlab-guard-title">{t("Unsaved decision", "決定尚未儲存")}</h3>
+          <p>{t("Keep reviewing this candidate or discard the draft before leaving.", "你可以繼續覆核，或捨棄草稿後離開。")}</p>
+          <div>
+            <button type="button" className="workspace-secondary" autoFocus onClick={() => setPendingCleanlabLeave(null)}>
+              {t("Continue reviewing", "繼續覆核")}
+            </button>
+            <button type="button" className="primary-action" onClick={() => {
+              const action = pendingCleanlabLeave;
+              setPendingCleanlabLeave(null);
+              if (cleanlabState.current.saving) return;
+              updateCleanlabState(false, false);
+              action();
+            }}>{t("Discard draft", "捨棄草稿")}</button>
+          </div>
+        </section>
+      </div>}
       </div>
     </div>
   );

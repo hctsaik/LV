@@ -734,6 +734,15 @@ export type ClassSimilarityItem = {
   tied_rival_classes: string[];
 };
 
+export type NeighborSource = "knn" | "consensus" | "adaptive" | "consensus_adaptive";
+export type CleanLabRankingSource = NeighborSource | "oof";
+export type CleanLabVote = {
+  model: string; suggested: string | null; share: number | null; threshold: number; agrees: boolean;
+};
+export type CleanLabPriorityInfo = {
+  models: string[]; required: number; adaptive: boolean; before: number; after: number;
+  classes: Array<{label: string; count: number; before: number; after: number; thresholds: number[]}>;
+};
 export type LabelQualityResult = {
   run_id: string;
   model_id: string;
@@ -750,11 +759,166 @@ export type LabelQualityResult = {
     own: string;
     suggested: string;
     suggested_frac: number;
+    model_votes?: CleanLabVote[];
+    is_priority?: boolean;
+    agreeing_models?: number;
     own_frac: number;
     disagreement: number;
     bbox: [number, number, number, number] | null;
     obj_index: number | null;
   }>;
+};
+
+export type CleanLabDecision = "accept_suggestion" | "keep_original" | "relabel" | "defer" | "exclude";
+export type CleanLabExportFormat = "csv" | "json" | "yolo_zip";
+export type CleanLabExport = {
+  schema_version: number; snapshot_id: string; export_version: string;
+  zip_available: boolean; zip_blockers: Array<{code: string; message: string}>;
+  counts: {
+    records: number; reviewed: number; unreviewed: number; deferred: number;
+    keep: number; relabel: number; exclude_object: number; exclude_image: number;
+    images_before?: number; images_after?: number; boxes_before?: number; boxes_after?: number;
+  };
+  view: "all" | "changed"; total: number; offset: number; limit: number;
+  rows: Array<{
+    record_id: string; source_key: string; filename: string; split: string; obj_index: number | null;
+    original_label: string; output_label: string | null; suggested_label: string | null;
+    decision: CleanLabDecision | null; action: "keep" | "relabel" | "exclude_image" | "exclude_object";
+    model_id: string | null; record_revision: number;
+  }>;
+};
+
+export type CleanLabStatus = "unreviewed" | CleanLabDecision;
+export type CleanLabCounts = Record<CleanLabStatus, number>;
+
+type TrainingScope = "train_only" | "confirmed_unsplit";
+export type CleanLabJob = {
+  job_id: string; run_id: string; snapshot_id: string; model_id: string;
+  completed_folds: number; total_folds: number;
+  error: { code: string; message: string } | null;
+} & ({ state: "queued" | "running" | "cancelling" | "cancelled" | "failed" } | {
+  state: "completed"; ranking_id: string; algorithm_version: string; scope: TrainingScope;
+  scored_count: number; candidate_count: number;
+  corrected_count?: number; previous_count?: number; raw_count?: number;
+  excluded_by_reason: { non_training: number; cross_split_duplicate: number; review_excluded?: number };
+});
+
+type SavedEvidence = {
+  ranking_source: CleanLabRankingSource;
+  ranking_id: string | null;
+  k: number | null;
+  label_quality: number | null;
+  suggested_score: number | null;
+  algorithm_version: string | null;
+};
+
+export type CleanLabSavedReview = SavedEvidence & {
+  snapshot_id: string;
+  record_id: string;
+  decision: CleanLabDecision;
+  original_label: string;
+  suggested_label: string;
+  resolved_label: string | null;
+  model_id: string;
+  updated_at: string;
+  revision: number;
+};
+
+type NeighborCandidate = LabelQualityResult["candidates"][number];
+export type CleanLabCandidate = {
+  record_id: string;
+  review: CleanLabSavedReview | null;
+  rank: number;
+  record_revision: number;
+} & ((NeighborCandidate & {consensus: "tie" | "weak" | "majority"})
+  | (Omit<NeighborCandidate, "suggested_frac" | "own_frac" | "disagreement">
+    & {label_quality: number; suggested_score: number; consensus?: never}));
+
+export type CleanLabCandidatePage = {
+  priority?: CleanLabPriorityInfo;
+  snapshot_id: string;
+  unit: "image" | "object";
+  total: number;
+  offset: number;
+  limit: number;
+  first_unreviewed_offset: number | null;
+  next_unreviewed_offset: number | null;
+  anchor_offset?: number | null;
+  ranking_source: CleanLabRankingSource;
+  ranking_id: string;
+  ranking_total: number;
+  counts: CleanLabCounts;
+  classes: string[];
+  valid_labels: string[];
+  candidates: CleanLabCandidate[];
+};
+
+export type CleanLabEvidenceItem = {
+  bbox: [number, number, number, number] | null;
+  record_id: string;
+  index: number;
+  filename: string;
+  obj_index: number | null;
+  label: string;
+  cosine: number;
+  in_vote: boolean;
+  same_image: boolean;
+};
+
+export type CleanLabEvidence = {
+  snapshot_id: string;
+  ranking_id: string;
+  record_id: string;
+  record_revision: number;
+  review: CleanLabSavedReview | null;
+  effective_k: number;
+  vote_counts: Record<string, number>;
+  consensus: "tie" | "weak" | "majority";
+  voters: CleanLabEvidenceItem[];
+  own_examples: CleanLabEvidenceItem[];
+  suggested_examples: CleanLabEvidenceItem[];
+};
+
+export type CleanLabHistoryItem = SavedEvidence & {
+  record_id?: string;
+  revision: number;
+  action: string;
+  decision: CleanLabDecision | null;
+  original_label: string;
+  suggested_label: string;
+  resolved_label: string | null;
+  model_id: string;
+  updated_at: string | null;
+  batch_id: string | null;
+  restorable: boolean;
+  can_restore: boolean;
+};
+
+export type CleanLabReviewListItem = {
+  record_id: string;
+  record_revision: number;
+  updated_at: string;
+  filename: string;
+  index: number;
+  obj_index: number | null;
+  review: CleanLabSavedReview | null;
+};
+
+export type CleanLabBatchPlan = {
+  preview_id: string;
+  snapshot_id: string;
+  model_id: string;
+  ranking_source: CleanLabRankingSource;
+  ranking_id: string;
+  decision: CleanLabDecision;
+  unit: "image" | "object";
+  items: Array<{
+    record_id: string; index: number; filename: string; obj_index: number | null;
+    before_label: string; suggested_label: string; decision: CleanLabDecision;
+    resolved_label: string | null; expected_revision: number; blocker: string | null;
+  }>;
+  blockers: Array<{ record_id: string; reason: string }>;
+  can_commit: boolean;
 };
 
 export type ClassSimilarityBoxSummary = {
@@ -1847,7 +2011,9 @@ export type FalsePositiveSourceInput = {
   | { local_image_path: string; source_folder?: string; source_folder_grant_id?: string }
 );
 
-const grantErrorZh: Record<string, string> = {
+const localErrorZh: Record<string, string> = {
+  CLEANLAB_STALE_SOURCE: "來源或分析已變更，請重新分析後再覆核。",
+  CLEANLAB_STALE_RANKING: "排名已變更，請返回清單重新載入，若使用本機模型請重新訓練。",
   NATIVEAPP_HOST_UNAVAILABLE: "無法連線到 NativeApp 的資料夾授權服務。請重新開啟 LV 並選取資料夾。",
   FOLDER_GRANT_REJECTED: "NativeApp 無法驗證此資料夾的授權。請用「從裝置選擇資料夾」重新選取。",
   FOLDER_GRANT_REQUIRED: "請使用 NativeApp 的資料夾選擇器，為每個資料夾授權。",
@@ -1864,8 +2030,8 @@ type LocalApiFailure = {
 function localApiError(payload: LocalApiFailure | null, fallback: string): Error {
   const detail = payload?.detail;
   const code = payload?.code ?? (typeof detail === "object" ? detail?.code : undefined);
-  if (document.documentElement.lang !== "en" && typeof code === "string" && grantErrorZh[code]) {
-    return new Error(grantErrorZh[code]);
+  if (document.documentElement.lang !== "en" && typeof code === "string" && localErrorZh[code]) {
+    return new Error(localErrorZh[code]);
   }
   const message = [payload?.message, typeof detail === "string" ? detail : detail?.message, payload?.error]
     .find((value): value is string => typeof value === "string" && Boolean(value.trim()));
@@ -1911,12 +2077,14 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const body = await response.json().catch(() => null);
   if (!response.ok) {
     const action = document.documentElement.lang === "en" ? "Local request failed" : "本機請求失敗";
-    throw localApiError(body, `${action}（${response.status}）`);
+    const error = localApiError(body, `${action}（${response.status}）`);
+    Object.assign(error, { status: response.status, payload: body });
+    throw error;
   }
   return body as T;
 }
 
-async function requestLabelingHandoff<T extends { handoff_id: string }>(path: string, input: object): Promise<T> {
+export async function requestLabelingHandoff<T extends { handoff_id: string }>(path: string, input: object): Promise<T> {
   const result = await request<T>(path, { method: "POST", body: JSON.stringify(input) });
   window.dispatchEvent(new CustomEvent("lv-labeling-sent", { detail: result.handoff_id }));
   // The portal handles this existing command when LV is hosted inside it.
@@ -1965,6 +2133,90 @@ export const api = {
       "/api/v1/runs/" + encodeURIComponent(runId) + "/label-quality",
       { method: "POST", body: JSON.stringify(input) },
     ),
+  cleanlabExportPreview: (runId: string, view: CleanLabExport["view"], offset: number, version: string | undefined, signal: AbortSignal) => {
+    const params = new URLSearchParams({view, offset: String(offset)});
+    if (version) params.set("export_version", version);
+    return request<CleanLabExport>(`/api/v1/runs/${encodeURIComponent(runId)}/cleanlab/exports/preview?${params}`, {signal});
+  },
+  cleanlabDownload: (runId: string, plan: CleanLabExport, format: CleanLabExportFormat, signal: AbortSignal) =>
+    requestBlob(`/api/v1/runs/${encodeURIComponent(runId)}/cleanlab/exports/download`, {
+      snapshot_id: plan.snapshot_id, export_version: plan.export_version, format,
+    }, signal),
+  startCleanlabTraining: (runId: string, modelId: string, snapshotId: string, scope: TrainingScope, useReviews = false) =>
+    request<{job_id: string}>(`/api/v1/runs/${encodeURIComponent(runId)}/cleanlab/model-jobs`, {
+      method: "POST", body: JSON.stringify({ model_id: modelId, snapshot_id: snapshotId, scope, ...(useReviews ? {use_reviews: true} : {}) }),
+    }),
+  cleanlabTraining: (runId: string, jobId: string, signal: AbortSignal, cancel = false) =>
+    request<CleanLabJob>(`/api/v1/runs/${encodeURIComponent(runId)}/cleanlab/model-jobs/${encodeURIComponent(jobId)}`,
+      { method: cancel ? "DELETE" : "GET", signal }),
+  cleanlabCandidates: (runId: string, modelId: string, offset = 0, limit = 30, filters: {
+    status?: CleanLabStatus | ""; own?: string; suggested?: string; q?: string;
+    after_rank?: number; anchor_rank?: number; ranking_id?: string; ranking_source?: CleanLabRankingSource;
+  } = {}, signal?: AbortSignal) => {
+    const params = new URLSearchParams({ model_id: modelId, offset: String(offset), limit: String(limit) });
+    if (filters.status) params.set("status", filters.status);
+    if (filters.own) params.set("own", filters.own);
+    if (filters.suggested) params.set("suggested", filters.suggested);
+    if (filters.q) params.set("q", filters.q);
+    if (filters.anchor_rank !== undefined) params.set("anchor_rank", String(filters.anchor_rank));
+    if (filters.after_rank !== undefined) params.set("after_rank", String(filters.after_rank));
+    if (filters.ranking_source) params.set("ranking_source", filters.ranking_source);
+    if (filters.ranking_id) params.set("ranking_id", filters.ranking_id);
+    return request<CleanLabCandidatePage>(
+      "/api/v1/runs/" + encodeURIComponent(runId) + "/cleanlab/candidates?" + params,
+      { signal },
+    );
+  },
+  cleanlabEvidence: (runId: string, recordId: string, modelId: string, snapshotId: string, rankingId: string, signal?: AbortSignal, source = "knn") =>
+    request<CleanLabEvidence>("/api/v1/runs/" + encodeURIComponent(runId) + "/cleanlab/evidence/"
+      + encodeURIComponent(recordId) + "?" + new URLSearchParams({ model_id: modelId, snapshot_id: snapshotId, ranking_id: rankingId, ranking_source: source }), { signal }),
+  cleanlabReviews: (runId: string, snapshotId: string, offset = 0, limit = 30, signal?: AbortSignal) =>
+    request<{ snapshot_id: string; offset: number; limit: number; total: number; items: CleanLabReviewListItem[] }>(
+      "/api/v1/runs/" + encodeURIComponent(runId) + "/cleanlab/reviews?" + new URLSearchParams({ snapshot_id: snapshotId, offset: String(offset), limit: String(limit) }), { signal }),
+  cleanlabBatchPreview: (runId: string, input: {
+    snapshot_id: string; model_id: string; ranking_source: CleanLabRankingSource; ranking_id: string;
+    decision: CleanLabDecision; label?: string;
+    items: Array<{ record_id: string; expected_revision: number; suggested_label: string }>;
+  }) => request<CleanLabBatchPlan>(
+    "/api/v1/runs/" + encodeURIComponent(runId) + "/cleanlab/batch/preview",
+    { method: "POST", body: JSON.stringify(input) },
+  ),
+  cleanlabBatchCommit: (runId: string, input: {
+    snapshot_id: string; model_id: string; ranking_source: CleanLabRankingSource; ranking_id: string;
+    decision: CleanLabDecision; label?: string; preview_id: string; operation_id: string;
+    items: Array<{ record_id: string; expected_revision: number; suggested_label: string }>;
+  }) => request<{ batch_id: string; snapshot_id: string; items: Array<{ record_id: string; review: CleanLabSavedReview }> }>(
+    "/api/v1/runs/" + encodeURIComponent(runId) + "/cleanlab/batch/commit",
+    { method: "POST", body: JSON.stringify(input) },
+  ),
+  cleanlabReviewHistory: (runId: string, recordId: string, snapshotId: string, signal?: AbortSignal) =>
+    request<{ snapshot_id: string; record_id: string; record_revision: number; history: CleanLabHistoryItem[] }>(
+      "/api/v1/runs/" + encodeURIComponent(runId) + "/cleanlab/reviews/" + encodeURIComponent(recordId)
+        + "/history?" + new URLSearchParams({ snapshot_id: snapshotId }), { signal }),
+  restoreCleanlabReview: (runId: string, recordId: string, input: {
+    snapshot_id: string; expected_revision: number; target_revision: number; operation_id: string;
+  }) => request<{ review: CleanLabSavedReview | null; record_revision: number }>(
+    "/api/v1/runs/" + encodeURIComponent(runId) + "/cleanlab/reviews/" + encodeURIComponent(recordId) + "/restore",
+    { method: "POST", body: JSON.stringify(input) },
+  ),
+  saveCleanlabReview: (runId: string, recordId: string, input: {
+    model_id: string;
+    snapshot_id: string;
+    expected_revision: number;
+    operation_id: string;
+    decision: CleanLabDecision;
+    suggested_label: string;
+    label?: string;
+    ranking_source?: CleanLabRankingSource;
+    ranking_id?: string;
+  }) => request<{ review: CleanLabSavedReview }>(
+    "/api/v1/runs/" + encodeURIComponent(runId) + "/cleanlab/reviews/" + encodeURIComponent(recordId),
+    { method: "PUT", body: JSON.stringify(input) },
+  ),
+  runImageUrl: (runId: string, index: number) =>
+    (window.NATIVEAPP_LOCAL_API || "") + "/api/v1/runs/" + encodeURIComponent(runId) + "/images/" + index,
+  runObjectCropUrl: (runId: string, index: number) =>
+    (window.NATIVEAPP_LOCAL_API || "") + "/api/v1/runs/" + encodeURIComponent(runId) + "/images/" + index + "/crop",
   createClassSimilarityJob: (runId: string, input: { model_id: string; k: number; analysis_split: string }) =>
     request<{ job_id: string; run_id: string; state: string }>(
       "/api/v1/runs/" + encodeURIComponent(runId) + "/class-similarity/jobs",
@@ -3304,15 +3556,16 @@ export const api = {
       + "/searches/" + encodeURIComponent(searchId) + "/results/" + encodeURIComponent(resultId) + "/image"),
 };
 
-async function requestBlob(path: string, body: unknown): Promise<Blob> {
+async function requestBlob(path: string, body: unknown, signal?: AbortSignal): Promise<Blob> {
   const response = await fetch(localApiUrl(path), {
-    method: "POST",
+    method: "POST", signal,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
   if (!response.ok) {
     const payload = await response.json().catch(() => null);
-    throw localApiError(payload, document.documentElement.lang === "en" ? "Could not export the results." : "無法匯出結果。");
+    const error = localApiError(payload, document.documentElement.lang === "en" ? "Could not export the results." : "無法匯出結果。");
+    throw Object.assign(error, { status: response.status, payload });
   }
   return response.blob();
 }

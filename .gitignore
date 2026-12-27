@@ -58,3 +58,4 @@ tests/e2e/_*.log
 # React/Vite generated artifacts
 web/node_modules/
 web/dist/
+.vite/

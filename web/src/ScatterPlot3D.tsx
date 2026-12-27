@@ -12,7 +12,7 @@ import { coverageCandidateColor, coverageCandidateLabel, unknownCoverageClassCol
 const Plot = createPlotlyComponent(Plotly);
 const labelColors = ["#4976d0", "#e08144", "#38a27c", "#9a6cc3", "#c95567", "#718096"];
 const standardEye = { x: 1.25, y: 1.25, z: 1.25 };
-const visualizeEye = { x: 1.42, y: 1.42, z: 1.42 };
+const visualizeEye = { x: 1.85, y: 1.85, z: 1.85 };
 
 function colorMap(points: EmbeddingPoint[], palette: string[]) {
   const labels = [...new Set(points.map((point) => point.label))].sort();
@@ -63,7 +63,7 @@ export default function ScatterPlot3D({
   const { plot, setPlot, camera, onRelayout } = usePlotCamera(viewKey, defaultEye);
   const colors = coveragePresentation?.colors ?? visualizeClassColors ?? colorMap(points, labelColors);
   const numericColor = colorValues !== undefined && colorValues.length === points.length;
-  const chartHeight = coveragePresentation?.height ?? 440;
+  const chartHeight = coveragePresentation?.height ?? (visualizeClassColors ? 550 : 440);
   const selected = new Set(selectedIndices);
   const selectedCandidates = new Set(selectedCandidateIndices);
   const selectedCandidatePositions = selectedCandidateIndices
@@ -186,9 +186,9 @@ export default function ScatterPlot3D({
     scene: {
       dragmode: "orbit",
       camera,
-      xaxis: { title: { text: axisTitles[0] }, backgroundcolor: "#ffffff", gridcolor: "#e5eaf1" },
-      yaxis: { title: { text: axisTitles[1] }, backgroundcolor: "#ffffff", gridcolor: "#e5eaf1" },
-      zaxis: { title: { text: axisTitles[2] }, backgroundcolor: "#ffffff", gridcolor: "#e5eaf1" },
+      xaxis: { title: { text: axisTitles[0] }, backgroundcolor: "#ffffff", gridcolor: "#e5eaf1", ...(visualizeClassColors ? { nticks: 4 } : {}) },
+      yaxis: { title: { text: axisTitles[1] }, backgroundcolor: "#ffffff", gridcolor: "#e5eaf1", ...(visualizeClassColors ? { nticks: 5 } : {}) },
+      zaxis: { title: { text: axisTitles[2] }, backgroundcolor: "#ffffff", gridcolor: "#e5eaf1", ...(visualizeClassColors ? { nticks: 5 } : {}) },
       bgcolor: "#ffffff",
       ...(visualizeClassColors ? {
         annotations: clusterCenters.map((center) => ({

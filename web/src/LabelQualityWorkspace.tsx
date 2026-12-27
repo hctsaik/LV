@@ -1,3 +1,8 @@
+import Versions from "./CleanLabVersions";
+import { PriorityControls } from "./CleanLabPriority";
+import CleanLabAudit from "./CleanLabAudit";
+import CleanLabTraining from "./CleanLabTraining";
+import CleanLabExportPanel from "./CleanLabExportPanel";
 import { useEffect, useMemo, useRef, useState } from "react";
 import createPlotlyComponent from "react-plotly.js/factory";
 import Plotly from "plotly.js-dist-min";
@@ -9,19 +14,27 @@ const Plot = createPlotlyComponent(Plotly);
 import {
   api,
   type LabelQualityResult,
+  type CleanLabCandidatePage,
+  type NeighborSource,
   type RunRecord,
   type VisualizeUnit,
 } from "./api";
+import CleanLabWorkspace from "./CleanLabWorkspace";
 
 type Props = {
   runId: string;
   modelId: string;
+  models: string[];
   unit: VisualizeUnit;
+  mode: "classifier" | "detector";
   records: RunRecord[];
   embedded?: boolean;
+  predictionFolder?: string;
+  visible?: boolean;
   onReturn: () => void;
   onOpenRecord: (index: number) => void;
   onReplaceSelection: (indices: number[]) => void;
+  onDirtyChange?: (dirty: boolean, saving: boolean) => void;
 };
 
 // Plotly Blues, the same locked 0–100 scale used by the Streamlit heatmap.
@@ -48,12 +61,17 @@ function heatmapCellStyle(fraction: number) {
 export default function LabelQualityWorkspace({
   runId,
   modelId,
+  models,
   unit,
+  mode,
   records,
+  predictionFolder,
   embedded = false,
+  visible = true,
   onReturn,
   onOpenRecord,
   onReplaceSelection,
+  onDirtyChange,
 }: Props) {
   const { t, language } = useUiLanguage();
   const [activeView, setActiveView] = useState<"confusion" | "suspected">("confusion");
@@ -61,6 +79,16 @@ export default function LabelQualityWorkspace({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+  const [source, setSource] = useState<NeighborSource>("knn");
+  const [priority, setPriority] = useState<CleanLabCandidatePage | null>(null);
+  const [priorityError, setPriorityError] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [assisted, setAssisted] = useState(false);
+  const [cleanlabSession, setCleanlabSession] = useState<{ offset: number; firstUnreviewed: boolean; fromRemaining?: boolean; history?: boolean; rankingId?: string } | null>(null);
+  const startButton = useRef<HTMLButtonElement>(null);
+  const remainingButton = useRef<HTMLButtonElement>(null);
+  const suspectedTab = useRef<HTMLButtonElement>(null);
+  const cardButtons = useRef(new Map<number, HTMLButtonElement>());
   const initialCalculation = useRef(false);
   const classesPresent = new Set(records.map((record) => record.label).filter(Boolean));
   const ready = records.length >= 3 && classesPresent.size >= 2;
@@ -120,16 +148,62 @@ export default function LabelQualityWorkspace({
     void calculate();
   }, [ready]);
 
+  useEffect(() => {
+    if (source === "knn") return;
+    let current = true;
+    api.cleanlabCandidates(runId, modelId, 0, 30, { ranking_source: source }).then(page => {
+      if (current) setPriority(page);
+    }).catch(() => { if (current) setPriorityError(true); });
+    return () => { current = false; };
+  }, [source, runId, modelId, attempt]);
+
+  function changeSource(next: NeighborSource) {
+    setPriority(null);
+    setPriorityError(false);
+    setMessage("");
+    setSource(next);
+  }
+
+  const candidates: LabelQualityResult["candidates"] = source === "knn" ? result?.candidates ?? []
+    : priority?.candidates.filter(item => "suggested_frac" in item) ?? [];
+
+  const priorityCount = priority?.priority?.after ?? 0;
+
   function selectSuspected() {
-    if (!result?.candidates.length) return;
-    const indices = result.candidates.map((item) => item.index);
+    if (!candidates.length) return;
+    const indices = candidates.map((item) => item.index);
     onReplaceSelection(indices);
     setMessage(t(`Selected ${indices.length} suspected ${unit === "object" ? "object(s)" : "record(s)"} in Visualize.`,
       `已用 ${indices.length} ${unit === "object" ? "個疑似標錯物件" : "筆疑似標錯紀錄"}取代資料探索的目前選取。`));
   }
 
   return (
-    <Root className="label-quality-workspace" data-testid="label-quality-workspace" aria-labelledby={titleId}>
+    <Root className="label-quality-workspace" data-testid="label-quality-workspace" aria-labelledby={cleanlabSession ? "cleanlab-title" : titleId}>
+      {cleanlabSession ? <CleanLabWorkspace
+        runId={runId}
+        modelId={modelId}
+        modelRankingId={cleanlabSession.rankingId}
+        neighborSource={source}
+        neighborRankingId={priority?.ranking_id}
+        onSwitchMode={() => {
+          setAssisted(!assisted);
+          setCleanlabSession(null);
+          requestAnimationFrame(() => suspectedTab.current?.focus());
+        }}
+        initialOffset={cleanlabSession.offset}
+        initialHistory={cleanlabSession.history}
+        startAtFirstUnreviewed={cleanlabSession.firstUnreviewed}
+        onDirtyChange={onDirtyChange}
+        onReturnToList={() => {
+          setCleanlabSession(null);
+          const { firstUnreviewed, offset } = cleanlabSession;
+          window.requestAnimationFrame(() => {
+            const trigger = cleanlabSession.fromRemaining ? remainingButton.current
+              : firstUnreviewed ? startButton.current : cardButtons.current.get(offset);
+            (trigger ?? suspectedTab.current)?.focus();
+          });
+        }}
+      /> : <>
       <header className="label-quality-header">
         <div>
           <div className="eyebrow">{t("VISUALIZE · LABEL REVIEW", "資料探索 · 標註覆核")}</div>
@@ -139,6 +213,10 @@ export default function LabelQualityWorkspace({
         {!embedded && <button type="button" className="secondary-action" onClick={onReturn}>{t("Return to Visualize", "返回資料探索")}</button>}
       </header>
 
+      <Versions runId={runId} modelId={modelId} onRestore={()=>{
+        setAssisted(false);changeSource("knn");
+      }} />
+      <CleanLabAudit key={predictionFolder ?? ""} runId={runId} detector={mode === "detector"} predictionFolder={predictionFolder} />
       {!ready && <p className="label-quality-notice" data-testid="label-quality-insufficient">{t("At least three records from two classes are required.", "至少需要三筆資料，且涵蓋兩個類別。")}</p>}
       {loading && <p className="label-quality-notice" role="status">{t("Calculating label quality…", "正在計算標註品質…")}</p>}
       {error && <div className="label-quality-error" role="alert">{error}<button type="button" onClick={() => void calculate()} disabled={loading}>{t("Retry", "重試")}</button></div>}
@@ -156,7 +234,7 @@ export default function LabelQualityWorkspace({
           <button type="button" data-testid="label-quality-tab-confusion" aria-pressed={activeView === "confusion"} onClick={() => setActiveView("confusion")}>
             🔀 {t("Class confusion / separation", "類別混淆／分離度")}
           </button>
-          <button type="button" data-testid="label-quality-tab-suspected" aria-pressed={activeView === "suspected"} onClick={() => setActiveView("suspected")}>
+          <button type="button" ref={suspectedTab} data-testid="label-quality-tab-suspected" aria-pressed={activeView === "suspected"} onClick={() => setActiveView("suspected")}>
             🩹 {t("Suspected mislabeled", "疑似標錯")}
           </button>
         </div>
@@ -229,25 +307,70 @@ export default function LabelQualityWorkspace({
         <section className="label-quality-candidates" aria-labelledby="label-quality-candidates-title" hidden={activeView !== "suspected"}>
           <div className="label-quality-panel-heading">
             <div><div className="eyebrow">{t("HUMAN REVIEW CANDIDATES", "人工覆核候選")}</div><h2 id="label-quality-candidates-title">疑似標錯</h2></div>
-            <span>{t(`Showing up to ${result.candidates.length} of ${result.mismatch_count} records where neighbor-majority differs from the current label.`,
-              `近鄰多數標籤與目前標籤不同的紀錄共 ${result.mismatch_count} 筆，顯示前 ${result.candidates.length} 筆。`)}</span>
+            {!assisted && source === "knn" && <span>{t(`Showing up to ${candidates.length} of ${result.mismatch_count} records where neighbor-majority differs from the current label.`,
+              `近鄰多數標籤與目前標籤不同的紀錄共 ${result.mismatch_count} 筆，顯示前 ${candidates.length} 筆。`)}</span>}
           </div>
-          {result.candidates.length ? <>
+          <div className="label-quality-tabs" role="group" aria-label={t("Ranking source", "排名來源")}>
+            <button type="button" aria-pressed={!assisted} onClick={() => setAssisted(false)}>{t("Neighbors", "近鄰")}</button>
+            <button type="button" aria-pressed={assisted} onClick={() => setAssisted(true)}>{t("Local model assistance", "本機模型輔助")}</button>
+          </div>
+          <CleanLabExportPanel runId={runId} />
+          {!assisted && <PriorityControls models={models} source={source} onChange={changeSource} info={priority?.priority} />}
+          {assisted ? visible && activeView === "suspected" && <CleanLabTraining runId={runId} modelId={modelId}
+            records={records} needsObjects={mode === "detector" && unit !== "object"}
+            onReview={(rankingId) => setCleanlabSession({offset: 0, firstUnreviewed: true, rankingId})} />
+          : priorityError ? <div className="label-quality-error" role="alert">
+            {t("Could not sort candidates. Check the selected models and source files.", "無法排序候選，請檢查模型與來源檔。")}
+            <button type="button" onClick={() => { setPriorityError(false); setAttempt(value => value + 1); }}>{t("Retry", "重試")}</button>
+          </div> : source !== "knn" && !priority ? <p role="status">{t("Comparing neighbor votes…", "正在比較近鄰投票…")}</p>
+          : candidates.length ? <>
+            <button type="button" className="primary-action cleanlab-entry-button" data-testid="cleanlab-start"
+              ref={startButton} onClick={() => {
+                setCleanlabSession({ offset: 0, firstUnreviewed: true });
+              }}>{t("Start CleanLab review", "開始 CleanLab 覆核")}</button>
+            {priority && priorityCount > 0 && priorityCount < priority.total &&
+              <button type="button" className="workspace-secondary cleanlab-entry-button" ref={remainingButton}
+                data-testid="cleanlab-start-remaining"
+                onClick={() => setCleanlabSession({ offset: priorityCount, firstUnreviewed: false, fromRemaining: true })}>
+                {t(`Review remaining candidates from #${priorityCount + 1}`, `從第 ${priorityCount + 1} 筆覆核其餘候選`)}
+              </button>}
             <button type="button" className="primary-action" onClick={selectSuspected} data-testid="label-quality-select-candidates">
-              {t(`Add top ${result.candidates.length} suspected ${unit === "object" ? "objects" : "records"} to Visualize selection`,
-                `將前 ${result.candidates.length} 筆疑似標錯加到資料探索`)}
+              {t(`Add top ${candidates.length} suspected ${unit === "object" ? "objects" : "records"} to Visualize selection`,
+                `將前 ${candidates.length} 筆疑似標錯加到資料探索`)}
             </button>
+            {priority && priority.total > candidates.length && <p className="field-note">
+              {t(`Previewing the first ${candidates.length}. Open CleanLab to review all ${priority.total} candidates.`,
+                `此處預覽前 ${candidates.length} 筆，進入 CleanLab 可逐頁覆核全部 ${priority.total} 筆。`)}
+            </p>}
             <div className="label-quality-candidate-grid" data-testid="label-quality-candidate-grid">
-              {result.candidates.map((item) => <article className="label-quality-candidate" data-testid="label-quality-candidate" key={`${item.index}-${item.own}-${item.suggested}`}>
+              {candidates.map((item, candidateOffset) => <article className="label-quality-candidate" data-testid="label-quality-candidate"
+                data-index={item.index} data-candidate-offset={candidateOffset} key={`${item.index}-${item.own}-${item.suggested}`}>
                 <img src={`${window.NATIVEAPP_LOCAL_API || ""}/api/v1/runs/${encodeURIComponent(runId)}/images/${item.index}/${unit === "object" ? "crop" : "thumbnail"}`} alt={item.filename} loading="lazy" />
                 <div><strong>{item.own} → {item.suggested}</strong><span>{item.filename}</span><small>{t(
                   `Suggested class in ${(item.suggested_frac * 100).toFixed(0)}% of neighbors · current class ${(item.own_frac * 100).toFixed(0)}%`,
-                  `建議類別占近鄰 ${(item.suggested_frac * 100).toFixed(0)}% · 目前類別占 ${(item.own_frac * 100).toFixed(0)}%`)}</small></div>
-                <button type="button" className="secondary-action" onClick={() => onOpenRecord(item.index)}>{t("Open in Visualize", "在資料探索檢視")}</button>
+                  `建議類別占近鄰 ${(item.suggested_frac * 100).toFixed(0)}% · 目前類別占 ${(item.own_frac * 100).toFixed(0)}%`)}</small>
+                  {item.model_votes && <small>
+                    {item.is_priority ? t("Priority", "優先") : t("Standard", "一般")} · {t("Supporting models", "支持模型")} {item.agreeing_models} / {item.model_votes.length}
+                    {priority?.priority?.adaptive && ` · ${t("Active threshold", "目前模型門檻")} ≥ ${item.model_votes[0].threshold}%`}</small>}</div>
+                <div className="label-quality-candidate-actions">
+                  <button type="button" className="secondary-action" ref={(button) => {
+                    if (button) cardButtons.current.set(candidateOffset, button);
+                    else cardButtons.current.delete(candidateOffset);
+                  }} onClick={() => {
+                    setCleanlabSession({ offset: candidateOffset, firstUnreviewed: false });
+                  }} data-testid="cleanlab-review-candidate">{t("Review this", "覆核此筆")}</button>
+                  <button type="button" className="secondary-action" onClick={() => onOpenRecord(item.index)}>{t("Open in Visualize", "在資料探索檢視")}</button>
+                </div>
               </article>)}
             </div>
-          </> : <p className="label-quality-notice" data-testid="label-quality-no-candidates">{t("No record currently has a different neighbor-majority class.", "目前沒有近鄰多數標籤與原標籤不同的紀錄。")}</p>}
+          </> : <>
+            <button type="button" className="workspace-secondary" ref={startButton}
+              onClick={() => setCleanlabSession({offset: 0, firstUnreviewed: true, history: true})}>
+              {t("Review history", "覆核紀錄")}
+            </button>
+            <p className="label-quality-notice" data-testid="label-quality-no-candidates">{t("No record currently has a different neighbor-majority class.", "目前沒有近鄰多數標籤與原標籤不同的紀錄。")}</p></>}
         </section>
+      </>}
       </>}
     </Root>
   );

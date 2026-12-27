@@ -1,12 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useId, useEffect, useRef, useState } from "react";
 import { useUiLanguage } from "./UiLanguage";
 
-export default function SourceImagePreview({ src, filename, box }: {
+export default function SourceImagePreview({ src, filename, box, children }: {
+  children?: ReactNode;
   src: string;
   filename: string;
   box?: [number, number, number, number] | null;
 }) {
   const { t } = useUiLanguage();
+  const titleId = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const viewport = useRef<HTMLDivElement>(null);
@@ -26,14 +28,14 @@ export default function SourceImagePreview({ src, filename, box }: {
         setLoadError(false);
         setSize(undefined);
         setOpen(true);
-      }}>{t("Open full-size image", "放大檢視")}</button>
-      <dialog ref={dialog} className="source-preview-dialog" aria-labelledby="source-preview-title" onClose={() => {
+      }}>{children ?? t("Open full-size image", "放大檢視")}</button>
+      {(!children || open) && <dialog ref={dialog} className="source-preview-dialog" aria-labelledby={titleId} onClose={() => {
         setOpen(false);
         trigger.current?.focus();
       }}>
         {open && <>
           <header>
-            <div><h2 id="source-preview-title" title={filename}>{filename}</h2>
+            <div><h2 id={titleId} title={filename}>{filename}</h2>
               {size && <p>{size.width.toLocaleString()} × {size.height.toLocaleString()} px</p>}</div>
             <div className="source-preview-controls">
               <div role="group" aria-label={t("Image zoom", "影像縮放")}>
@@ -60,7 +62,7 @@ export default function SourceImagePreview({ src, filename, box }: {
             )}
           </div>
         </>}
-      </dialog>
+      </dialog>}
     </>
   );
 }

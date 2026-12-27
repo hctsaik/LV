@@ -64,19 +64,23 @@ def supports_text_query(model_name: str) -> bool:
 def load_model(
     model_name: str, models_dir: Path = _DEFAULT_MODELS_DIR,
     keep_aspect: bool = False, target_res: int = 224, head: str = "cls",
+    extractor_cache: dict | None = None,
 ) -> Callable[[Path], np.ndarray]:
     """Load a model by name. Returns embed_fn(path_or_PIL) -> np.ndarray.
 
     ``keep_aspect=True`` (object-crop path) preserves aspect ratio and resizes to
     multiples of 14 instead of squashing to a square — see ImagePreprocessor.
     ``target_res`` sets the resize budget (longest side); ``head`` ('cls'|'meanpool')
-    picks the DINOv2 pooled output (both D=384). The returned embed_fn accepts a path
-    OR an in-memory PIL image."""
+    picks the DINOv2 pooled output (both D=384). ``extractor_cache`` optionally
+    shares the loaded model across calls while retaining each call's head and
+    preprocessing settings. The returned function accepts a path or PIL image."""
     from models import (ChineseClipExtractor, Dinov2Extractor,
                         ImagePreprocessor, ResNetExtractor)
     preprocessor = ImagePreprocessor(size=target_res, keep_aspect=keep_aspect)
 
-    if supports_text_query(model_name):
+    cache_key = (model_name, str(Path(models_dir).resolve()))
+    extractor = extractor_cache.get(cache_key) if extractor_cache is not None else None
+    if extractor is None and supports_text_query(model_name):
         model_dir = models_dir / model_name
         if not (model_dir / "config.json").exists():
             from model_manifest import explain
@@ -84,7 +88,7 @@ def load_model(
                 model_name, feature="以文搜圖 (F7) / 影像 embedding",
                 expected=model_dir / "config.json"))
         extractor = ChineseClipExtractor(model_dir)
-    else:
+    elif extractor is None:
         # Folder layout (models/<name>/<name>.pth) first, then loose file.
         pth_path = models_dir / model_name / f"{model_name}.pth"
         if not pth_path.exists():
@@ -106,6 +110,13 @@ def load_model(
                 f"Unknown model type '{model_name}'. "
                 f"Name must start with 'resnet', 'dinov2' or 'chinese-clip'."
             )
+
+    if extractor_cache is not None:
+        extractor_cache[cache_key] = extractor
+        if model_name.startswith("dinov2"):
+            from copy import copy
+            extractor = copy(extractor)
+            extractor.head = head
 
     def embed_fn(path: Path) -> np.ndarray:
         return extractor(preprocessor.preprocess(path))

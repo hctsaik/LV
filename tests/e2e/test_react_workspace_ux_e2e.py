@@ -365,7 +365,25 @@ def test_previous_result_survives_failed_run_and_source_image_can_be_inspected(b
         perspective.focus()
         page.keyboard.press("Enter")
         expect(camera.get_by_role("status")).to_have_text("Perspective shown")
-        page.wait_for_function("selector => document.querySelector(selector)?.layout.scene.camera.eye.z === 1.42", arg=plot_query)
+        page.wait_for_function("selector => document.querySelector(selector)?.layout.scene.camera.eye.z === 1.85", arg=plot_query)
+
+        plot = page.locator(plot_query)
+        plot.scroll_into_view_if_needed()
+        bounds = plot.bounding_box()
+        assert bounds is not None
+        page.mouse.move(bounds["x"] + bounds["width"] / 2, bounds["y"] + bounds["height"] / 2)
+        page.mouse.down()
+        page.mouse.move(bounds["x"] + bounds["width"] / 2 + 45, bounds["y"] + bounds["height"] / 2 + 20, steps=10)
+        page.mouse.up()
+        page.wait_for_function("selector => Math.abs(document.querySelector(selector)._fullLayout.scene.camera.eye.x - 1.85) > 0.01", arg=plot_query)
+        rotated = plot.evaluate("element => JSON.stringify(element._fullLayout.scene.camera)")
+        initial_width = plot.evaluate("element => element._fullLayout.width")
+        chart.evaluate("element => { element.style.width = '70%'; }")
+        page.wait_for_function("([selector, width]) => document.querySelector(selector)._fullLayout.width < width * 0.9", arg=[plot_query, initial_width])
+        assert plot.evaluate("element => JSON.stringify(element._fullLayout.scene.camera)") == rotated
+        chart.evaluate("element => { element.style.width = ''; }")
+        page.wait_for_function("([selector, width]) => document.querySelector(selector)._fullLayout.width >= width - 1", arg=[plot_query, initial_width])
+        assert plot.evaluate("element => JSON.stringify(element._fullLayout.scene.camera)") == rotated
 
         page.get_by_label("Interface language").select_option("zh-Hant")
         expect(chart.get_by_role("button", name="環繞旋轉", exact=True)).to_have_count(1)
