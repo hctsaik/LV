@@ -24,6 +24,7 @@ class Source:
     boxes: list
     prediction: Path | None = None
     prediction_sha: str | None = None
+    predictions: list | None = None
 
     def current(self):
         for path, expected in (
@@ -159,7 +160,7 @@ def scan(run, root, confidence, distance):
             counts["missing_file"] += 1
         counts["low_confidence"] += sum(p[5] < confidence for p in pred)
         sha = sha256_file(image)
-        sources.append(Source(image, row["split"], sha, label, label_sha, boxes, prediction, pred_sha))
+        sources.append(Source(image, row["split"], sha, label, label_sha, boxes, prediction, pred_sha, pred))
         fingerprints.append(compute_phash(image))
         for item in geometry(boxes, pred, confidence):
             issues.append(dict(image=i, **item))
@@ -181,6 +182,10 @@ def scan(run, root, confidence, distance):
                 leakage=splits[i] != splits[j],
             )
         )
+    from cleanlab_model_assisted import declared_overlap
+    shared_paths = declared_overlap(run)
+    if shared_paths:
+        counts["overlapping_paths"] = len(shared_paths)
     counts["unreadable_hashes"] = fingerprints.count(None)
     counts["images"] = len(rows)
     counts["leakage"] = sum(bool(r.get("leakage")) for r in issues)

@@ -516,7 +516,7 @@ class CleanLabReviewStore:
     def restore(
         self, *, snapshot_id: str, record_id: str, expected_revision: int,
         target_revision: int, operation_id: str, original_label: str = "",
-        suggested_label: str = "", model_id: str = "", k: int = 10,
+        suggested_label: str = "", model_id: str = "", k: int = 10, transaction=None,
     ) -> tuple[dict | None, int]:
         payload = {
             "action": "restore", "snapshot_id": snapshot_id, "record_id": record_id,
@@ -524,9 +524,10 @@ class CleanLabReviewStore:
         }
         request_hash = hashlib.sha256(_json(payload).encode("utf-8")).hexdigest()
         with self._lock:
-            connection = self._open()
+            connection = transaction if transaction is not None else self._open()
             try:
-                connection.execute("BEGIN IMMEDIATE")
+                if transaction is None:
+                    connection.execute("BEGIN IMMEDIATE")
                 operation = connection.execute(
                     "SELECT * FROM operations WHERE operation_id = ?", (operation_id,),
                 ).fetchone()
@@ -549,7 +550,8 @@ class CleanLabReviewStore:
                         raise CleanLabStoreConflict("This operation ID was already used for a different action.", self._public(current))
                     if int(operation["result_revision"]) != current_revision:
                         raise CleanLabStoreConflict("A newer review exists; reload it before restoring.", self._public(current))
-                    connection.execute("COMMIT")
+                    if transaction is None:
+                        connection.execute("COMMIT")
                     return self._public(current), current_revision
                 if current_revision != expected_revision:
                     raise CleanLabStoreConflict("The review changed in another window; reload it before restoring.", self._public(current))
@@ -634,14 +636,16 @@ class CleanLabReviewStore:
                     "SELECT * FROM reviews WHERE snapshot_id = ? AND record_id = ?",
                     (snapshot_id, record_id),
                 ).fetchone()
-                connection.execute("COMMIT")
+                if transaction is None:
+                    connection.execute("COMMIT")
                 return self._public(saved), revision
             except Exception:
-                if connection.in_transaction:
+                if transaction is None and connection.in_transaction:
                     connection.execute("ROLLBACK")
                 raise
             finally:
-                connection.close()
+                if transaction is None:
+                    connection.close()
 
     def save_batch(self, *, snapshot_id: str, batch_id: str, operation_id: str,
                    request_hash: str, items: list[dict]) -> dict:

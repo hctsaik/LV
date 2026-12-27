@@ -1,3 +1,4 @@
+import Versions from "./CleanLabVersions";
 import { PriorityControls } from "./CleanLabPriority";
 import CleanLabAudit from "./CleanLabAudit";
 import CleanLabTraining from "./CleanLabTraining";
@@ -206,6 +207,9 @@ export default function LabelQualityWorkspace({
         {!embedded && <button type="button" className="secondary-action" onClick={onReturn}>{t("Return to Visualize", "返回資料探索")}</button>}
       </header>
 
+      <Versions runId={runId} modelId={modelId} onRestore={()=>{
+        setAssisted(false);changeSource("knn");
+      }} />
       <CleanLabAudit key={predictionFolder ?? ""} runId={runId} detector={mode === "detector"} predictionFolder={predictionFolder} />
       {!ready && <p className="label-quality-notice" data-testid="label-quality-insufficient">{t("At least three records from two classes are required.", "至少需要三筆資料，且涵蓋兩個類別。")}</p>}
       {loading && <p className="label-quality-notice" role="status">{t("Calculating label quality…", "正在計算標註品質…")}</p>}

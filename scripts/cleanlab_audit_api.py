@@ -53,8 +53,8 @@ def send(src, names, issue, snapshot):
                 ],
             )
         )
-    if issue["kind"] == "missing":
-        cid, x, y, bw, bh, score = issue["prediction"]
+    seeds = [issue["prediction"]] if issue["kind"] == "missing" else issue.get("seeds", [])
+    for cid, x, y, bw, bh, score in seeds:
         shapes.append(
             dict(
                 label=names[cid],

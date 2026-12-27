@@ -12,6 +12,9 @@ import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
+import { useViewerSync } from "./useViewerSync";
+import {useDatasetCenter, useDatasetPosition} from "./nativeDataset";
+
 import { createPortal } from "react-dom";
 import {
   api,
@@ -2322,6 +2325,42 @@ export default function App() {
   function navigateTo(tool: Workspace) {
     requestCleanlabLeave(() => navigateToNow(tool));
   }
+
+  const datasetGrant = api.folderGrantIds(folders)[0];
+  const reviewedGrant = lastRunSetup?.folders.length === 1
+    ? api.folderGrantIds(lastRunSetup.folders)[0] : null;
+  useViewerSync(run?.mode === "detector" && reviewedGrant === datasetGrant ? currentRunId : null, reviewedGrant);
+  const pendingRecord = useRef<number | null>(null);
+  useDatasetCenter(connected && setupStorageMode==="managed", incoming=>{
+    if (busy || modeSwitching || detectorCaseLink || initialCaseLink) {
+      if (!incoming.automatic) setNotice("請先完成目前分析，再開啟資料集。");
+      return;
+    }
+    if (incoming.automatic && datasetGrant) return;
+    if (run && !window.confirm("切換資料集會關閉目前的視覺化結果，是否繼續？")) return;
+    if (run) clearDisplayedRun();
+    const {grant,position}=incoming;
+    const restored = [grant,...(incoming.related || [])].map(g=>api.restoreVisualizeFolder({
+      name:g.display_name, grant_id:g.grant_id, selection:"@nativeapp-folder:"+g.grant_id}));
+    setFolders(restored); setFolderDraft("");
+    setRememberedFolderNames(current=>current.filter(name=>!restored.some(f=>api.folderName(f)===name)));
+    pendingRecord.current=position.index ? position.index-1 : null;
+    const tool=position.tool;
+    navigateToNow(tool && ["visualize","compare","coverage","anomaly","fewshot","groupdiff","evaluation","curation",
+      "feedback","false_positive","class_similarity","label_quality","diagnostics"].includes(tool) ? tool as Workspace : "visualize");
+    setNotice("已接續資料集。需要新的分析結果時，請執行分析。");
+  });
+  useEffect(()=>{
+    const at=pendingRecord.current;
+    if (!run || at===null) return;
+    pendingRecord.current=null;
+    if (run.records.some(record=>record.index===at)) setSelectedIndex(at);
+  },[run]);
+  useDatasetPosition(datasetGrant, folders.length ? {
+    tool:activeTool,name:api.folderName(folders[0]),mode:analysisMode,
+    index:selectedIndex!==null ? selectedIndex+1 : (pendingRecord.current ?? -1)+1,
+    total:run?.records.length ?? 0
+  }:null,api.folderGrantIds(folders.slice(1)).filter((g):g is string=>!!g));
 
   function navigateToNow(tool: Workspace) {
     if (activeTool === "groupdiff" && tool !== "groupdiff") groupDiffScrollPosition.current = window.scrollY;

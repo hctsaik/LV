@@ -8957,6 +8957,8 @@ def create_app(
             return store
 
     register_exports(app, cleanlab_review_store, _resolve_nativeapp_folder_list)
+    from cleanlab_unified import register_unified
+    register_unified(app, cleanlab_review_store, _resolve_nativeapp_folder_list)
     register_model_jobs(app, has_active_job, cleanlab_review_store)
 
     def cleanlab_current_candidates(run_id: str, model_id: str, source: str, version: str | None):
@@ -11671,6 +11673,10 @@ def create_app(
     from cleanlab_audit_api import register_audit
     register_audit(app, cleanlab_review_store, _resolve_nativeapp_folder_list,
                    visualize_prediction_root, cleanlab_current_candidates)
+
+    from cleanlab_active import register_active
+    register_active(app, cleanlab_review_store, _resolve_nativeapp_folder_list, visualize_prediction_root,
+                    object_loader, catalog)
 
     @app.post("/api/v1/runs/{run_id}/sampling")
     def sample_visualize_run(run_id: str, request: VisualizeSampling) -> dict:

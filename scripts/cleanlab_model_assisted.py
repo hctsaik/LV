@@ -59,7 +59,28 @@ def training_mask(records, groups, scope):
                                    "cross_split_duplicate": int(duplicate.sum())}
 
 
+def declared_overlap(run):
+    """Discovery deduplicates paths. Recheck explicit YAML membership before training."""
+    from yolo_layout import _yaml_images, load_dataset_yaml
+    if run.get("mode") != "detector":
+        return set()
+    training, held = set(), set()
+    for root in (run.get("_cleanlab_inventory") or {}).get("roots", []):
+        config_path = root / "data.yaml"
+        if not config_path.is_file() or config_path.resolve() != config_path:
+            continue
+        config = load_dataset_yaml(config_path)
+        for split in ("train", "val", "test"):
+            if split in config:
+                paths = training if split == "train" else held
+                spec = {"path": config.get("path"), split: config[split]}
+                paths.update(p.resolve() for p, _ in _yaml_images(spec, root))
+    return training & held
+
+
 def prepare_inputs(run, features, identity, *, scope, reviews=None):
+    if declared_overlap(run):
+        raise ModelInputError("NO_TRAIN", "Overlapping train and held-out paths in data.yaml · 訓練與保留集路徑重疊，請先修正分割。")
     if (run["mode"], run["unit"]) not in {("classifier", "image"), ("detector", "object")}:
         raise ModelInputError("OBJECT_REQUIRED", "Use object mode for detection data.")
     records = run["records"]
